@@ -1,12 +1,12 @@
 /* ============================================================
  * NetworkDevice.c — 网卡设备：网口枚举、角色判定、地址与吞吐采样。
- * ============================================================ */
-
-#include "Header.h"
-
+ * ============================================================ */
 
-static TmNetSample g_net_prev[TM_NET_SAMPLE_MAX];
-
+#include "Header.h"
+
+
+static TmNetSample g_net_prev[TM_NET_SAMPLE_MAX];
+
 
 /** 单调时钟毫秒（速率窗口用，不受系统时间跳变影响）。 */
 static long long net_now_ms(void)
@@ -18,8 +18,8 @@ static long long net_now_ms(void)
     }
 
     return (long long) now.tv_sec * 1000LL + (long long) (now.tv_nsec / 1000000L);
-}
-
+}
+
 
 /** 路径存在（目录 / 符号链接都算；无线标记有的内核只建链接，不能用 stat 判目录）。 */
 static bool net_path_exists(const char *path)
@@ -27,8 +27,8 @@ static bool net_path_exists(const char *path)
     struct stat info;
 
     return lstat(path, &info) == 0;
-}
-
+}
+
 
 /** 接口是不是无线（802.11）：wireless 目录或 phy80211 链接任一存在就算。 */
 static bool net_is_wireless(const char *iface_path)
@@ -44,8 +44,8 @@ static bool net_is_wireless(const char *iface_path)
     snprintf(path, sizeof(path), "%s/phy80211", iface_path);
 
     return net_path_exists(path);
-}
-
+}
+
 
 /** 接口名是否以某一组前缀开头（移动网络这类没有 sysfs 标记，只能按名字分）。 */
 static bool net_name_has_prefix(const char *name, const char *const *prefixes, size_t count)
@@ -64,8 +64,22 @@ static bool net_name_has_prefix(const char *name, const char *const *prefixes, s
     }
 
     return false;
-}
-
+}
+
+
+/**
+ * 联发科蜂窝接口（ccmni / 老 ccemni）。
+ *
+ * 只用于"IPv6 展示取哪一条"这种联发科特有细节，不参与角色判定：
+ * 角色仍然是 net_role_of 那一套，避免把 Wi‑Fi / VPN 的通用规则搅进来。
+ */
+static bool net_is_mediatek_cellular(const char *iface)
+{
+    static const char *const prefixes[] = {"ccmni", "ccemni"};
+
+    return net_name_has_prefix(iface, prefixes, sizeof(prefixes) / sizeof(prefixes[0]));
+}
+
 
 /**
  * 接口角色：只按"能不能在 sysfs 上找到硬件证据"分，不按名字猜。
@@ -81,7 +95,7 @@ static bool net_name_has_prefix(const char *name, const char *const *prefixes, s
 static const char *net_role_of(const char *iface_path, const char *iface)
 {
     static const char *const cellular_prefixes[] = {
-        "rmnet", "ccmni", "pdp", "wwan", "seth", "sr-mham", "v4-rmnet"
+        "rmnet", "ccmni", "ccemni", "pdp", "wwan", "seth", "sr-mham", "v4-rmnet"
     };
 
     if (net_is_wireless(iface_path)) {
@@ -102,8 +116,8 @@ static const char *net_role_of(const char *iface_path, const char *iface)
     }
 
     return TM_NET_ROLE_OTHER;
-}
-
+}
+
 
 /**
  * 读度的入口：把 /sys/class/net 下的**全部**接口枚举出来（只跳过 lo）。
@@ -142,8 +156,8 @@ static int compare_network_ref(const void *left, const void *right)
     }
 
     return strcmp(a->name, b->name);
-}
-
+}
+
 
 /** 登记一块网卡：枚举与固定路径两趟共用（按接口名去重，stat 确认存在）。 */
 static int net_add_iface(TmDeviceRef *out, int capacity, int count, const char *iface)
@@ -182,8 +196,8 @@ static int net_add_iface(TmDeviceRef *out, int capacity, int count, const char *
     snprintf(out[count].name, sizeof(out[count].name), "%s", iface);
 
     return count + 1;
-}
-
+}
+
 /**
  * 枚举网卡：扫 /sys/class/net，只跳过回环。
  *
@@ -233,6 +247,31 @@ int enumerate_network_devices(TmDeviceRef *out, int capacity)
         count = net_add_iface(out, capacity, count, fixed_ifaces[i]);
     }
 
+    // 联发科的蜂窝接口名不是固定的 rmnet：同一台机器会挂 ccmni0…ccmniN
+    // （不同 PDN / 双卡各一条），编号不连续，固定列表只写一个 ccmni0 会漏掉
+    // 真正有地址的那条（现场快照里活动接口是 ccmni1）。
+    //
+    // 这里只补联发科命名，不动 rmnet 那一套高通规则；目录枚举正常时这些名字
+    // 会先被 net_add_iface 按接口名去重，不会重复登记。
+    for (int index = 0; index < 20; index++) {
+
+        char name[16];
+
+        snprintf(name, sizeof(name), "ccmni%d", index);
+
+        count = net_add_iface(out, capacity, count, name);
+    }
+
+    // 老一点的 MTK 内核用 ccemniN 命名 CDMA / 早期 LTE 接口，数量很少
+    for (int index = 0; index < 4; index++) {
+
+        char name[16];
+
+        snprintf(name, sizeof(name), "ccemni%d", index);
+
+        count = net_add_iface(out, capacity, count, name);
+    }
+
     if (count > 1) {
         qsort(out, (size_t) count, sizeof(TmDeviceRef), compare_network_ref);
     }
@@ -246,8 +285,8 @@ int enumerate_network_devices(TmDeviceRef *out, int capacity)
     }
 
     return count;
-}
-
+}
+
 
 /** 在 "键: 值" 形式的文本里取值，允许行首有空白（iw 的输出每行前面都有制表符）。 */
 static bool net_find_value(const char *text, const char *key, char *out, int capacity)
@@ -301,8 +340,8 @@ static bool net_find_value(const char *text, const char *key, char *out, int cap
     }
 
     return false;
-}
-
+}
+
 
 static void net_read_iw_link(const char *iface, TmNetLink *out)
 {
@@ -387,8 +426,8 @@ static void net_read_iw_link(const char *iface, TmNetLink *out)
             snprintf(out->link_standard, sizeof(out->link_standard), "802.11g");
         }
     }
-}
-
+}
+
 
 /**
  * 信号强度百分比：优先用 iw 给的 dBm，退回 /proc/net/wireless 的 level 列。
@@ -482,8 +521,8 @@ static bool net_signal_percent(const char *iface, const TmNetLink *link, double 
     *out = percent;
 
     return true;
-}
-
+}
+
 
 /** IPv6 地址是不是只在本链路有效（链路本地 fe80::/10 与回环 ::1）：这类不算"能用"。 */
 static bool net_ipv6_is_local_only(const struct in6_addr *address)
@@ -509,11 +548,12 @@ static bool net_ipv6_is_local_only(const struct in6_addr *address)
 
     // 链路本地 fe80::/10：首字节 0xfe，次字节高两位置 10
     return address->s6_addr[0] == 0xfe && (address->s6_addr[1] & 0xc0) == 0x80;
-}
-
+}
+
 
 /**
- * 接口的 IPv4 / IPv6 各取第一个（getifaddrs 不需要 root，比跑 ip 命令稳）。
+ * 接口的 IPv4 / IPv6 各取一个（getifaddrs 不需要 root，比跑 ip 命令稳）。
+ * IPv6 优先取全局地址，没有全局地址才退回 fe80:: 链路本地。
  *
  * 顺便回答"这条链路有没有真正在用的地址"，作为事实往上报：
  * IPv4 拿到就算有；IPv6 要看是不是链路本地 —— 手机的 rmnet 接口只要 up 就会分到
@@ -533,6 +573,18 @@ static int net_read_addresses(const char *iface, char *ipv4, int ipv4_capacity,
     }
 
     int has_data_address = 0;
+
+    // 同一块网卡常同时挂 fe80:: 链路本地地址和一条全局 IPv6。
+    // getifaddrs 的顺序不保证：联发科 ccmni 上现场就出现过
+    // "has_data_address=1 却只显示 fe80::" 的自相矛盾一行。
+    // 只对 MTK 蜂窝接口把全局地址提到前面；Wi‑Fi / tun 仍按原来的第一项。
+    bool prefer_global_v6 = net_is_mediatek_cellular(iface);
+
+    char ipv6_global[96];
+    char ipv6_linklocal[96];
+
+    ipv6_global[0] = '\0';
+    ipv6_linklocal[0] = '\0';
 
     for (struct ifaddrs *item = list; item != NULL; item = item->ifa_next) {
 
@@ -558,12 +610,23 @@ static int net_read_addresses(const char *iface, char *ipv4, int ipv4_capacity,
 
             struct sockaddr_in6 *address6 = (struct sockaddr_in6 *) item->ifa_addr;
 
-            if (!net_ipv6_is_local_only(&address6->sin6_addr)) {
+            bool local_only = net_ipv6_is_local_only(&address6->sin6_addr);
+
+            if (!local_only) {
                 has_data_address = 1;
             }
 
-            if (ipv6[0] == '\0') {
+            if (prefer_global_v6) {
 
+                char *target = local_only ? ipv6_linklocal : ipv6_global;
+
+                if (target[0] == '\0') {
+                    inet_ntop(AF_INET6, &address6->sin6_addr, target, 96);
+                }
+
+            } else if (ipv6[0] == '\0') {
+
+                // Wi‑Fi / tun / rmnet 维持原行为：仍取 getifaddrs 的第一条 IPv6
                 inet_ntop(AF_INET6, &address6->sin6_addr, ipv6, (size_t) ipv6_capacity);
             }
         }
@@ -571,9 +634,15 @@ static int net_read_addresses(const char *iface, char *ipv4, int ipv4_capacity,
 
     freeifaddrs(list);
 
+    if (ipv6_global[0] != '\0') {
+        snprintf(ipv6, (size_t) ipv6_capacity, "%s", ipv6_global);
+    } else if (ipv6_linklocal[0] != '\0') {
+        snprintf(ipv6, (size_t) ipv6_capacity, "%s", ipv6_linklocal);
+    }
+
     return has_data_address;
-}
-
+}
+
 
 /** 按接口名找（或占）一格采样槽。 */
 static TmNetSample *net_sample_slot(const char *iface)
@@ -596,8 +665,8 @@ static TmNetSample *net_sample_slot(const char *iface)
     snprintf(slot->iface, sizeof(slot->iface), "%s", iface);
 
     return slot;
-}
-
+}
+
 
 /**
  * 收发速率：读统计计数，与上一轮相除得到字节/秒。
@@ -665,8 +734,8 @@ static bool net_measure_rate(const char *iface_path, const char *iface,
     slot->valid = true;
 
     return false;
-}
-
+}
+
 /**
  * 拼一帧里的网卡设备：每块一块，带类型、型号、SSID、地址、信号、收发速率。
  *
@@ -805,4 +874,4 @@ int build_network_devices(TmOutDevice *out, int capacity,
     }
 
     return limit;
-}
+}

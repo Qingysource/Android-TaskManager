@@ -310,6 +310,10 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         refreshUsageDecimals()
 
+        // 冷启动就是「已暂停」时，性能页也要先完成两帧初始化；
+        // 不恢复轮询，采满两帧后仍然按暂停停住。
+        service?.ensureStartupPerformanceWarmup()
+
         val interval = service?.performancePollIntervalMs() ?: 0L
 
         val sinceLastFrame = SystemClock.elapsedRealtime() - lastFrameAtMs

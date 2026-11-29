@@ -35,9 +35,10 @@ int enumerate_memory_devices(TmDeviceRef *out, int capacity)
 //   统计量（总量 / 可用 / 使用中 / 已提交 / 已缓存 / 内核可回收…）只读 /proc/meminfo，
 //     Android 的 ActivityManager 给的也是同一份内核数据，再采一遍纯属浪费；
 //   压缩量读 /sys/block/zram*\/mm_stat 的 mem_used_total（多设备必须遍历，不能写死 zram0）；
-//   规格读 Device Tree 的 ddr_type 属性（高通把这套枚举放在 dt 里）。
+//   规格读 Device Tree 的 ddr_type 属性（高通把这套枚举放在 dt 里）；
+//   标称容量优先高通 dt 的 ddr_size，联发科在 dt 没有时退到 dramc / dram_info 文本。
 //
-// Linux 通用接口给不出的（标称容量、插槽数、外观规格、为硬件保留、速度）这里一律不发，
+// Linux 通用接口给不出的（插槽数、外观规格、速度）这里一律不发，
 // 由上层按缺省显示，等 Android 侧补 —— 不拿相似指标冒充真数据。
 // ============================================================
 
@@ -217,60 +218,116 @@ static void zram_scan_dir(const char *base_dir, TmZramDirScan *scan)
 }
 
 /**
+ * /proc/meminfo 里的交换总量 / 已用量（字节）。
+ *
+ * 这是 /proc/swaps 被 SELinux 挡住时的备用口径：meminfo 的 SwapTotal / SwapFree
+ * 在普通应用域通常仍可读，手机上 swap 基本就是 zram。两个值同源，差值是压缩前
+ * 的交换用量，不是压缩后的物理占用。
+ *
+ * @return true = 至少读到了 SwapTotal；false = meminfo 读不到或没有这两项
+ */
+static bool read_meminfo_swap_bytes(long long *total_out, long long *used_out)
+{
+    static char text[4096];
+
+    if (read_text_file("/proc/meminfo", text, (int) sizeof(text)) <= 0) {
+        return false;
+    }
+
+    long long total = meminfo_bytes(text, "SwapTotal");
+
+    if (total < 0) {
+        return false;
+    }
+
+    long long free_bytes = meminfo_bytes(text, "SwapFree");
+
+    if (free_bytes < 0 || free_bytes > total) {
+        free_bytes = 0;
+    }
+
+    *total_out = total;
+    *used_out = total - free_bytes;
+
+    return true;
+}
+
+/**
  * 从 /proc/swaps 里取 zram 设备已用掉的交换量（字节）。
  *
  * 这一行是**压缩前**的数据量，只用来回答"zram 是不是正在当交换用"，
  * 不能当成压缩后占用，也不能除以某个压缩比反推内存 —— 它和 mem_used_total
  * 本来就不是同一个口径（same_pages 之类会让两者对不上）。
  *
- * @return 字节数；-1 = 没有 zram 交换，或这个文件读不到
+ * /proc/swaps 在 Android 上常被 SELinux 拒绝；这时如果已经知道这台机器有 zram
+ * （state != NONE），退回 /proc/meminfo 的 SwapTotal - SwapFree。手机上通常只有
+ * zram 一块交换设备，这个差值与 zram 已用交换量同义；没有 zram 时不拿它冒充。
+ *
+ * @return 字节数；-1 = 没有 zram 交换，或两个来源都读不到
  */
-static long long read_zram_swap_used_bytes(void)
+static long long read_zram_swap_used_bytes(bool zram_present)
 {
     // 多块 zram 也只有几行，2 KB 足够
     static char text[2048];
 
-    if (read_text_file("/proc/swaps", text, (int) sizeof(text)) <= 0) {
+    if (read_text_file("/proc/swaps", text, (int) sizeof(text)) > 0) {
+
+        long long total = 0;
+        int found = 0;
+
+        char *cursor = text;
+
+        while (cursor != NULL && cursor[0] != '\0') {
+
+            char *newline = strchr(cursor, '\n');
+
+            if (newline != NULL) {
+                newline[0] = '\0';
+            }
+
+            // 表头是 Filename Type Size Used Priority，不含 zram，会被这一条挡掉
+            if (strstr(cursor, "zram") != NULL) {
+
+                char name[64];
+                char type[32];
+                long long size_kb = 0;
+                long long used_kb = 0;
+
+                if (sscanf(cursor, "%63s %31s %lld %lld", name, type, &size_kb, &used_kb) == 4 &&
+                    used_kb > 0) {
+
+                    total += used_kb * 1024LL;
+                    found = 1;
+                }
+            }
+
+            if (newline == NULL) {
+                break;
+            }
+
+            cursor = newline + 1;
+        }
+
+        if (found) {
+            return total;
+        }
+
+        // 表能打开但没有 zram 行：可能没配 zram，也可能内容被内核过滤。
+        // 下面确认有 zram 后再用 meminfo 兜底。
+    }
+
+    if (!zram_present) {
         return -1;
     }
 
     long long total = 0;
-    int found = 0;
+    long long used = 0;
 
-    char *cursor = text;
-
-    while (cursor != NULL && cursor[0] != '\0') {
-
-        char *newline = strchr(cursor, '\n');
-
-        if (newline != NULL) {
-            newline[0] = '\0';
-        }
-
-        // 表头是 Filename Type Size Used Priority，不含 zram，会被这一条挡掉
-        if (strstr(cursor, "zram") != NULL) {
-
-            char name[64];
-            char type[32];
-            long long size_kb = 0;
-            long long used_kb = 0;
-
-            if (sscanf(cursor, "%63s %31s %lld %lld", name, type, &size_kb, &used_kb) == 4 &&
-                used_kb > 0) {
-
-                total += used_kb * 1024LL;
-                found = 1;
-            }
-        }
-
-        if (newline == NULL) {
-            break;
-        }
-
-        cursor = newline + 1;
+    if (!read_meminfo_swap_bytes(&total, &used)) {
+        return -1;
     }
 
-    return found ? total : -1;
+    return used;
 }
 
 /**
@@ -280,14 +337,23 @@ static long long read_zram_swap_used_bytes(void)
  * 已用交换量（压缩前口径，别拿它当内存占用）。表头那一行 sscanf 不认数字，
  * 自然被挡掉。
  *
+ * Android 的 /proc/swaps 常被 SELinux 拒绝（adb shell / 应用域都可能读不到），
+ * 这时退回 /proc/meminfo 的 SwapTotal / SwapFree —— 对手机上的 zram 交换，
+ * 这两个值与整张 swaps 表的合计一致。
+ *
  * @return 0 = 读到了（没有设备行时 total / used 都是 0，属于"没配交换"）；
- *         -1 = 文件读不到
+ *         -1 = 两个来源都读不到
  */
 static int read_swap_table_bytes(long long *total_out, long long *used_out)
 {
     static char text[2048];
 
     if (read_text_file("/proc/swaps", text, (int) sizeof(text)) <= 0) {
+
+        if (read_meminfo_swap_bytes(total_out, used_out)) {
+            return 0;
+        }
+
         return -1;
     }
 
@@ -320,6 +386,19 @@ static int read_swap_table_bytes(long long *total_out, long long *used_out)
         }
 
         cursor = newline + 1;
+    }
+
+    // 少数内核让 /proc/swaps 能打开却只回表头（真正内容被过滤），
+    // 这时合计会是 0/0；meminfo 若明确显示有交换，就以 meminfo 为准。
+    if (total == 0 && used == 0) {
+
+        long long meminfo_total = 0;
+        long long meminfo_used = 0;
+
+        if (read_meminfo_swap_bytes(&meminfo_total, &meminfo_used) && meminfo_total > 0) {
+            total = meminfo_total;
+            used = meminfo_used;
+        }
     }
 
     *total_out = total;
@@ -1186,6 +1265,294 @@ static bool read_dram_manufacturer(char *out, int capacity)
     return found;
 }
 
+/** 大小写无关的包含判断（只给 SoC 字符串这类短文本用，不处理大段 dram_info）。 */
+static bool mem_text_contains_ci(const char *text, const char *needle)
+{
+    if (text == NULL || needle == NULL || needle[0] == '\0') {
+        return false;
+    }
+
+    char lower[256];
+
+    size_t length = strlen(text);
+
+    if (length >= sizeof(lower)) {
+        length = sizeof(lower) - 1;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        lower[i] = (char) tolower((unsigned char) text[i]);
+    }
+
+    lower[length] = '\0';
+
+    char needle_lower[64];
+
+    length = strlen(needle);
+
+    if (length >= sizeof(needle_lower)) {
+        length = sizeof(needle_lower) - 1;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        needle_lower[i] = (char) tolower((unsigned char) needle[i]);
+    }
+
+    needle_lower[length] = '\0';
+
+    return strstr(lower, needle_lower) != NULL;
+}
+
+/**
+ * 这台机器是不是联发科平台。
+ *
+ * 用途只有一个：把联发科专用的标称容量兜底限制在 MTK 上，避免在高通机器上
+ * 误读同名但语义不同的 dram 文本节点。结果缓存，整个进程只查一次。
+ */
+static bool mem_soc_is_mediatek(void)
+{
+    static int cached = -1;
+
+    if (cached >= 0) {
+        return cached != 0;
+    }
+
+    cached = 0;
+
+    char machine[128];
+    char family[128];
+
+    machine[0] = '\0';
+    family[0] = '\0';
+
+    read_text_file("/sys/devices/soc0/machine", machine, (int) sizeof(machine));
+    read_text_file("/sys/devices/soc0/family", family, (int) sizeof(family));
+
+    char prop[128];
+
+    prop[0] = '\0';
+
+    FILE *pipe = popen("getprop ro.soc.manufacturer 2>/dev/null", "r");
+
+    if (pipe != NULL) {
+
+        if (fgets(prop, (int) sizeof(prop), pipe) == NULL) {
+            prop[0] = '\0';
+        }
+
+        pclose(pipe);
+    }
+
+    if (mem_text_contains_ci(machine, "mediatek") || mem_text_contains_ci(machine, "mt6")
+        || mem_text_contains_ci(machine, "mt8") || mem_text_contains_ci(machine, "mt9")
+        || mem_text_contains_ci(family, "mediatek") || mem_text_contains_ci(family, "mt6")
+        || mem_text_contains_ci(family, "mt8") || mem_text_contains_ci(family, "mt9")
+        || mem_text_contains_ci(prop, "mediatek")) {
+
+        cached = 1;
+    }
+
+    return cached != 0;
+}
+
+/**
+ * 从一段值里认容量：支持 "16GB" / "16 G" / "16384MB" / "0x400000000"。
+ *
+ * 没有单位时只在两种情况下接受：
+ *   1) bare_is_gb 且数值 <= 4096 —— dt / getprop 的 ddr_size 惯例是 GB；
+ *   2) 数值 >= 64 MiB —— 明确是字节数。
+ * 其余情况一律不解释，避免把 "8" 当成 8 字节。
+ */
+static long long dram_capacity_from_value(const char *value, bool bare_is_gb)
+{
+    if (value == NULL) {
+        return -1;
+    }
+
+    const char *cursor = value;
+
+    while (*cursor == ' ' || *cursor == '\t' || *cursor == '"' || *cursor == '\'') {
+        cursor++;
+    }
+
+    char *end = NULL;
+
+    // 只有显式 0x 才按十六进制；普通 "08" / "16" 都按十进制，
+    // base=0 会把前导 0 当八进制，遇到 "08" 直接解析失败。
+    int base = (cursor[0] == '0' && (cursor[1] == 'x' || cursor[1] == 'X')) ? 16 : 10;
+
+    long long number = (long long) strtoll(cursor, &end, base);
+
+    if (end == cursor || number <= 0) {
+        return -1;
+    }
+
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+
+    long long multiplier = 0;
+
+    if (strncasecmp(end, "TIB", 3) == 0 || strncasecmp(end, "TB", 2) == 0
+        || strncasecmp(end, "T", 1) == 0) {
+        multiplier = 1024LL * 1024LL * 1024LL * 1024LL;
+    } else if (strncasecmp(end, "GIB", 3) == 0 || strncasecmp(end, "GB", 2) == 0
+               || strncasecmp(end, "G", 1) == 0) {
+        multiplier = 1024LL * 1024LL * 1024LL;
+    } else if (strncasecmp(end, "MIB", 3) == 0 || strncasecmp(end, "MB", 2) == 0
+               || strncasecmp(end, "M", 1) == 0) {
+        multiplier = 1024LL * 1024LL;
+    } else if (strncasecmp(end, "KIB", 3) == 0 || strncasecmp(end, "KB", 2) == 0
+               || strncasecmp(end, "K", 1) == 0) {
+        multiplier = 1024LL;
+    } else if (strncasecmp(end, "BYTES", 5) == 0 || strncasecmp(end, "B", 1) == 0) {
+        multiplier = 1;
+    }
+
+    long long bytes = -1;
+
+    if (multiplier > 0) {
+
+        if (number > (4LL * 1024LL * 1024LL * 1024LL * 1024LL) / multiplier) {
+            return -1;
+        }
+
+        bytes = number * multiplier;
+
+    } else if (bare_is_gb && number <= 4096) {
+
+        bytes = number * 1024LL * 1024LL * 1024LL;
+
+    } else if (number >= 64LL * 1024LL * 1024LL) {
+
+        bytes = number;
+    }
+
+    // 手机 / 平板的内存不会小于 1 GiB，也不会超过 4 TiB
+    if (bytes < 1024LL * 1024LL * 1024LL
+        || bytes > 4LL * 1024LL * 1024LL * 1024LL * 1024LL) {
+        return -1;
+    }
+
+    return bytes;
+}
+
+/**
+ * 从联发科 dram 文本里认标称容量。
+ *
+ * 只认键名明确带 size 的行：DDR_SIZE / DRAM_SIZE / TOTAL_DRAM / MEMORY SIZE。
+ * 文本里的其它数字（频率、通道数、时序）一律不碰。找到就返回字节数。
+ */
+static long long dram_size_from_text(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return -1;
+    }
+
+    static char upper[TM_DRAM_TEXT_MAX];
+
+    size_t length = strlen(text);
+
+    if (length >= sizeof(upper)) {
+        length = sizeof(upper) - 1;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        upper[i] = (char) toupper((unsigned char) text[i]);
+    }
+
+    upper[length] = '\0';
+
+    static const char *const keys[] = {
+        "DDR_SIZE",
+        "DRAM_SIZE",
+        "TOTAL_DRAM",
+        "TOTAL DRAM",
+        "MEMORY SIZE"
+    };
+
+    for (int i = 0; i < (int) (sizeof(keys) / sizeof(keys[0])); i++) {
+
+        const char *hit = upper;
+
+        while ((hit = strstr(hit, keys[i])) != NULL) {
+
+            const char *value = hit + strlen(keys[i]);
+
+            while (*value == ' ' || *value == '\t' || *value == '=' || *value == ':') {
+                value++;
+            }
+
+            long long bytes = dram_capacity_from_value(value, true);
+
+            if (bytes > 0) {
+                return bytes;
+            }
+
+            hit = value;
+        }
+    }
+
+    return -1;
+}
+
+/**
+ * 联发科标称容量：dramc / dram_info 文本，最后再看 ro.boot.* 属性。
+ *
+ * 为高通写的 dt 路径（memory/ddr_size 与 memory@…/ddr_size）在上面已经先试过；
+ * 这一步只在那些路径都读不到、且确认是 MTK 时执行。
+ */
+static long long read_mediatek_dram_size_bytes(void)
+{
+    static char text[TM_DRAM_TEXT_MAX + 1];
+
+    for (int i = 0; i < (int) (sizeof(k_dram_text_paths) / sizeof(k_dram_text_paths[0])); i++) {
+
+        int length = read_text_file(k_dram_text_paths[i], text, (int) sizeof(text));
+
+        if (length <= 0) {
+            continue;
+        }
+
+        long long bytes = dram_size_from_text(text);
+
+        if (bytes > 0) {
+            return bytes;
+        }
+    }
+
+    FILE *pipe = popen("getprop 2>/dev/null | grep -iE 'ddr|dram'", "r");
+
+    if (pipe == NULL) {
+        return -1;
+    }
+
+    static char line[512];
+
+    long long result = -1;
+
+    while (result < 0 && fgets(line, (int) sizeof(line), pipe) != NULL) {
+
+        char key[128];
+        char value[128];
+
+        if (sscanf(line, "[%127[^]]]: [%127[^]]]", key, value) != 2) {
+            continue;
+        }
+
+        if (!mem_text_contains_ci(key, "size")
+            || (!mem_text_contains_ci(key, "ddr") && !mem_text_contains_ci(key, "dram"))) {
+            continue;
+        }
+
+        result = dram_capacity_from_value(value, true);
+    }
+
+    pclose(pipe);
+
+    return result;
+}
+
 /**
  * 标称容量：高通 dt 的 ddr_size，单位是 GB（8 就是 8 GB）。
  *
@@ -1230,11 +1597,31 @@ static long long read_dram_size_bytes(void)
         }
     }
 
-    if (gigabytes <= 0 || gigabytes > 4096) {
-        return -1;
+    if (gigabytes > 0 && gigabytes <= 4096) {
+        return gigabytes * 1024LL * 1024LL * 1024LL;
     }
 
-    return gigabytes * 1024LL * 1024LL * 1024LL;
+    // 联发科没有高通的 memory/ddr_size 属性：只在确认是 MTK 时，
+    // 才去读 dramc / dram_info 文本与 ro.boot.* 的容量属性。
+    // 这一步会 popen getprop，容量又不会变，所以只跑一次并缓存。
+    if (mem_soc_is_mediatek()) {
+
+        static bool mtk_resolved = false;
+        static long long mtk_cached = -1;
+
+        if (!mtk_resolved) {
+
+            mtk_resolved = true;
+
+            mtk_cached = read_mediatek_dram_size_bytes();
+        }
+
+        if (mtk_cached > 0) {
+            return mtk_cached;
+        }
+    }
+
+    return -1;
 }
 
 /** 32 位大端单元（设备树 reg 的每个 cell 都是 4 字节大端）。 */
@@ -1751,8 +2138,10 @@ int build_memory_devices(TmOutDevice *out, int capacity,
 
     device_put_int(&out[0], "swap_used_bytes", swap_used, TM_FIELD_STATUS_NOT_AVAILABLE);
 
-    // zram 的交换用量单独一格（压缩前口径），与上面的全表交换量分开报
-    device_put_int(&out[0], "zram_swap_used_bytes", read_zram_swap_used_bytes(),
+    // zram 的交换用量单独一格（压缩前口径），与上面的全表交换量分开报。
+    // /proc/swaps 读不到时，只有确认机器上有 zram（state != NONE）才用 meminfo 兜底。
+    device_put_int(&out[0], "zram_swap_used_bytes",
+                   read_zram_swap_used_bytes(zram.state != TM_ZRAM_NONE),
                    TM_FIELD_STATUS_NOT_AVAILABLE);
 
     // 分条图另外三段
@@ -1762,8 +2151,9 @@ int build_memory_devices(TmOutDevice *out, int capacity,
 
     device_put_int(&out[0], "free_bytes", free_memory, TM_FIELD_STATUS_NOT_AVAILABLE);
 
-    // 标称容量与规格都来自高通 Device Tree，读不到就整项不发：
-    // 名称行那边会用 MemTotal 兜容量、少写规格，不会空着
+    // 标称容量：高通走 Device Tree 的 ddr_size；联发科在 dt 没有这项时，
+    // 退到 dramc / dram_info 文本与 ro.boot.* 属性。两边都读不到才整项不发，
+    // 名称行那边会用 MemTotal 兜容量、少写规格，不会空着。
     long long nominal = read_dram_size_bytes();
 
     device_put_int(&out[0], "nominal_bytes", nominal, TM_FIELD_STATUS_NOT_AVAILABLE);
@@ -1781,7 +2171,7 @@ int build_memory_devices(TmOutDevice *out, int capacity,
 
     if (nominal <= 0) {
 
-        // 非高通设备没有 ddr_size：物理容量根本不知道，属于"不支持"
+        // 高通 / 联发科都没读到标称容量：物理容量不知道，属于"不支持"
         hardware_reserved_status = TM_FIELD_STATUS_UNSUPPORTED;
 
     } else if (total <= 0) {

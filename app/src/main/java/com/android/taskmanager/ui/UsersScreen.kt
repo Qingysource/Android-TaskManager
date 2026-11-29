@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -37,10 +38,15 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ManageAccounts
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +54,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -64,6 +71,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -75,7 +83,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.android.taskmanager.data.ProcessIconCache
+import com.android.taskmanager.SettingsCatalog
+import com.android.taskmanager.manager.PageManagers
+import com.android.taskmanager.manager.UsersToolbarAction
+import com.android.taskmanager.manager.UsersToolbarState
 import com.android.taskmanager.service.UIService
+import com.android.taskmanager.service.UsersViewStore
 import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
@@ -86,7 +99,12 @@ import kotlinx.coroutines.withContext
 /** 用户页已实现（Android 用户视图）。 */
 val UsersPageState: PageState = PageState.IMPLEMENTED
 
-/** 非活跃时每秒轮询一次；用户页的数值和详细信息页一样来自后端快照。 */
+/**
+ * 「实时更新速度 = 已暂停」以及服务未就绪时的空闲心跳。
+ *
+ * 自动刷新的真实间隔统一由 UIService.uiRefreshIntervalMs() 按设置页下发，
+ * 页面不再自己写死 1 秒。
+ */
 private const val USERS_IDLE_POLL_MS = 1000L
 
 /**
@@ -114,6 +132,37 @@ private enum class UsersColumn(
 private const val USERS_COLUMN_MIN_WIDTH_DP = 60
 private const val USERS_COLUMN_MAX_WIDTH_DP = 420
 private const val USERS_COLUMN_RESIZE_TOUCH_DP = 18
+
+/**
+ * 按进程关键字筛这个用户，返回只保留命中进程的副本。
+ *
+ * 匹配口径：进程名 / PID / 包名（packageName 或 PACKAGE_NAME 显示值）。
+ * **不匹配 userId、label**：搜索是跨用户的进程搜索，不是按用户号过滤。
+ * 一个用户下没有任何进程命中时返回 null，这个用户整行不显示。
+ */
+private fun AndroidUserSummary.filterByProcessQuery(query: String): AndroidUserSummary? {
+
+    if (query.isEmpty()) return this
+
+    val matchingGroups = groups.mapNotNull { group ->
+
+        val matchingProcesses = group.processes.filter { process ->
+            SearchMatcher.matches(
+                query,
+                process.name,
+                process.pid.toString(),
+                process.packageName,
+                process.packageDisplayName
+            )
+        }
+
+        if (matchingProcesses.isEmpty()) null else group.copy(processes = matchingProcesses)
+    }
+
+    if (matchingGroups.isEmpty()) return null
+
+    return copy(groups = matchingGroups)
+}
 
 /** 「资源值」子菜单控制的三个指标。 */
 private enum class UsersResourceKind {
@@ -158,7 +207,7 @@ private data class UsersResourceModes(
  */
 @Composable
 fun UsersScreen(
-    onOpenDetails: (pid: Int, startTicks: Long) -> Unit = { _, _ -> }
+    onOpenDetails: (pid: Int, startTicks: Long, name: String?) -> Unit = { _, _, _ -> }
 ) {
 
     val context = LocalContext.current
@@ -191,7 +240,10 @@ fun UsersScreen(
 
     var resourceModeKind by remember { mutableStateOf<UsersResourceKind?>(null) }
 
-    var resourceModes by remember { mutableStateOf(loadUsersResourceModes(context)) }
+    // 页面专属存档：Users.json（可见列 / 列宽 / 资源值模式）
+    val initialUsersView = remember { loadUsersView(context) }
+
+    var resourceModes by remember { mutableStateOf(initialUsersView.resourceModes) }
 
     var propertyTarget by remember { mutableStateOf<UserProcessRow?>(null) }
 
@@ -201,21 +253,179 @@ fun UsersScreen(
 
     var failure by remember { mutableStateOf<String?>(null) }
 
+    // 顶部三个图标的通道。图标由宿主画，选中行与动作仍由本页判断。
+    val usersManager = remember { PageManagers.users() }
+
+    var userActionBusy by remember { mutableStateOf(false) }
+
+    // 顶部「断开连接」的确认框只记用户 id；按 id 从最新表里重查，避免拿到旧对象。
+    var disconnectConfirmUserId by remember { mutableStateOf<Int?>(null) }
+
+    // 顶部图标只认当前表里的行。selectedRowKey 是字符串，刷新后按 key 重查最新数据。
+    val selectedUser = remember(table, selectedRowKey) {
+
+        val key = selectedRowKey
+
+        if (key == null || !key.startsWith("user-")) {
+            null
+        } else {
+            table.users.firstOrNull { "user-${it.userId}" == key }
+        }
+    }
+
+    val selectedProcess = remember(table, selectedRowKey) {
+
+        val key = selectedRowKey
+
+        if (key == null || !key.startsWith("process-")) {
+            null
+        } else {
+            table.users
+                .asSequence()
+                .flatMap { it.groups.asSequence() }
+                .flatMap { it.processes.asSequence() }
+                .firstOrNull { "process-${it.pid}-${it.startTicks}" == key }
+        }
+    }
+
+    /** 用户账户动作统一入口：顶部断开与长按菜单共用同一段执行 / 失败提示。 */
+    fun performUserAction(userId: Int, action: AndroidUserAction) {
+
+        if (userActionBusy) return
+
+        userActionBusy = true
+
+        scope.launch {
+
+            try {
+
+                val result = withContext(Dispatchers.IO) {
+                    runUserAction(userId, action)
+                }
+
+                if (result.ok) {
+                    refreshKey += 1
+                } else {
+                    failure = result.reason.ifBlank {
+                        AppStrings.s(R.string.details_operation_failed)
+                    }
+                }
+            } finally {
+                userActionBusy = false
+            }
+        }
+    }
+
+    // 宿主图标点击时读最新的选中行，不能捕获第一次组合时的 null。
+    val activeSelectedUser by rememberUpdatedState(selectedUser)
+    val activeSelectedProcess by rememberUpdatedState(selectedProcess)
+
+    DisposableEffect(usersManager) {
+
+        usersManager.bind { action ->
+
+            when (action) {
+
+                UsersToolbarAction.DISCONNECT -> {
+                    // 顶部入口必须先确认；用户行长按菜单走自己的 onStop，不经过这里。
+                    activeSelectedUser?.let { disconnectConfirmUserId = it.userId }
+                }
+
+                UsersToolbarAction.MANAGE_ACCOUNTS -> openUserSettings(context)
+
+                UsersToolbarAction.OPEN_LOCATION -> {
+                    // 只对进程行生效；用户行 / 未选中时什么也不做。
+                    activeSelectedProcess?.let { process ->
+                        if (hasUserProcessExecutablePath(process)) {
+                            if (isAppProcessExecutable(process.exePath.orEmpty())) {
+                                locationTarget = process
+                            } else {
+                                openProcessLocation(context, process)
+                            }
+                        }
+                    }
+                }
+
+                UsersToolbarAction.SEARCH_ONLINE -> {
+                    // 用户行允许点击但不产生动作；进程行搜图标后面那个进程名称。
+                    activeSelectedProcess?.let { process ->
+                        openWebSearch(context, process.name)
+                    }
+                }
+            }
+        }
+
+        onDispose {
+            usersManager.unbind()
+            usersManager.publish(UsersToolbarState())
+        }
+    }
+
+    LaunchedEffect(
+        selectedRowKey,
+        selectedUser?.userId,
+        selectedProcess?.pid,
+        selectedProcess?.startTicks,
+        selectedProcess?.exePath,
+        userActionBusy
+    ) {
+
+        usersManager.publish(
+            UsersToolbarState(
+                hasSelection = selectedUser != null || selectedProcess != null,
+                selectedProcessCanOpenLocation = selectedProcess != null &&
+                    hasUserProcessExecutablePath(selectedProcess),
+                hasSelectedUser = selectedUser != null,
+                hasSelectedProcess = selectedProcess != null,
+                busy = userActionBusy
+            )
+        )
+    }
+
     LaunchedEffect(refreshKey) {
 
         loaded = false
 
+        // 首次进页面先取一帧；之后严格按设置页的「实时更新速度」轮询。
+        // 「已暂停」时只走空闲 heartbeat，不自动取数，但循环不退出，
+        // 用户改回其它档位后无需退出重进就会恢复刷新。
+        var firstRefreshDone = false
+
         while (true) {
 
-            val next = withContext(Dispatchers.IO) {
-                UIService.instanceOrNull()?.androidUsersTable()
+            val service = UIService.instanceOrNull()
+
+            val allowed = service != null && service.isUiRefreshAllowed()
+
+            // 冷启动就是「已暂停」时，本次启动里这一页第一次进来放行两帧；
+            // 两帧用完 interval 回到 0，之后仍然不自动刷新。
+            val warmup = service != null &&
+                service.isUiRefreshAllowed() &&
+                service.consumeStartupWarmupFrame(SettingsCatalog.PAGE_USERS)
+
+            val interval = if (warmup) {
+                UIService.PAUSED_STARTUP_WARMUP_INTERVAL_MS
+            } else {
+                service?.uiRefreshIntervalMs() ?: 0L
             }
 
-            table = next ?: AndroidUsersTable()
+            if (service != null && allowed) {
 
-            loaded = true
+                if (!firstRefreshDone || interval > 0L) {
 
-            delay(USERS_IDLE_POLL_MS)
+                    val next = withContext(Dispatchers.IO) {
+                        service.androidUsersTable()
+                    }
+
+                    table = next ?: AndroidUsersTable()
+
+                    loaded = true
+
+                    firstRefreshDone = true
+                }
+            }
+
+            delay(if (interval > 0L) interval else USERS_IDLE_POLL_MS)
         }
     }
 
@@ -249,15 +459,50 @@ fun UsersScreen(
         return
     }
 
+    // 页标题搜索框的关键字：跨所有用户，按进程名 / PID / 包名（发布者）筛进程。
+    // 用户 ID、用户名只是分组抬头，不参与匹配；否则输入 "1" 就只会剩下 1 号用户。
+    val searchQuery = UIService.instanceOrNull()
+        ?.pageSearchQuery(PageSearchKeys.USERS)
+        .orEmpty()
+        .trim()
+
+    val displayUsers = remember(table.users, searchQuery) {
+
+        if (searchQuery.isEmpty()) {
+            table.users
+        } else {
+            table.users.mapNotNull { user -> user.filterByProcessQuery(searchQuery) }
+        }
+    }
+
+    if (displayUsers.isEmpty()) {
+
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = AppStrings.s(R.string.search_no_match, searchQuery),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        }
+
+        return
+    }
+
     val maxDiskRate = table.users.maxOfOrNull { it.diskBytesPerSecond } ?: 0L
 
     val maxNetworkRate = table.users
         .mapNotNull { it.networkBytesPerSecond }
         .maxOrNull() ?: 0L
 
-    var widths by remember { mutableStateOf(loadUsersColumnWidths(context)) }
+    var widths by remember { mutableStateOf(initialUsersView.columnWidths) }
 
-    var visibleColumns by remember { mutableStateOf(loadVisibleUsersColumns(context)) }
+    var visibleColumns by remember { mutableStateOf(initialUsersView.visibleColumns) }
 
     val columns = UsersColumn.values().filter { it in visibleColumns }
 
@@ -291,7 +536,9 @@ fun UsersScreen(
                     widths = widths + (column to widthDp)
                 },
                 onColumnWidthCommit = { column, widthDp ->
-                    saveUsersColumnWidth(context, column, widthDp)
+                    val nextWidths = widths + (column to widthDp)
+                    widths = nextWidths
+                    saveUsersView(context, visibleColumns, nextWidths, resourceModes)
                 }
             )
 
@@ -302,9 +549,10 @@ fun UsersScreen(
                 verticalArrangement = Arrangement.Top
             ) {
 
-                table.users.forEach { user ->
+                displayUsers.forEach { user ->
 
-                    val isExpanded = expanded[user.userId] == true
+                    // 搜索时强制展开：命中的进程直接露出来，不用再点一次用户行。
+                    val isExpanded = searchQuery.isNotEmpty() || expanded[user.userId] == true
 
                     item(key = "user-${user.userId}") {
 
@@ -324,8 +572,8 @@ fun UsersScreen(
                                 expanded[user.userId] = !(expanded[user.userId] == true)
                             },
                             onSelect = {
-                                val key = "user-${user.userId}"
-                                selectedRowKey = if (selectedRowKey == key) null else key
+                                // 再次单击同一行保持选中，不取消；点另一行才替换。
+                                selectedRowKey = "user-${user.userId}"
                             },
                             onLongPress = { userMenuTarget = user }
                         )
@@ -335,7 +583,10 @@ fun UsersScreen(
 
                         val processes = user.groups
                             .flatMap { it.processes }
-                            .sortedByDescending { it.cpuPercent }
+                            .sortedWith(
+                                compareBy<UserProcessRow> { it.name.lowercase() }
+                                    .thenBy { it.pid }
+                            )
 
                         if (processes.isEmpty()) {
 
@@ -369,7 +620,8 @@ fun UsersScreen(
                                 maxNetworkRate = maxNetworkRate,
                                 resourceModes = resourceModes,
                                 onSelect = {
-                                    selectedRowKey = if (selectedRowKey == processKey) null else processKey
+                                    // 再次单击同一行保持选中，不取消；点另一行才替换。
+                                    selectedRowKey = processKey
                                 },
                                 onLongPress = { processMenuTarget = process }
                             )
@@ -395,52 +647,45 @@ fun UsersScreen(
             },
             onConnect = {
                 userMenuTarget = null
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runUserAction(user.userId, AndroidUserAction.CONNECT)
-                    }
-                    if (result.ok) {
-                        refreshKey += 1
-                    } else {
-                        failure = result.reason.ifBlank {
-                            AppStrings.s(R.string.details_operation_failed)
-                        }
-                    }
-                }
+                performUserAction(user.userId, AndroidUserAction.CONNECT)
             },
             onStop = {
+                // 长按菜单入口不弹确认，保持原行为；确认框只挂在顶部断开图标上。
                 userMenuTarget = null
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runUserAction(user.userId, AndroidUserAction.STOP)
-                    }
-                    if (result.ok) {
-                        refreshKey += 1
-                    } else {
-                        failure = result.reason.ifBlank {
-                            AppStrings.s(R.string.details_operation_failed)
-                        }
-                    }
-                }
+                performUserAction(user.userId, AndroidUserAction.STOP)
             },
             onSwitch = {
                 userMenuTarget = null
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runUserAction(user.userId, AndroidUserAction.SWITCH)
-                    }
-                    if (result.ok) {
-                        refreshKey += 1
-                    } else {
-                        failure = result.reason.ifBlank {
-                            AppStrings.s(R.string.details_operation_failed)
-                        }
-                    }
-                }
+                performUserAction(user.userId, AndroidUserAction.SWITCH)
             },
             onManage = {
                 userMenuTarget = null
                 openUserSettings(context)
+            }
+        )
+    }
+
+    disconnectConfirmUserId?.let { userId ->
+
+        AlertDialog(
+            onDismissRequest = { disconnectConfirmUserId = null },
+            title = {
+                Text(AppStrings.s(R.string.users_disconnect_title))
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        disconnectConfirmUserId = null
+                        performUserAction(userId, AndroidUserAction.STOP)
+                    }
+                ) {
+                    Text(AppStrings.s(R.string.users_disconnect_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { disconnectConfirmUserId = null }) {
+                    Text(AppStrings.s(R.string.common_cancel))
+                }
             }
         )
     }
@@ -464,8 +709,10 @@ fun UsersScreen(
             },
             onGotoDetails = {
                 processMenuTarget = null
-                UIService.instanceOrNull()?.selectDetailRow(process.pid, process.startTicks)
-                onOpenDetails(process.pid, process.startTicks)
+                // 选中动作交给宿主统一入口：先切「全部进程」，再按 pid / startTicks / 进程名选中。
+                // "—" 是名称缺失时的占位，不能当进程名传过去，否则详情页永远匹配不上。
+                val processName = process.name.trim().takeIf { it.isNotEmpty() && !it.startsWith("—") }
+                onOpenDetails(process.pid, process.startTicks, processName)
             },
             onOpenLocation = {
                 processMenuTarget = null
@@ -540,7 +787,7 @@ fun UsersScreen(
                 } + UsersColumn.USER
 
                 visibleColumns = next
-                saveVisibleUsersColumns(context, next)
+                saveVisibleUsersColumns(context, next, widths, resourceModes)
                 columnMenuVisible = false
             },
             onResourceValues = {
@@ -568,8 +815,9 @@ fun UsersScreen(
             current = resourceModes.modeOf(kind),
             onDismiss = { resourceModeKind = null },
             onSelect = { mode ->
-                resourceModes = resourceModes.with(kind, mode)
-                saveUsersResourceMode(context, kind, mode)
+                val nextModes = resourceModes.with(kind, mode)
+                resourceModes = nextModes
+                saveUsersResourceMode(context, visibleColumns, widths, nextModes)
                 resourceModeKind = null
             }
         )
@@ -663,6 +911,135 @@ fun UsersScreen(
             message = message,
             onDismiss = { failure = null }
         )
+    }
+}
+
+/**
+ * 用户页顶部的三个图标，顺序与 Windows 任务管理器一致：
+ * 断开连接 / 管理用户账户 / 更多。不提供「运行新任务」。
+ *
+ * 点击只发动作，是否成立由 [UsersToolbarState] 和页面当前选中行决定。
+ */
+@Composable
+internal fun UsersToolbarIcons(
+    state: UsersToolbarState,
+    onAction: (UsersToolbarAction) -> Unit,
+    modifier: Modifier = Modifier
+) {
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+
+        UsersToolbarIcon(
+            image = Icons.Default.PersonOff,
+            contentDescription = AppStrings.s(R.string.users_toolbar_disconnect),
+            enabled = state.canDisconnect,
+            onClick = { onAction(UsersToolbarAction.DISCONNECT) }
+        )
+
+        UsersToolbarIcon(
+            image = Icons.Default.ManageAccounts,
+            contentDescription = AppStrings.s(R.string.users_toolbar_manage),
+            enabled = !state.busy,
+            onClick = { onAction(UsersToolbarAction.MANAGE_ACCOUNTS) }
+        )
+
+        UsersOverflowMenu(
+            state = state,
+            onAction = onAction
+        )
+    }
+}
+
+@Composable
+private fun UsersToolbarIcon(
+    image: ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = image,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(20.dp),
+            tint = if (enabled) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+            }
+        )
+    }
+}
+
+/**
+ * 「更多」：与其它页同样从按钮下方展开，只有两项。
+ *
+ * 打开文件位置只对进程行可用；在线搜索在用户行上仍可点击（Windows 也是可点但无动作），
+ * 真正的空操作由页面的动作处理函数保证，这里只决定可用态。
+ */
+@Composable
+private fun UsersOverflowMenu(
+    state: UsersToolbarState,
+    onAction: (UsersToolbarAction) -> Unit
+) {
+
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .clickable(enabled = !state.busy) { expanded = true },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.MoreHoriz,
+                contentDescription = AppStrings.s(R.string.users_toolbar_more),
+                modifier = Modifier.size(20.dp),
+                tint = if (state.busy) {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                }
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+
+            DropdownMenuItem(
+                text = { Text(AppStrings.s(R.string.users_toolbar_open_location)) },
+                enabled = state.canOpenLocation,
+                onClick = {
+                    expanded = false
+                    onAction(UsersToolbarAction.OPEN_LOCATION)
+                }
+            )
+
+            DropdownMenuItem(
+                text = { Text(AppStrings.s(R.string.users_toolbar_search_online)) },
+                enabled = state.canSearchOnline,
+                onClick = {
+                    expanded = false
+                    onAction(UsersToolbarAction.SEARCH_ONLINE)
+                }
+            )
+        }
     }
 }
 
@@ -1056,8 +1433,8 @@ private fun UsersUserRow(
 }
 
 /**
- * 用户行头像：只从 root 通道读系统保存的用户头像；
- * 没有 root 或读不到时退回通用账户图标。
+ * 用户行头像：后端按 root 文件、普通应用 UserManager、OEM PackageManager、
+ * shell UserManager 的顺序尝试；全部读不到时退回通用账户图标。
  */
 @Composable
 private fun UsersUserAvatar(userId: Int) {
@@ -1093,8 +1470,8 @@ private fun UsersUserAvatar(userId: Int) {
 }
 
 /**
- * 读某个 Android 用户的头像：只走 root 读系统保存的
- * `/data/system/users/<id>/photo.*`，读不到返回 null，由界面显示通用图标。
+ * 读某个 Android 用户的头像：交给后端按 root / UserManager / PackageManager /
+ * shell 多通路尝试，全部失败返回 null，由界面显示通用图标。
  */
 private suspend fun loadAndroidUserAvatar(userId: Int): ImageBitmap? =
     withContext(Dispatchers.IO) {
@@ -1770,7 +2147,6 @@ private fun UsersColumnsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(AppStrings.s(R.string.users_select_columns_title)) },
         text = {
             Column(
                 Modifier
@@ -2221,44 +2597,98 @@ private fun readTotalMemoryBytes(context: Context): Long {
     return info.totalMem
 }
 
-/** 用户页列宽单独存，不跟详细信息页的 43 列混在一起。 */
-private const val USERS_WIDTH_PREFS = "users_table_widths"
+/**
+ * 用户页的整份视图存档：可见列 + 列宽 + 三个资源值模式。
+ * 存在 files/config/Users.json；没存档 / 存档坏了时 loadUsersView 会写回默认值。
+ */
+private data class UsersViewSnapshot(
+    val visibleColumns: Set<UsersColumn>,
+    val columnWidths: Map<UsersColumn, Int>,
+    val resourceModes: UsersResourceModes
+)
 
-/** 资源值显示模式（百分比 / 值）单独存，下次进用户页继续生效。 */
-private const val USERS_RESOURCE_PREFS = "users_resource_modes"
+private fun loadUsersView(context: Context): UsersViewSnapshot {
 
-private fun loadUsersResourceModes(context: Context): UsersResourceModes {
+    val defaultWidths = UsersColumn.values().associate { it.name to it.defaultWidthDp }
 
-    val prefs = context.getSharedPreferences(USERS_RESOURCE_PREFS, Context.MODE_PRIVATE)
-
-    return UsersResourceModes(
-        memory = readUsersResourceMode(prefs.getString("memory", null)),
-        disk = readUsersResourceMode(prefs.getString("disk", null)),
-        network = readUsersResourceMode(prefs.getString("network", null))
+    val defaultModes = mapOf(
+        "memory" to "value",
+        "disk" to "value",
+        "network" to "value"
     )
+
+    val state = UsersViewStore.load(
+        context = context,
+        knownColumns = UsersColumn.values().map { it.name }.toSet(),
+        defaultVisible = UsersColumn.values()
+            .filter { it.defaultVisible }
+            .map { it.name }
+            .toSet(),
+        defaultWidths = defaultWidths,
+        defaultResourceModes = defaultModes,
+        minWidth = USERS_COLUMN_MIN_WIDTH_DP,
+        maxWidth = USERS_COLUMN_MAX_WIDTH_DP
+    )
+
+    val visible = state.visibleColumns.mapNotNull { name ->
+        runCatching { UsersColumn.valueOf(name) }.getOrNull()
+    }.toSet() + UsersColumn.USER
+
+    val widths = UsersColumn.values().associateWith { column ->
+        state.columnWidths[column.name] ?: column.defaultWidthDp
+    }
+
+    val modes = UsersResourceModes(
+        memory = readUsersResourceMode(state.resourceModes["memory"]),
+        disk = readUsersResourceMode(state.resourceModes["disk"]),
+        network = readUsersResourceMode(state.resourceModes["network"])
+    )
+
+    return UsersViewSnapshot(visible, widths, modes)
+}
+
+private fun saveUsersView(
+    context: Context,
+    visibleColumns: Set<UsersColumn>,
+    widths: Map<UsersColumn, Int>,
+    resourceModes: UsersResourceModes
+) {
+
+    UsersViewStore.save(
+        context = context,
+        visibleColumns = (visibleColumns + UsersColumn.USER).map { it.name }.toSet(),
+        columnWidths = UsersColumn.values().associate { column ->
+            column.name to (widths[column] ?: column.defaultWidthDp)
+        },
+        resourceModes = mapOf(
+            "memory" to if (resourceModes.memory == UsersResourceMode.PERCENT) "percent" else "value",
+            "disk" to if (resourceModes.disk == UsersResourceMode.PERCENT) "percent" else "value",
+            "network" to if (resourceModes.network == UsersResourceMode.PERCENT) "percent" else "value"
+        )
+    )
+}
+
+private fun saveVisibleUsersColumns(
+    context: Context,
+    columns: Set<UsersColumn>,
+    widths: Map<UsersColumn, Int>,
+    resourceModes: UsersResourceModes
+) {
+    saveUsersView(context, columns, widths, resourceModes)
+}
+
+private fun saveUsersResourceMode(
+    context: Context,
+    columns: Set<UsersColumn>,
+    widths: Map<UsersColumn, Int>,
+    resourceModes: UsersResourceModes
+) {
+    saveUsersView(context, columns, widths, resourceModes)
 }
 
 private fun readUsersResourceMode(value: String?): UsersResourceMode {
 
     return if (value == "percent") UsersResourceMode.PERCENT else UsersResourceMode.VALUE
-}
-
-private fun saveUsersResourceMode(
-    context: Context,
-    kind: UsersResourceKind,
-    mode: UsersResourceMode
-) {
-
-    val key = when (kind) {
-        UsersResourceKind.MEMORY -> "memory"
-        UsersResourceKind.DISK -> "disk"
-        UsersResourceKind.NETWORK -> "network"
-    }
-
-    context.getSharedPreferences(USERS_RESOURCE_PREFS, Context.MODE_PRIVATE)
-        .edit()
-        .putString(key, if (mode == UsersResourceMode.PERCENT) "percent" else "value")
-        .apply()
 }
 
 private fun resourcePercentText(value: Long, base: Long): String {
@@ -2268,65 +2698,6 @@ private fun resourcePercentText(value: Long, base: Long): String {
     val percent = (value.toDouble() / base.toDouble() * 100.0).coerceIn(0.0, 100.0)
 
     return String.format(Locale.getDefault(), "%.0f%%", percent)
-}
-
-private fun loadUsersColumnWidths(context: Context): Map<UsersColumn, Int> {
-
-    val prefs = context.getSharedPreferences(USERS_WIDTH_PREFS, Context.MODE_PRIVATE)
-
-    return UsersColumn.values().associateWith { column ->
-
-        // 旧版只有 col_0..col_5，迁移到按列名存，避免用户已经拖好的宽度丢掉
-        val legacyKey = when (column) {
-            UsersColumn.USER -> "col_0"
-            UsersColumn.STATUS -> "col_1"
-            UsersColumn.CPU -> "col_2"
-            UsersColumn.MEMORY -> "col_3"
-            UsersColumn.DISK -> "col_4"
-            UsersColumn.NETWORK -> "col_5"
-            else -> null
-        }
-
-        val fallback = legacyKey?.let { prefs.getInt(it, column.defaultWidthDp) }
-            ?: column.defaultWidthDp
-
-        prefs.getInt("col_${column.name}", fallback)
-            .coerceIn(USERS_COLUMN_MIN_WIDTH_DP, USERS_COLUMN_MAX_WIDTH_DP)
-    }
-}
-
-private fun saveUsersColumnWidth(context: Context, column: UsersColumn, widthDp: Int) {
-
-    context.getSharedPreferences(USERS_WIDTH_PREFS, Context.MODE_PRIVATE)
-        .edit()
-        .putInt("col_${column.name}", widthDp)
-        .apply()
-}
-
-private const val USERS_VISIBLE_COLUMNS_PREFS = "users_visible_columns"
-
-private fun loadVisibleUsersColumns(context: Context): Set<UsersColumn> {
-
-    val prefs = context.getSharedPreferences(USERS_VISIBLE_COLUMNS_PREFS, Context.MODE_PRIVATE)
-
-    val saved = prefs.getStringSet("columns", null)
-        ?: return UsersColumn.values()
-            .filter { it.defaultVisible }
-            .toSet()
-
-    val parsed = saved.mapNotNull { name ->
-        runCatching { UsersColumn.valueOf(name) }.getOrNull()
-    }.toSet()
-
-    return parsed + UsersColumn.USER
-}
-
-private fun saveVisibleUsersColumns(context: Context, columns: Set<UsersColumn>) {
-
-    context.getSharedPreferences(USERS_VISIBLE_COLUMNS_PREFS, Context.MODE_PRIVATE)
-        .edit()
-        .putStringSet("columns", columns.map { it.name }.toSet())
-        .apply()
 }
 
 private fun fraction(value: Long, max: Long): Double {

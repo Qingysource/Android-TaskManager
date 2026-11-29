@@ -12,7 +12,7 @@
  *                    本页按快照里的 refreshIntervalMs 轮询读，不自己计时
  *
  * 交互（按需求逐条对应）：
- * - 点任意一格：选中它所在的那一整行（也就是那个进程），并上报 selectDetailRow(pid)；
+ * - 点任意一格：选中它所在的那一整行（也就是那个进程），并上报 selectDetailRow(pid, startTicks, name)；
  *   为了"点下去立刻有反应"，本页带一份 pendingSelectedIdentity 乐观高亮，下一轮快照到了以服务值为准；
  * - 长按任意一格：弹出测试对话框，并把 PID 通过 onDetailRowLongPressed(pid) 报给 UIService；
  * - 点表头任意一格：上报 sortDetailTableBy(该列)，下一次刷新时整表按该统计值由高到低重排；
@@ -94,18 +94,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -113,6 +121,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -121,6 +130,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -132,6 +142,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -144,6 +155,10 @@ import androidx.compose.ui.unit.dp
 import com.android.taskmanager.data.AndroidService
 import com.android.taskmanager.data.ProcessIconCache
 import com.android.taskmanager.data.ProcessScope
+import com.android.taskmanager.SettingsCatalog
+import com.android.taskmanager.manager.DetailsToolbarAction
+import com.android.taskmanager.manager.DetailsToolbarState
+import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.service.UIService
 
 import kotlin.math.abs
@@ -166,12 +181,11 @@ val DetailsPageState: PageState = PageState.IMPLEMENTED
 private const val DETAIL_IDLE_POLL_MS = 800L
 
 /**
- * 搜索框在本页登记用的页名。
+ * 搜索框在本页登记用的稳定 key。
  *
- * 这是**登记用的内部标识**，不是界面上显示的文字：UIService 按这个字符串存"这一页的搜索词"，
- * 一旦跟着语言变，切语言后搜索状态就会丢。所以这里保持固定值，标题文案另走 R.string。
+ * 这是**登记用的内部标识**，不是界面上显示的文字；标题文案另走 R.string。
  */
-private const val SEARCH_PAGE_DETAIL = "详细信息"
+private val SEARCH_PAGE_DETAIL = PageSearchKeys.DETAILS
 
 /**
  * 表格最前面给进程图标留出的列宽。
@@ -202,22 +216,35 @@ private val COLUMN_RESIZE_TOUCH_WIDTH = 8.dp
 private const val COLUMN_MIN_WIDTH_DP = 64
 private const val COLUMN_MAX_WIDTH_DP = 640
 
-/** 该进程是否匹配搜索关键字：名称 / 包名（发布者）/ PID 三个口径，忽略大小写。 */
-private fun processMatchesQuery(row: ProcessRow, query: String): Boolean {
+/**
+ * 该进程是否匹配搜索关键字：名称 / 包名（发布者）/ PID，忽略大小写。
+ *
+ * 描述列是可选列：只有当前表格确实勾选了「描述」列时，才把描述文本放进索引；
+ * 没启用这一列时页面没有“用户能看到”的描述数据，就不应该因为它命中。
+ */
+private fun processMatchesQuery(
+    row: ProcessRow,
+    query: String,
+    descriptionColumnVisible: Boolean
+): Boolean {
 
     if (query.isEmpty()) return true
 
-    val needle = query.lowercase()
-
     // 名称：优先用表格里「名称」列的值（用户看到的就是它），该列被隐藏时回落到行自带的名字
-    val name = (row.values[DetailColumnId.NAME] ?: row.name).lowercase()
+    val name = row.values[DetailColumnId.NAME] ?: row.name
 
-    val packageName = row.values[DetailColumnId.PACKAGE_NAME].orEmpty().lowercase()
+    val packageName = row.values[DetailColumnId.PACKAGE_NAME]
 
     // PID：用"显示值"，与表格里看到的一致（真实数据里就是进程 PID）
-    val pidText = row.displayPid.toString()
+    val pidText = row.displayPid
 
-    return name.contains(needle) || packageName.contains(needle) || pidText.contains(needle)
+    return SearchMatcher.matches(
+        query,
+        name,
+        packageName,
+        pidText,
+        if (descriptionColumnVisible) row.values[DetailColumnId.DESCRIPTION] else null
+    )
 }
 
 /**
@@ -316,6 +343,9 @@ fun DetailsScreen(
     // 菜单与各种"对外跳页"都要用：统一在这里取一次
     val context = LocalContext.current
 
+    // 顶部两枚图标的通道（结束任务 / 更多）：选中行由本页算，动作也在本页执行。
+    val detailsManager = remember { PageManagers.details() }
+
     // 转储落盘的实际动作：成功攒一条 dumpResult（成功对话框），
     // 失败一律走 killFailure —— 与结束进程失败共用同一套「无法完成该操作。拒绝访问。」。
     // 点了就直接转，不再弹确认框。
@@ -353,6 +383,31 @@ fun DetailsScreen(
                 dumpGrantTarget = null
 
                 killFailure = result.reason
+            }
+        }
+    }
+
+    /**
+     * 打开属性页：长按菜单和顶部「属性」共用同一段。
+     *
+     * 属性要全部列：单独走一次全字段快照查询，再挑出这一行；
+     * 目标在查询期间被换掉时，旧结果直接丢弃。
+     */
+    val openProperties: (ProcessRow) -> Unit = { target ->
+
+        propsTarget = target
+        propsFullRow = null
+        propsLoading = true
+
+        killScope.launch {
+
+            val full = withContext(Dispatchers.IO) {
+                UIService.instanceOrNull()?.detailProcessFullRow(target.pid, target.startTicks)
+            }
+
+            if (propsTarget?.pid == target.pid && propsTarget?.startTicks == target.startTicks) {
+                propsFullRow = full
+                propsLoading = false
             }
         }
     }
@@ -400,12 +455,18 @@ fun DetailsScreen(
 
             val api = UIService.instanceOrNull()
 
+            var warmup = false
+
             if (api != null && api.isUiRefreshAllowed()) {
 
-                if (!firstRefreshDone) {
-                    firstRefreshDone = true
+                // 冷启动就是「已暂停」时，本页第一次进入放行两帧：
+                // 第一帧先把表建起来，第二帧在一秒后补上真实值。
+                warmup = api.consumeStartupWarmupFrame(SettingsCatalog.PAGE_DETAILS)
 
-                    api.refreshDetailNow()
+                if (!firstRefreshDone || warmup) {
+                    // 只有真的排上了才记为"采过一次"；如果刚好撞上别的页在采，
+                    // 这里会拿到 false，下一轮空闲间隔再补，别让表格一直是旧范围的行。
+                    firstRefreshDone = api.refreshDetailNow()
                 }
 
                 table = api.detailTable()
@@ -414,7 +475,11 @@ fun DetailsScreen(
                 pendingSelectedIdentity = null
             }
 
-            val interval = table.refreshIntervalMs
+            val interval = if (warmup) {
+                UIService.PAUSED_STARTUP_WARMUP_INTERVAL_MS
+            } else {
+                table.refreshIntervalMs
+            }
 
             delay(if (interval > 0L) interval else DETAIL_IDLE_POLL_MS)
         }
@@ -423,7 +488,12 @@ fun DetailsScreen(
     PageShell(
         // 顶部直接就是表格：当前页由应用标题栏 / 横屏页名行统一指示，页面里不再重复画标题
         // 表格自己要"横向 + 纵向"二维滚动，这里不能再套一层整页纵向滚动
-        scrollable = false
+        scrollable = false,
+        // 表格是"内容区"本身，必须贴住左上角：左右/上下内边距全部清零，
+        // 否则 PageShell 默认的 24dp 会把表头推到 x=24dp、顶部再空一截。
+        horizontalPadding = 0.dp,
+        topPadding = 0.dp,
+        bottomPadding = 0.dp
     ) {
 
         // ---------- 页标题搜索框的关键字（在 UIService 里，页面只读） ----------
@@ -433,25 +503,58 @@ fun DetailsScreen(
             .orEmpty()
             .trim()
 
+        // 描述列是可选列：只有当前可见列里确实有它，描述文本才参与搜索索引。
+        val descriptionColumnVisible = table.columns.any { it.id == DetailColumnId.DESCRIPTION }
+
         // 筛的是"已经排好序的行"，不重新排序、也不重新请求快照：
         // 关键字只是在显示层过滤，快照本身（以及 UIService 侧的选中状态）保持原样。
-        val visibleRows = remember(table.rows, searchQuery) {
+        val visibleRows = remember(table.rows, searchQuery, descriptionColumnVisible) {
 
             if (searchQuery.isEmpty()) {
                 table.rows
             } else {
-                table.rows.filter { processMatchesQuery(it, searchQuery) }
+                table.rows.filter {
+                    processMatchesQuery(it, searchQuery, descriptionColumnVisible)
+                }
             }
         }
 
-        // 选中进程的身份：本地草稿优先（点下去立刻高亮），下一轮快照到了用服务值。
-        // 身份是 "pid/startTicks" 而不是纯 pid —— PID 会被系统复用，只比 pid 会高亮到别人身上。
-        val selectedIdentity = pendingSelectedIdentity
-            ?: table.selectedPid?.let { pid ->
-                val startTicks = table.selectedStartTicks
+        // 选中进程：本地草稿优先（点下去立刻高亮），下一轮快照到了用服务值。
+        // 服务端可能只有 pid + 进程名（跨页跳转拿不到 startTicks），所以不能只靠
+        // "pid/startTicks" 字符串比较；这里先在当前可见行里 find 到真正的目标行。
+        val pendingIdentity = pendingSelectedIdentity
 
-                if (startTicks != null && startTicks >= 0L) "$pid/$startTicks" else "$pid"
+        val selectedTargetRow = if (pendingIdentity != null) {
+            // 本地点选后、下一次快照回来前：严格按这次点的那一行找，找不到就当作没选中，
+            // 不要回退到服务端上一次的选中状态，否则会短暂高亮/操作到另一个进程。
+            visibleRows.firstOrNull { it.identity() == pendingIdentity }
+        } else {
+            table.selectedPid?.let { pid ->
+
+                val startTicks = table.selectedStartTicks
+                val name = table.selectedName?.trim()?.takeIf { it.isNotEmpty() }
+
+                visibleRows.firstOrNull { row ->
+
+                    if (row.pid != pid) return@firstOrNull false
+
+                    when {
+                        // 双方都有启动时刻：这是最强身份，必须对上。
+                        startTicks != null && startTicks >= 0L && row.startTicks >= 0L ->
+                            row.startTicks == startTicks
+
+                        // 缺 startTicks：用进程名兜底，避免 PID 复用后认错。
+                        name != null -> row.name.trim() == name
+
+                        // 两个字段都没有，只能按 pid 认（旧行为）。
+                        else -> true
+                    }
+                }
             }
+        }
+
+        // 高亮与操作都以"当前表里真实找到的那一行"为准；找不到就是没选中。
+        val selectedIdentity = selectedTargetRow?.identity()
 
         // 表格上方不再放任何说明文字：来源 / 行数 / 排序 / 选中 / 操作提示全部去掉，
         // 顶部直接就是表头。
@@ -460,25 +563,57 @@ fun DetailsScreen(
         // 缺启动时刻（-1）就不是"一个确定的进程"，按钮直接置灰，绝不拿 pid 单独去杀 ——
         // 目标退出后 PID 会被复用，只凭 pid 会结束掉另一个进程。
         // 注意 0 是合法值（init 的 starttime 就是 0），不能当作"没有"。
-        val killCandidate = selectedIdentity?.let { identity ->
+        val killCandidate = selectedTargetRow?.takeIf { row ->
+            row.pid > 0 && row.startTicks >= 0L
+        }
 
-            val parts = identity.split('/')
+        // 顶部「更多 → 属性」用同一个选中行；启动时刻未知的行也能看属性。
+        val selectedToolbarRow = selectedTargetRow
 
-            val pid = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val activeSelectedRow by rememberUpdatedState(selectedToolbarRow)
+        val activeKillCandidate by rememberUpdatedState(killCandidate)
 
-            val ticks = parts.getOrNull(1)?.toLongOrNull() ?: -1L
+        DisposableEffect(detailsManager) {
 
-            if (pid <= 0 || ticks < 0L) {
-                null
-            } else {
-                // 被筛掉的行不认：看不见的行不该还能点AppStrings.s(R.string.details_end_process)
-                visibleRows.firstOrNull { it.pid == pid && it.startTicks == ticks }
+            detailsManager.bind { action ->
+
+                when (action) {
+
+                    // 顶部结束任务只负责打开原有确认框，真正发命令仍在确认按钮里。
+                    DetailsToolbarAction.END_TASK -> {
+                        activeKillCandidate?.let { killRequest = it }
+                    }
+
+                    DetailsToolbarAction.PROPERTIES -> {
+                        activeSelectedRow?.let { openProperties(it) }
+                    }
+                }
+            }
+
+            onDispose {
+                detailsManager.unbind()
+                detailsManager.publish(DetailsToolbarState())
             }
         }
 
+        LaunchedEffect(
+            selectedToolbarRow?.pid,
+            selectedToolbarRow?.startTicks,
+            killCandidate?.pid,
+            killCandidate?.startTicks
+        ) {
+
+            detailsManager.publish(
+                DetailsToolbarState(
+                    hasSelectedProcess = selectedToolbarRow != null,
+                    canEndTask = killCandidate != null
+                )
+            )
+        }
+
         // ---------- 表格本体：占满剩余高度 ----------
-        // 不再在表头上方留 Spacer：PageShell 已经只留 8dp 顶部，
-        // 这里再加 6dp 会让详细信息页比其它页多一截空隙。
+        // 不再在表头上方留 Spacer：PageShell 已经没有内边距，
+        // 这里再加任何间距都会让表头离开内容区左上角。
         DetailTableBody(
             table = table,
 
@@ -509,7 +644,7 @@ fun DetailsScreen(
                 // 先本地高亮（点下去立刻有反应），再报给 UIService
                 pendingSelectedIdentity = row.identity()
 
-                UIService.instanceOrNull()?.selectDetailRow(row.pid, row.startTicks)
+                UIService.instanceOrNull()?.selectDetailRow(row.pid, row.startTicks, row.name)
             },
 
             onLongPressRow = { row ->
@@ -517,7 +652,7 @@ fun DetailsScreen(
                 // 长按也顺带选中这一行，然后把 pid + startTicks 一起报给 UIService（页面不自己攒状态）
                 pendingSelectedIdentity = row.identity()
 
-                UIService.instanceOrNull()?.selectDetailRow(row.pid, row.startTicks)
+                UIService.instanceOrNull()?.selectDetailRow(row.pid, row.startTicks, row.name)
 
                 UIService.instanceOrNull()?.onDetailRowLongPressed(row.pid, row.startTicks)
 
@@ -791,25 +926,7 @@ fun DetailsScreen(
 
                     DetailMenuAction.WEB_SEARCH -> openWebSearch(context, target)
 
-                    DetailMenuAction.PROPERTIES -> {
-
-                        propsTarget = target
-                        propsFullRow = null
-                        propsLoading = true
-
-                        // 属性页要全部列：单独走一次全字段快照查询，再挑出这一行
-                        killScope.launch {
-
-                            val full = withContext(Dispatchers.IO) {
-                                UIService.instanceOrNull()?.detailProcessFullRow(target.pid, target.startTicks)
-                            }
-
-                            if (propsTarget?.pid == target.pid && propsTarget?.startTicks == target.startTicks) {
-                                propsFullRow = full
-                                propsLoading = false
-                            }
-                        }
-                    }
+                    DetailMenuAction.PROPERTIES -> openProperties(target)
 
                     DetailMenuAction.SERVICE -> {
 
@@ -2756,6 +2873,21 @@ private fun DetailTableBody(
 
     val verticalState = rememberScrollState()
 
+    // 跨页跳转/点选后，把选中行滚进可视区：Windows 的「转到详细信息」也是这个行为。
+    // 只给选中行挂 requester，避免每一行都建一个协程。
+    val selectedBringIntoView = remember { BringIntoViewRequester() }
+
+    LaunchedEffect(selectedIdentity) {
+
+        if (selectedIdentity != null) {
+
+            // 等一帧：行刚被铺进表里，布局完成后再请求滚动才有效。
+            withFrameNanos { }
+
+            runCatching { selectedBringIntoView.bringIntoView() }
+        }
+    }
+
     /**
      * 拖动过程中的列宽预览（列 id -> dp）。
      *
@@ -2864,6 +2996,8 @@ private fun DetailTableBody(
                             table = displayTable,
                             row = row,
                             selectedIdentity = selectedIdentity,
+                            bringIntoViewRequester = selectedBringIntoView
+                                .takeIf { row.identity() == selectedIdentity },
                             onSelectRow = onSelectRow,
                             onLongPressRow = onLongPressRow
                         )
@@ -3122,6 +3256,8 @@ private fun DetailDataRow(
 
     selectedIdentity: String?,
 
+    bringIntoViewRequester: BringIntoViewRequester?,
+
     onSelectRow: (ProcessRow) -> Unit,
     onLongPressRow: (ProcessRow) -> Unit
 ) {
@@ -3147,8 +3283,15 @@ private fun DetailDataRow(
         }
     }
 
+    val bringIntoViewModifier = if (bringIntoViewRequester != null) {
+        Modifier.bringIntoViewRequester(bringIntoViewRequester)
+    } else {
+        Modifier
+    }
+
     Row(
         modifier = Modifier
+            .then(bringIntoViewModifier)
             .background(
                 if (isSelected) {
                     MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
@@ -3396,4 +3539,94 @@ private fun DetailColumnPickerDialog(
             }
         }
     )
+}
+
+/**
+ * 详细信息页顶部两枚图标：结束任务 / 更多（属性）。
+ *
+ * 与 Windows 任务管理器一致：结束任务只留图标，不带文字；更多菜单只有「属性」一项。
+ * 两项都只作用于当前选中的进程，选中行由页面发布到 DetailsToolbarState。
+ */
+@Composable
+internal fun DetailsToolbarIcons(
+    state: DetailsToolbarState,
+    onAction: (DetailsToolbarAction) -> Unit,
+    modifier: Modifier = Modifier
+) {
+
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .clickable(enabled = state.canEndTask) {
+                    onAction(DetailsToolbarAction.END_TASK)
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Block,
+                contentDescription = AppStrings.s(R.string.details_toolbar_end_task),
+                modifier = Modifier.size(20.dp),
+                tint = if (state.canEndTask) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                }
+            )
+        }
+
+        DetailsOverflowMenu(
+            state = state,
+            onAction = onAction
+        )
+    }
+}
+
+/** 「更多」：只有「属性」一项，没有选中进程时置灰。 */
+@Composable
+private fun DetailsOverflowMenu(
+    state: DetailsToolbarState,
+    onAction: (DetailsToolbarAction) -> Unit
+) {
+
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(17.dp))
+                .clickable { expanded = true },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.MoreHoriz,
+                contentDescription = AppStrings.s(R.string.details_toolbar_more),
+                modifier = Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurface
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+
+            DropdownMenuItem(
+                text = { Text(AppStrings.s(R.string.details_toolbar_properties)) },
+                enabled = state.canProperties,
+                onClick = {
+                    expanded = false
+                    onAction(DetailsToolbarAction.PROPERTIES)
+                }
+            )
+        }
+    }
 }

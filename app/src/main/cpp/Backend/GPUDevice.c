@@ -677,6 +677,29 @@ static bool gpu_has_vendor(const TmDeviceRef *out, int count, int vendor)
     return false;
 }
 
+/**
+ * 登记表里有没有 Mali 卡。
+ *
+ * 只按名字 / 节点路径判断，不依赖 SoC 厂商识别：某些 OEM 把 soc0/machine
+ * 写成机型代号，gpu_soc_vendor 会落到 UNKNOWN；这时卡片本身仍叫 "ARM Mali …"，
+ * 靠这个名字就能确认 mediatek-drm 是同一颗核的显示节点。
+ */
+static bool gpu_has_mali(const TmDeviceRef *out, int count)
+{
+    if (out == NULL) {
+        return false;
+    }
+
+    for (int k = 0; k < count; k++) {
+
+        if (gpu_text_contains(out[k].name, "mali") || gpu_text_contains(out[k].path, "mali")) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 /** DRM 驱动名 -> 厂商；认不出来返回 UNKNOWN（卡片仍然登记，名字退成 "GPU"）。 */
 static int gpu_vendor_of_driver(const char *driver)
 {
@@ -696,6 +719,16 @@ static int gpu_vendor_of_driver(const char *driver)
     if (strcasecmp(driver, "msm") == 0 || strcasecmp(driver, "msm_drm") == 0
         || strcasecmp(driver, "kgsl") == 0) {
         return TM_GPU_VENDOR_QUALCOMM;
+    }
+
+    // 联发科的显示节点走 mediatek-drm：它只是 DRM/显示控制器，
+    // 真正的 3D 核在同一台机器上由 /sys/class/misc/maliN 报出来。
+    // 这里必须把 mediatek-drm 归到联发科，后面的同厂商去重才能生效。
+    if (strcasecmp(driver, "mediatek-drm") == 0
+        || strcasecmp(driver, "mediatek_drm") == 0
+        || strcasecmp(driver, "mtk-drm") == 0
+        || strcasecmp(driver, "mtk_drm") == 0) {
+        return TM_GPU_VENDOR_MEDIATEK;
     }
 
     if (strcasecmp(driver, "virtio_gpu") == 0) {
@@ -751,6 +784,17 @@ static int gpu_register_drm_card(TmDeviceRef *out, int capacity, int count, TmGp
     // 但老内核 / kgsl 整个不可读时，msm 的 cardN 是唯一线索，必须收下。
     if (vendor == TM_GPU_VENDOR_QUALCOMM
         && gpu_has_vendor(out, count, TM_GPU_VENDOR_QUALCOMM)) {
+        return count;
+    }
+
+    // 联发科：和上面高通同一套策略。Mali 节点（mali0）已经登记过时，
+    // mediatek-drm 的 card0 只是显示/DRM 节点，不再算第二颗 GPU。
+    // 只有 mali0 / mali1 完全不可读（count 里没有 ARM / MediaTek 卡）时，
+    // 才让 mediatek-drm 作为唯一的兜底登记。
+    if (vendor == TM_GPU_VENDOR_MEDIATEK
+        && (gpu_has_mali(out, count)
+            || gpu_has_vendor(out, count, TM_GPU_VENDOR_MEDIATEK)
+            || gpu_has_vendor(out, count, TM_GPU_VENDOR_ARM))) {
         return count;
     }
 

@@ -23,10 +23,10 @@
  *   不常驻高频采样线程。
  *
  * 列顺序（表头单行）：名称 | CPU 时间 | 网络 | 按流量计费的网络 | 通知
- * | 不按流量计费的网络 | 下载 | 上载。名称固定不可隐藏，其余 7 项可在「选择列」里勾选。
- * 点击表头列头排序（默认 CPU 时间降序；同列再点切换升降序，空值恒排最后）；长按表头这一排打开「选择列」，
- * 点击任一项立即切换并关闭。选择结果持久化在 SharedPreferences
- * （[APP_HISTORY_VISIBLE_COLUMNS_PREFS]），表头 / 行 / 总宽度按可见列动态计算。
+ * | 不按流量计费的网络 | 下载 | 上载。名称固定不可隐藏；其余 7 项默认只开
+ * CPU 时间 / 网络 / 通知，用户可在「选择列」里勾选其他列。选择结果持久化在
+ * 页面专属存档 files/config/AppHistory.json（[AppHistoryViewStore]），
+ * 表头 / 行 / 总宽度按可见列动态计算。存档不存在或损坏时写回默认三列。
  *
  * 取数入口：UIService.appHistoryTable()（IPageDataApi），页面不自己调上游。
  */
@@ -74,7 +74,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,6 +96,9 @@ import androidx.compose.ui.unit.dp
 import com.android.taskmanager.data.AppHistoryRow
 import com.android.taskmanager.data.AppHistoryTable
 import com.android.taskmanager.data.ProcessIconCache
+import com.android.taskmanager.manager.PageManagers
+import com.android.taskmanager.service.AppHistoryViewStore
+import com.android.taskmanager.SettingsCatalog
 import com.android.taskmanager.service.UIService
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -107,12 +112,21 @@ import kotlinx.coroutines.withContext
 val ApphistoryPageState: PageState = PageState.IMPLEMENTED
 
 /** 本页轮询间隔：只在页面可见时跑；离开组合即停。 */
-private const val APP_HISTORY_POLL_MS = 2_000L
+/**
+ * 「实时更新速度 = 已暂停」以及服务未就绪时的空闲心跳。
+ *
+ * 自动刷新的真实间隔不写死在这里，统一由 UIService.uiRefreshIntervalMs() 按设置页下发；
+ * 这个常量只负责让暂停状态下的循环继续转，换档后能自动恢复。
+ */
+private const val APP_HISTORY_IDLE_POLL_MS = 1_000L
 
-/** 选择列持久化：与用户页同一套做法（SharedPreferences + StringSet）。 */
-private const val APP_HISTORY_VISIBLE_COLUMNS_PREFS = "app_history_visible_columns"
-
-private const val APP_HISTORY_VISIBLE_COLUMNS_KEY = "columns"
+/** 应用历史记录页的默认可见列：名称固定，其余默认只开 CPU 时间 / 网络 / 通知。 */
+private val APP_HISTORY_DEFAULT_VISIBLE_COLUMNS = setOf(
+    AppHistoryColumn.NAME,
+    AppHistoryColumn.CPU,
+    AppHistoryColumn.NETWORK,
+    AppHistoryColumn.NOTIFICATION
+)
 
 /**
  * 本页的列定义，枚举顺序就是表头 / 对话框里的展示顺序。
@@ -135,14 +149,6 @@ private enum class AppHistoryColumn(
     UPLOAD(R.string.app_history_col_upload, 90)
 }
 
-/** 旧版本偏好里没有的新增列：迁移时默认可见，但不把用户先前取消的旧列强行打开。 */
-private val APP_HISTORY_NEW_DEFAULT_COLUMNS = setOf(
-    AppHistoryColumn.NETWORK,
-    AppHistoryColumn.NOTIFICATION,
-    AppHistoryColumn.DOWNLOAD,
-    AppHistoryColumn.UPLOAD
-)
-
 /** 应用历史记录页面入口，由 MainActivity 的 PageContent() 调用。 */
 @Composable
 fun ApphistoryScreen() {
@@ -151,16 +157,25 @@ fun ApphistoryScreen() {
 
     val scope = rememberCoroutineScope()
 
-    var table by remember { mutableStateOf<AppHistoryTable?>(null) }
+    // 行选择由进程级管理器持有：MainActivity 右上角菜单也要看同一份选中包名。
+    val appHistoryManager = remember { PageManagers.appHistory(context) }
 
-    var visibleColumns by remember {
-        mutableStateOf(loadVisibleAppHistoryColumns(context))
+    val selectedPackage by appHistoryManager.selectedPackage.collectAsState()
+
+    // 离开页面就清空：下次刚切进来时没有任何选中项，菜单里的“打开应用”默认禁用。
+    DisposableEffect(appHistoryManager) {
+        onDispose { appHistoryManager.clearSelection() }
     }
 
-    var columnMenuVisible by remember { mutableStateOf(false) }
+    var table by remember { mutableStateOf<AppHistoryTable?>(null) }
 
-    // 行选择：整表单选；点同一行取消，点另一个包替换。轮询刷新后按包名保留选中
-    var selectedPackage by remember { mutableStateOf<String?>(null) }
+    val initialView = remember { loadAppHistoryView(context) }
+
+    var visibleColumns by remember { mutableStateOf(initialView.visibleColumns) }
+
+    var columnWidths by remember { mutableStateOf(initialView.columnWidths) }
+
+    var columnMenuVisible by remember { mutableStateOf(false) }
 
     // 长按某一行弹出的「切换到」菜单目标
     var switchTarget by remember { mutableStateOf<AppHistoryRow?>(null) }
@@ -169,9 +184,12 @@ fun ApphistoryScreen() {
 
     val horizontalState = rememberScrollState()
 
-    // 默认按 CPU 时间降序；点其他列首次降序、再点升序，空值恒排最后
-    var sortColumn by remember { mutableStateOf(AppHistoryColumn.CPU) }
-    var sortAscending by remember { mutableStateOf(false) }
+    // 默认按名称升序；点其他列首次降序、再点升序，空值恒排最后。
+    // sortTouched 只负责「表头箭头」：默认名称排序属于隐式状态，名称列上不画箭头，
+    // 用户真的点过表头之后才显示当前排序列和升降序。
+    var sortColumn by remember { mutableStateOf(AppHistoryColumn.NAME) }
+    var sortAscending by remember { mutableStateOf(true) }
+    var sortTouched by remember { mutableStateOf(false) }
 
     // 每次进页面都从表格左上角开始，不沿用上次横向滚动位置
     LaunchedEffect(Unit) { horizontalState.scrollTo(0) }
@@ -181,29 +199,58 @@ fun ApphistoryScreen() {
 
     val columns = AppHistoryColumn.values().filter { it in visibleColumns }
 
-    val totalWidth = columns.sumOf { it.widthDp }.dp
+    val totalWidth = columns.sumOf { columnWidths[it] ?: it.widthDp }.dp
 
-    // 进入页面开账 + 轮询；离开组合（切走页面）协程自动取消，采样随之停止
+    // 进入页面开账 + 轮询；离开组合（切走页面）协程自动取消，采样随之停止。
+    // 刷新节奏跟设置页的「实时更新速度」：高 0.5s / 常规 1s / 低 4s / 已暂停不自动取数。
     LaunchedEffect(Unit) {
 
-        val service = UIService.instanceOrNull()
+        var begunService: UIService? = null
 
-        if (service == null) {
-            // 服务还没起来：等一轮再进循环，不空转
-            delay(APP_HISTORY_POLL_MS)
-        } else {
-            service.appHistoryBegin()
-        }
+        var firstRefreshDone = false
 
         while (true) {
 
-            val next = withContext(Dispatchers.IO) {
-                UIService.instanceOrNull()?.appHistoryTable()
+            val service = UIService.instanceOrNull()
+
+            val allowed = service != null && service.isUiRefreshAllowed()
+
+            // 冷启动就是「已暂停」时，这一页本次启动第一次进来放行两帧；
+            // 两帧后回到 0 间隔，仍然不自动刷新。
+            val warmup = service != null &&
+                service.isUiRefreshAllowed() &&
+                service.consumeStartupWarmupFrame(SettingsCatalog.PAGE_APP_HISTORY)
+
+            val interval = if (warmup) {
+                UIService.PAUSED_STARTUP_WARMUP_INTERVAL_MS
+            } else {
+                service?.uiRefreshIntervalMs() ?: 0L
             }
 
-            if (next != null) table = next
+            if (service != null && allowed) {
 
-            delay(APP_HISTORY_POLL_MS)
+                // 服务重建后要重新开账；同一次页面停留只开一次，避免清空累计。
+                if (begunService !== service) {
+
+                    service.appHistoryBegin()
+
+                    begunService = service
+
+                    firstRefreshDone = false
+                }
+
+                // 首次进页面先取一帧；「已暂停」时仅这一帧，之后不自动更新。
+                if (!firstRefreshDone || interval > 0L) {
+
+                    table = withContext(Dispatchers.IO) {
+                        service.appHistoryTable()
+                    }
+
+                    firstRefreshDone = true
+                }
+            }
+
+            delay(if (interval > 0L) interval else APP_HISTORY_IDLE_POLL_MS)
         }
     }
 
@@ -222,7 +269,7 @@ fun ApphistoryScreen() {
                 } + AppHistoryColumn.NAME
 
                 visibleColumns = next
-                saveVisibleAppHistoryColumns(context, next)
+                saveAppHistoryView(context, next, columnWidths)
                 columnMenuVisible = false
             }
         )
@@ -245,7 +292,7 @@ fun ApphistoryScreen() {
                         .fillMaxWidth()
                         .clickable {
                             switchTarget = null
-                            launchAppActivity(context, target.packageName)
+                            appHistoryManager.openApp(target.packageName)
                         }
                         .padding(horizontal = 4.dp, vertical = 10.dp),
                     style = MaterialTheme.typography.bodyMedium,
@@ -283,6 +330,39 @@ fun ApphistoryScreen() {
     ) {
 
         val snapshot = table
+
+        // 页标题搜索框的关键字：按应用名 / 包名（发布者）筛选，忽略大小写。
+        val searchQuery = UIService.instanceOrNull()
+            ?.pageSearchQuery(PageSearchKeys.APP_HISTORY)
+            .orEmpty()
+            .trim()
+
+        val filteredRows = remember(snapshot?.rows, searchQuery) {
+
+            val rows = snapshot?.rows.orEmpty()
+
+            if (searchQuery.isEmpty()) {
+                rows
+            } else {
+                rows.filter { row ->
+                    SearchMatcher.matches(searchQuery, row.label, row.packageName)
+                }
+            }
+        }
+
+        val displayRows = remember(
+            filteredRows,
+            sortColumn,
+            sortAscending,
+            snapshot?.cpuAvailable
+        ) {
+            sortHistoryRows(
+                rows = filteredRows,
+                column = sortColumn,
+                ascending = sortAscending,
+                cpuAvailable = snapshot?.cpuAvailable == true
+            )
+        }
 
         // 顶部两段：开账时刻文案 + 可点击的「删除使用情况历史记录」
         if (snapshot != null) {
@@ -367,21 +447,24 @@ fun ApphistoryScreen() {
                 }
             }
 
-            else -> {
+            displayRows.isEmpty() -> {
 
-                val displayRows = remember(
-                    snapshot.rows,
-                    sortColumn,
-                    sortAscending,
-                    snapshot.cpuAvailable
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    sortHistoryRows(
-                        rows = snapshot.rows,
-                        column = sortColumn,
-                        ascending = sortAscending,
-                        cpuAvailable = snapshot.cpuAvailable
+                    Text(
+                        text = AppStrings.s(R.string.search_no_match, searchQuery),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
                     )
                 }
+            }
+
+            else -> {
 
                 // 表头 + 行：横向滚动；纵向滚动由 LazyColumn 自己管
                 Box(
@@ -394,10 +477,13 @@ fun ApphistoryScreen() {
 
                         AppHistoryHeader(
                             columns = columns,
+                            widths = columnWidths,
                             totalWidth = totalWidth,
                             sortColumn = sortColumn,
                             sortAscending = sortAscending,
+                            sortIndicatorVisible = sortTouched,
                             onSort = { column ->
+                                sortTouched = true
                                 if (sortColumn == column) {
                                     sortAscending = !sortAscending
                                 } else {
@@ -405,7 +491,15 @@ fun ApphistoryScreen() {
                                     sortAscending = false
                                 }
                             },
-                            onLongPress = { columnMenuVisible = true }
+                            onLongPress = { columnMenuVisible = true },
+                            onColumnWidthChange = { column, widthDp ->
+                                columnWidths = columnWidths + (column to widthDp)
+                            },
+                            onColumnWidthCommit = { column, widthDp ->
+                                val nextWidths = columnWidths + (column to widthDp)
+                                columnWidths = nextWidths
+                                saveAppHistoryView(context, visibleColumns, nextWidths)
+                            }
                         )
 
                         LazyColumn(
@@ -421,15 +515,16 @@ fun ApphistoryScreen() {
                                 AppHistoryDataRow(
                                     row = row,
                                     columns = columns,
+                                    widths = columnWidths,
                                     totalWidth = totalWidth,
                                     cpuAvailable = snapshot.cpuAvailable,
                                     selected = row.packageName == selectedPackage,
                                     onToggleSelect = {
-                                        val pkg = row.packageName
-                                        selectedPackage = if (selectedPackage == pkg) null else pkg
+                                        // 再次单击同一行保持选中，不取消；点另一行才替换。
+                                        appHistoryManager.select(row.packageName)
                                     },
                                     onLongPress = {
-                                        selectedPackage = row.packageName
+                                        appHistoryManager.select(row.packageName)
                                         switchTarget = row
                                     }
                                 )
@@ -450,11 +545,15 @@ fun ApphistoryScreen() {
 @Composable
 private fun AppHistoryHeader(
     columns: List<AppHistoryColumn>,
+    widths: Map<AppHistoryColumn, Int>,
     totalWidth: androidx.compose.ui.unit.Dp,
     sortColumn: AppHistoryColumn,
     sortAscending: Boolean,
+    sortIndicatorVisible: Boolean,
     onSort: (AppHistoryColumn) -> Unit,
-    onLongPress: () -> Unit
+    onLongPress: () -> Unit,
+    onColumnWidthChange: (AppHistoryColumn, Int) -> Unit,
+    onColumnWidthCommit: (AppHistoryColumn, Int) -> Unit
 ) {
 
     Column(
@@ -462,6 +561,16 @@ private fun AppHistoryHeader(
             .width(totalWidth)
             .height(53.dp)
             .background(MaterialTheme.colorScheme.surfaceVariant)
+            .tableColumnDividers(columns.map { widths[it] ?: it.widthDp })
+            .tableColumnResize(
+                widthsDp = columns.map { widths[it] ?: it.widthDp },
+                onWidthChange = { index, widthDp ->
+                    columns.getOrNull(index)?.let { onColumnWidthChange(it, widthDp) }
+                },
+                onWidthCommit = { index, widthDp ->
+                    columns.getOrNull(index)?.let { onColumnWidthCommit(it, widthDp) }
+                }
+            )
     ) {
 
         // 顶部空行：对齐用户页表头的汇总行高度（用户页这里有 27dp 的汇总数值）
@@ -483,10 +592,11 @@ private fun AppHistoryHeader(
 
             columns.forEach { column ->
 
-                val active = column == sortColumn
+                val active = sortIndicatorVisible && column == sortColumn
 
                 AppHistoryHeaderCell(
                     column = column,
+                    widthDp = widths[column] ?: column.widthDp,
                     active = active,
                     ascending = sortAscending,
                     onTap = { onSort(column) },
@@ -502,6 +612,7 @@ private fun AppHistoryHeader(
 @Composable
 private fun AppHistoryHeaderCell(
     column: AppHistoryColumn,
+    widthDp: Int,
     active: Boolean,
     ascending: Boolean,
     onTap: () -> Unit,
@@ -510,7 +621,7 @@ private fun AppHistoryHeaderCell(
 
     Row(
         Modifier
-            .width(column.widthDp.dp)
+            .width(widthDp.dp)
             .fillMaxHeight()
             .padding(start = 8.dp, end = 6.dp)
             .pointerInput(column) {
@@ -549,6 +660,7 @@ private fun AppHistoryHeaderCell(
 private fun AppHistoryDataRow(
     row: AppHistoryRow,
     columns: List<AppHistoryColumn>,
+    widths: Map<AppHistoryColumn, Int>,
     totalWidth: androidx.compose.ui.unit.Dp,
     cpuAvailable: Boolean,
     selected: Boolean,
@@ -578,13 +690,15 @@ private fun AppHistoryDataRow(
 
         columns.forEach { column ->
 
+            val widthDp = widths[column] ?: column.widthDp
+
             when (column) {
 
-                AppHistoryColumn.NAME -> AppHistoryNameCell(row)
+                AppHistoryColumn.NAME -> AppHistoryNameCell(row, widthDp)
 
                 else -> AppHistoryCell(
                     text = historyCellText(row, column, cpuAvailable),
-                    widthDp = column.widthDp
+                    widthDp = widthDp
                 )
             }
         }
@@ -595,11 +709,11 @@ private fun AppHistoryDataRow(
 
 /** 名称格：图标 + 应用名（单行，不显示包名）。 */
 @Composable
-private fun AppHistoryNameCell(row: AppHistoryRow) {
+private fun AppHistoryNameCell(row: AppHistoryRow, widthDp: Int) {
 
     Row(
         Modifier
-            .width(AppHistoryColumn.NAME.widthDp.dp)
+            .width(widthDp.dp)
             .padding(start = 8.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -824,7 +938,6 @@ private fun AppHistoryColumnsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(AppStrings.s(R.string.app_history_select_columns_title)) },
         text = {
             Column(
                 Modifier
@@ -935,67 +1048,48 @@ private fun AppHistoryIcon(packageName: String) {
     }
 }
 
-// ---------- 选择列持久化 ----------
+// ---------- 选择列 / 列宽持久化 ----------
 
-/**
- * 长按「切换到」：直接拉起该包的活动页。
- *
- * 系统服务进程 / 没有 launcher 入口的包取不到启动 Intent，这里静默返回；
- * startActivity 失败也全部吞掉，不弹错误——用户要求“启动不了也当启动过了”。
- */
-private fun launchAppActivity(context: Context, packageName: String) {
+private data class AppHistoryView(
+    val visibleColumns: Set<AppHistoryColumn>,
+    val columnWidths: Map<AppHistoryColumn, Int>
+)
 
-    val launchIntent = runCatching {
-        context.packageManager.getLaunchIntentForPackage(packageName)
-    }.getOrNull() ?: runCatching {
-        context.packageManager.getLeanbackLaunchIntentForPackage(packageName)
-    }.getOrNull() ?: return
+private fun loadAppHistoryView(context: Context): AppHistoryView {
 
-    launchIntent.addFlags(
-        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+    val state = AppHistoryViewStore.load(
+        context = context,
+        knownColumns = AppHistoryColumn.values().map { it.name }.toSet(),
+        defaultVisible = APP_HISTORY_DEFAULT_VISIBLE_COLUMNS.map { it.name }.toSet(),
+        defaultWidths = AppHistoryColumn.values().associate { it.name to it.widthDp },
+        minWidth = TABLE_COLUMN_MIN_WIDTH_DP,
+        maxWidth = TABLE_COLUMN_MAX_WIDTH_DP
     )
 
-    runCatching { context.startActivity(launchIntent) }
-}
-
-private fun loadVisibleAppHistoryColumns(context: Context): Set<AppHistoryColumn> {
-
-    val prefs = context.getSharedPreferences(
-        APP_HISTORY_VISIBLE_COLUMNS_PREFS,
-        Context.MODE_PRIVATE
-    )
-
-    val saved = prefs.getStringSet(APP_HISTORY_VISIBLE_COLUMNS_KEY, null)
-        ?: return AppHistoryColumn.values().toSet()
-
-    // 旧版本持久化过一版「移动/Wi-Fi · 下载/上载」四格枚举名，这里映射回新的分组列，
-    // 避免老用户原来勾着的按流量计费 / 不按流量计费网络在迁移后被隐藏。
-    val legacyMapping = mapOf(
-        "METERED_RX" to AppHistoryColumn.METERED,
-        "METERED_TX" to AppHistoryColumn.METERED,
-        "WIFI_RX" to AppHistoryColumn.UNMETERED,
-        "WIFI_TX" to AppHistoryColumn.UNMETERED
-    )
-
-    val parsed = saved.mapNotNull { name ->
+    val visible = state.visibleColumns.mapNotNull { name ->
         runCatching { AppHistoryColumn.valueOf(name) }.getOrNull()
-            ?: legacyMapping[name]
-    }.toSet()
+    }.toSet() + AppHistoryColumn.NAME
 
-    // 迁移：新增列默认可见；用户先前取消勾选的旧列（例如 CPU）保持取消，
-    // 绝不再强行打开。
-    val migrated = parsed + APP_HISTORY_NEW_DEFAULT_COLUMNS
+    val widths = AppHistoryColumn.values().associateWith { column ->
+        state.columnWidths[column.name] ?: column.widthDp
+    }
 
-    // 名称列永远在
-    return migrated + AppHistoryColumn.NAME
+    return AppHistoryView(visible, widths)
 }
 
-private fun saveVisibleAppHistoryColumns(context: Context, columns: Set<AppHistoryColumn>) {
+private fun saveAppHistoryView(
+    context: Context,
+    columns: Set<AppHistoryColumn>,
+    widths: Map<AppHistoryColumn, Int>
+) {
 
-    context.getSharedPreferences(APP_HISTORY_VISIBLE_COLUMNS_PREFS, Context.MODE_PRIVATE)
-        .edit()
-        .putStringSet(APP_HISTORY_VISIBLE_COLUMNS_KEY, columns.map { it.name }.toSet())
-        .apply()
+    AppHistoryViewStore.save(
+        context = context,
+        visibleColumns = (columns + AppHistoryColumn.NAME).map { it.name }.toSet(),
+        columnWidths = AppHistoryColumn.values().associate { column ->
+            column.name to (widths[column] ?: column.widthDp)
+        }
+    )
 }
 
 // ---------- 格式化 ----------

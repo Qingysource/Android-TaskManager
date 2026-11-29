@@ -53,6 +53,9 @@ import com.android.taskmanager.data.LinuxProtocol
 import com.android.taskmanager.data.PerformanceSnapshot
 import com.android.taskmanager.data.LinuxRequestType
 import com.android.taskmanager.data.ProcessScope
+import com.android.taskmanager.data.StartupAppTable
+import com.android.taskmanager.data.ServiceControlAction
+import com.android.taskmanager.data.ServicesTable
 import kotlinx.coroutines.flow.StateFlow
 
 // ============================================================
@@ -916,23 +919,24 @@ data class ChannelHealth(
  *
  * 页面侧的用法（示例，详细信息页）：
  * ```
- * val query = UIService.instanceOrNull()?.pageSearchQuery("详细信息").orEmpty()
+ * val query = UIService.instanceOrNull()?.pageSearchQuery(PageSearchKeys.DETAILS).orEmpty()
  * ```
- * 现成的页面都还没实现过滤，接口先留好位置。
+ * page 参数一律用 [PageSearchKeys] 的稳定 key，不要用会随语言变化的界面标题。
  */
 interface IPageSearchApi {
 
     /**
      * 这一页要不要显示搜索框。
      *
-     * 性能页返回 false：它的内容是时间序列曲线，不是能按名字捞出来的列表。
+     * 只有真正实现了列表过滤的页返回 true（应用历史 / 启动应用 / 用户 / 详细信息）；
+     * 性能页是曲线，进程/服务页还没有列表，设置页与调试页没有可搜的进程数据。
      */
     fun pageSupportsSearch(page: String): Boolean
 
     /**
      * 搜索框内容变了（MainActivity 调用）。空串 = 清空。
      *
-     * @param page 页名，取值与 [MainActivity] 的标题一致（"进程" / "详细信息" / …）
+     * @param page 页名，取 [PageSearchKeys] 里的稳定 key，不用本地化标题
      */
     fun setPageSearchQuery(page: String, query: String)
 
@@ -1093,7 +1097,8 @@ interface IPageDataApi {
      * 不管"忽略实时更新速度"开着还是关着都立刻采一次；采集在后台线程，
      * 页面只需在下一轮轮询里读到新表（通常 100ms 级完成一包）。
      *
-     * @return true = 已排进采集队列；false = Linux 后端还没就绪
+     * @return true = 已排进采集队列；false = Linux 后端还没就绪，或当前已有一轮采集在跑
+     *         （调用方可以下一轮再试；详细信息页首帧就是靠这一点决定要不要补采）
      */
     fun refreshDetailNow(): Boolean
 
@@ -1204,6 +1209,54 @@ interface IPageDataApi {
      */
     fun appHistoryTable(): AppHistoryTable
 
+    // ---------- 启动应用页：声明开机广播的包 ----------
+
+    /**
+     * 取「启动应用」页快照：一行一个声明了 BOOT_COMPLETED / LOCKED_BOOT_COMPLETED
+     * 的包；状态按启动接收器是否启用判定，启动影响 Android 没有实测值，
+     * 启用时只能是「未计量」，禁用时是「无」。
+     *
+     * 阻塞（PackageManager 查询），**调用方必须放后台线程**。
+     */
+    fun startupAppsTable(): StartupAppTable
+
+    /**
+     * 启用 / 禁用某个包的启动接收器（只动开机广播组件，不动整个应用）。
+     * 需要 root / Shizuku 的 `pm` 通道；失败原因原样带回界面。
+     *
+     * 阻塞（一次 shell / root 命令），**调用方必须放后台线程**。
+     */
+    fun setStartupAppEnabled(pkg: String, enabled: Boolean): ProcessActionResult
+
+    // ---------- 服务页 ----------
+
+    /**
+     * 取「服务」页快照：PackageManager 枚举当前用户下所有已安装应用声明的
+     * Service 组件（含未运行 / 已禁用组件），AMS 的运行记录补齐 PID 与运行态。
+     *
+     * [ServicesTable.runningAvailable] = false 表示运行状态不可读（缺 root /
+     * Shizuku），所有行的 running 必须是 null，界面显示「未知」。
+     *
+     * 阻塞（PackageManager 查询 + 一次 dumpsys），**调用方必须放后台线程**。
+     */
+    fun servicesTable(): ServicesTable
+
+    /**
+     * 启动 / 停止 / 重启一个 Service。
+     *
+     * 走 `am startservice` / `am stopservice`；`exported=false`、permission、
+     * 后台限制、仍有绑定都可能让请求失败或“停止但未销毁”。返回结果只表示
+     * 命令是否被接受，调用方刷新后仍要以 AMS 运行状态为准。
+     *
+     * 阻塞（一次 shell 命令），**调用方必须放后台线程**。
+     */
+    fun controlService(
+        packageName: String,
+        serviceName: String,
+        userId: Int,
+        action: ServiceControlAction
+    ): ProcessActionResult
+
     /**
      * 对一个 Android 用户做账户级动作（连接 / 注销 / 切换）。
      *
@@ -1264,9 +1317,12 @@ interface IPageDataApi {
      * @param pid        行标识
      * @param startTicks 这一行的 start_ticks。PID 会被系统复用，只有 pid + 启动时刻
      *                   才能确认"还是同一个进程"；**0 是合法值**（init 这类开机瞬间起的进程），
-     *                   **-1 = 这行没有启动时刻**，此时退回只按 pid 认。
+     *                   **-1 = 这行没有启动时刻**。
+     * @param name       进程名。跨页跳转（服务页 / 用户页）常常拿不到 startTicks，
+     *                   这时用 pid + 进程名兜底，避免 PID 复用后选中另一个进程。
+     *                   startTicks 已知时以 startTicks 为准。
      */
-    fun selectDetailRow(pid: Int?, startTicks: Long = -1L)
+    fun selectDetailRow(pid: Int?, startTicks: Long = -1L, name: String? = null)
 
     /**
      * 长按了某一行（或某一格）：把"用户长按的是哪个进程"报给 UIService。
@@ -1344,6 +1400,7 @@ data class ProcessRow(
  * @param selectedPid 当前选中的进程号（点行得到；null = 没选）
  * @param selectedStartTicks 选中行的启动时刻（与 selectedPid 一起确认"还是同一个进程"；
  *                           null = 这一行没有启动时刻）
+ * @param selectedName 选中行的进程名。跨页跳转拿不到启动时刻时，用它和 pid 一起兜底。
  * @param refreshIntervalMs UIService 建议的刷新间隔（0 = 设置为"已暂停"，只响应操作不自动刷新）
  * @param processScope 当前进程范围（左下角三档的选中项；换档会重新采一次）
  * @param ignoreUpdateSpeed "忽略实时更新速度"是否生效（true = 不自动刷新，只有刷新按钮会采）
@@ -1357,6 +1414,7 @@ data class DetailTable(
     val sortDescending: Boolean = true,
     val selectedPid: Int? = null,
     val selectedStartTicks: Long? = null,
+    val selectedName: String? = null,
     val refreshIntervalMs: Long = 0L,
     val processScope: ProcessScope = ProcessScope.ALL,
     val ignoreUpdateSpeed: Boolean = true,

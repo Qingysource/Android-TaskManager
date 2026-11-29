@@ -187,11 +187,21 @@ internal fun DeviceDetailPage(onBack: () -> Unit) {
         while (true) {
 
             // 每轮都重新读设置：用户在设置页换了档位，回来这一页不用重建也会跟上
-            val interval = svc.performancePollIntervalMs()
+            val allowed = svc.isUiRefreshAllowed()
+
+            // 冷启动就是「已暂停」时，设备详细信息页第一次进入也补两帧；
+            // 两帧后回到设置的 0 间隔，不再自动刷新。
+            val warmup = allowed && svc.consumeDeviceDetailWarmupFrame()
+
+            val interval = if (warmup) {
+                UIService.PAUSED_STARTUP_WARMUP_INTERVAL_MS
+            } else {
+                svc.performancePollIntervalMs()
+            }
 
             intervalMs = interval
 
-            if (interval > 0L && svc.isUiRefreshAllowed()) {
+            if (interval > 0L && allowed) {
 
                 // 一次请求要读 /proc/stat 与十几个 sysfs 节点，放到 IO 线程，别占主线程
                 val snapshot = withContext(Dispatchers.IO) { svc.cpuExtendedSnapshot() }

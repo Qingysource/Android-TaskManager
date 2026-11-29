@@ -27,8 +27,10 @@ import com.android.taskmanager.R
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.animateContentSize
@@ -74,12 +76,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.launch
 
+import com.android.taskmanager.data.ProcessScope
 import com.android.taskmanager.service.A11yTopWindow
 import com.android.taskmanager.service.SettingsStore
 import com.android.taskmanager.service.UIService
 import com.android.taskmanager.service.ShizukuManager
 import com.android.taskmanager.service.RootManager
 import com.android.taskmanager.manager.PageManagers
+import com.android.taskmanager.manager.StartupAppToolbarAction
 
 // ============================================================
 // Full-screen Chart Summary
@@ -152,6 +156,60 @@ private fun PerformanceOverflowMenu(
                 onClick = {
                     expanded = false
                     onOpenResourceMonitor()
+                }
+            )
+        }
+    }
+}
+
+// ============================================================
+// App History Overflow Menu
+// ============================================================
+
+/**
+ * 应用历史记录页右上角的溢出菜单（和性能页同一个按钮位置与外观）。
+ *
+ * 只有一项「打开应用」：拉起表格中当前选中包的活动页，效果与长按行里的
+ * 「切换到(T)」完全一致。刚进入页面还没有选中行时，这一项禁用。
+ */
+@Composable
+private fun AppHistoryOverflowMenu(
+    hasSelection: Boolean,
+    onOpenApp: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+
+        IconButton(
+            onClick = { expanded = true }
+        ) {
+
+            Icon(
+                imageVector = Icons.Default.MoreVert,
+
+                contentDescription = AppStrings.s(R.string.main_app_history_menu),
+
+                modifier = Modifier.rotate(90f)
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+
+            onDismissRequest = { expanded = false }
+        ) {
+
+            DropdownMenuItem(
+                text = { Text(AppStrings.s(R.string.app_history_open_app)) },
+
+                enabled = hasSelection,
+
+                onClick = {
+                    expanded = false
+                    onOpenApp()
                 }
             )
         }
@@ -259,6 +317,36 @@ class MainActivity : ComponentActivity() {
 
         // 从后台 / 锁屏回来时再对齐一次：系统可能已经把那两条栏恢复出来了
         applyLandscapeImmersive()
+
+        // 旋转过程中 onResume 可能早于窗口尺寸/系统栏状态落定：
+        // 再等一帧、以及 300ms 后再确认一次，避免竖屏时还沿用横屏的隐藏状态。
+        window.decorView.post { applyLandscapeImmersive() }
+        window.decorView.postDelayed({ applyLandscapeImmersive() }, 300L)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+
+        // 窗口真正拿到焦点时系统栏才可被可靠地显示/隐藏；
+        // 这是“横屏转竖屏后状态栏没回来”的最后一道兜底。
+        if (hasFocus) applyLandscapeImmersive()
+    }
+
+    /**
+     * 旋转由本 Activity 自己消化，而不是销毁重建窗口。
+     *
+     * 横屏时状态栏正处于 hide 的 insets 动画中；如果此时 Activity 被销毁，
+     * SystemUI 侧的动画 leash 会挂在旧窗口上，竖屏新窗口的 show() 只能把
+     * “请求可见”改成 true，却收不回旧动画留下的 alpha=0，状态栏图标就永久不出现。
+     * 因此这里不让系统重建 Activity，而是复用同一个窗口，在配置落定后再 show 一次。
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        window.decorView.post {
+            applyLandscapeImmersive()
+            window.decorView.postDelayed({ applyLandscapeImmersive() }, 300L)
+        }
     }
 
     /**
@@ -275,9 +363,20 @@ class MainActivity : ComponentActivity() {
      *
      * 全程静默：不弹提示、不申请权限、不弹任何确认对话框。
      */
+    // 记录上一次实际应用过的方向。旋转时根视图会先完成一次 layout，
+    // 此时 onResume 可能已经跑完、方向却还没更新；靠 layout 变化再确认一次，
+    // 就不会把竖屏误判成横屏、又把状态栏藏回去。
+    private var lastAppliedLandscape: Boolean? = null
+
     private fun applyLandscapeImmersive() {
 
-        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (isFinishing || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && isDestroyed)) {
+            return
+        }
+
+        val landscape = isLandscapeNow()
+
+        lastAppliedLandscape = landscape
 
         val controller = WindowCompat.getInsetsController(window, window.decorView)
 
@@ -290,9 +389,56 @@ class MainActivity : ComponentActivity() {
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
 
-            // 竖屏：栏是正常版式的一部分，一直藏着会让页面上下各少一处可读边距
-            controller.show(WindowInsetsCompat.Type.systemBars())
+            // 竖屏：栏是正常版式的一部分，一直藏着会让页面上下各少一处可读边距。
+            // 这里不再改 systemBarsBehavior：它只作用于“栏被隐藏后如何临时唤出”，
+            // 竖屏只要把栏 show 出来即可，改行为反而会在部分 ROM 上留下沉浸态。
+
+            // 清掉旧窗口可能残留的全屏标志；某些 ROM 在 Activity 重建后会把
+            // FLAG_FULLSCREEN 带到新窗口，导致 show() 不生效。
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+
+            // 分开恢复两条：部分 ROM 对 systemBars() 组合调用只恢复导航栏，
+            // 状态栏会一直留在隐藏状态（就是这次问题的现象）。
+            controller.show(WindowInsetsCompat.Type.statusBars())
+            controller.show(WindowInsetsCompat.Type.navigationBars())
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.show(android.view.WindowInsets.Type.systemBars())
+            }
+
+            // 让 Compose 的 WindowInsets 重新取值，TopAppBar / 页面重新避开状态栏。
+            window.decorView.requestApplyInsets()
         }
+    }
+
+    /**
+     * 当前窗口是不是横向。
+     *
+     * 不用 resources.configuration.orientation：旋转后的极短时间里它可能还是旧值，
+     * 横屏→竖屏时会让这里误判成横屏、再次把状态栏藏起来。
+     * API 30+ 直接看窗口实际宽高；更早版本看 DisplayMetrics，二者都反映窗口已经落定的方向。
+     */
+    private fun isLandscapeNow(): Boolean {
+
+        val width: Int
+        val height: Int
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+
+            val bounds = windowManager.currentWindowMetrics.bounds
+
+            width = bounds.width()
+            height = bounds.height()
+        } else {
+
+            width = resources.displayMetrics.widthPixels
+            height = resources.displayMetrics.heightPixels
+        }
+
+        if (width != height) return width > height
+
+        // 正方形窗口（极少见）才回退到 resource 方向
+        return resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     }
 
     override fun onPause() {
@@ -453,6 +599,20 @@ class MainActivity : ComponentActivity() {
         // 旋转会重建它，所以这条在 onCreate 里执行一次就覆盖了每次进横屏的场景，
         // 而且早于 setContent，栏在首帧前已经藏好。
         applyLandscapeImmersive()
+
+        // 首帧前已经摆好；窗口尺寸落定后再确认一次，覆盖旋转重建的边界情况
+        window.decorView.post { applyLandscapeImmersive() }
+
+        // 旋转后根视图一定会有一次 layout：用它兜住"onResume 比配置更新更早"的时机差。
+        // 只在方向真的发生变化时重做一次，避免 show/hide 引起的 layout 反复触发。
+        window.decorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+
+            val landscapeNow = isLandscapeNow()
+
+            if (landscapeNow != lastAppliedLandscape) {
+                window.decorView.post { applyLandscapeImmersive() }
+            }
+        }
 
         setContent {
             TaskManagerTheme {
@@ -723,8 +883,16 @@ private fun MainPage(
 
         searchQuery = ""
 
-        UIService.instanceOrNull()?.setPageSearchQuery(navigationTitle(selectedPage), "")
+        UIService.instanceOrNull()?.setPageSearchQuery(pageSearchKey(selectedPage), "")
     }
+
+    // 离开这一页时把它的搜索词清掉；否则回到该页时输入框是空的，页面却还按旧词过滤。
+    DisposableEffect(selectedPage) {
+        onDispose {
+            UIService.instanceOrNull()?.setPageSearchQuery(pageSearchKey(selectedPage), "")
+        }
+    }
+
     var railExpanded by rememberSaveable { mutableStateOf(false) }
 
     // 设备详细信息页的开关：只有性能页动作区那一个按钮会把它置 true，
@@ -733,6 +901,28 @@ private fun MainPage(
 
     // 性能页管理器：页名行右端的溢出菜单往这里发请求（复制由页面实现、资源监视器只有空接口）
     val performanceManager = PageManagers.performance(LocalContext.current)
+
+    // 启动应用页工具条：三个图标画在搜索框右边，点击只发动作，处理仍由页面完成。
+    val startupManager = remember { PageManagers.startup() }
+    val startupToolbar by startupManager.toolbar.collectAsState()
+
+    // 服务页工具条：开始 / 停止 / 重新启动 三枚图标 + 「更多」菜单（转到详细信息 / 在线搜索），
+    // 都只对当前选中的服务生效；处理仍由服务页完成。
+    val servicesManager = remember { PageManagers.services() }
+    val servicesToolbar by servicesManager.toolbar.collectAsState()
+
+    // 用户页工具条：断开连接 / 管理用户账户 / 更多，仍是搜索框右边的纯图标。
+    val usersManager = remember { PageManagers.users() }
+    val usersToolbar by usersManager.toolbar.collectAsState()
+
+    // 详细信息页工具条：结束任务（仅图标）/ 更多（属性），对当前选中进程生效。
+    val detailsManager = remember { PageManagers.details() }
+    val detailsToolbar by detailsManager.toolbar.collectAsState()
+
+    // 应用历史记录页：右上角菜单与页面共用同一份选中包名。
+    // 管理器本身就是进程级单例，直接取即可，不能把 LocalContext 包进 remember 的 lambda。
+    val appHistoryManager = PageManagers.appHistory(LocalContext.current)
+    val appHistorySelectedPackage by appHistoryManager.selectedPackage.collectAsState()
 
     BoxWithConstraints(
         modifier = Modifier
@@ -830,11 +1020,84 @@ private fun MainPage(
                                     searchQuery = text
 
                                     UIService.instanceOrNull()
-                                        ?.setPageSearchQuery(navigationTitle(selectedPage), text)
+                                        ?.setPageSearchQuery(pageSearchKey(selectedPage), text)
                                 },
 
                                 modifier = Modifier.weight(1f)
                             )
+
+                            // 启动应用页的三个动作图标：搜索框右边，顺序为启用 / 禁用 / 属性。
+                            // 这里只画按钮；点击转给页面管理器，页面仍走原有的选中行逻辑。
+                            if (selectedPage == TaskPage.StartupApps) {
+
+                                Spacer(Modifier.width(4.dp))
+
+                                StartupAppToolbarIcons(
+                                    state = startupToolbar,
+                                    onAction = startupManager::requestAction
+                                )
+
+                                Spacer(Modifier.width(4.dp))
+
+                                // 最右端的溢出菜单：打开文件位置（固定禁用）/ 在线搜索。
+                                StartupOverflowMenu(
+                                    hasSelection = startupToolbar.canSearchOnline,
+
+                                    onSearchOnline = {
+                                        startupManager.requestAction(
+                                            StartupAppToolbarAction.ONLINE_SEARCH
+                                        )
+                                    }
+                                )
+                            }
+
+                            // 服务页：开始 / 停止 / 重新启动 三枚按钮 + 「更多」。
+                            if (selectedPage == TaskPage.Services) {
+
+                                Spacer(Modifier.width(4.dp))
+
+                                ServiceToolbarIcons(
+                                    state = servicesToolbar,
+                                    onAction = servicesManager::requestAction
+                                )
+                            }
+
+                            // 用户页：断开连接 / 管理用户账户 / 更多，均只用图标；
+                            // 不提供「运行新任务」。具体动作由页面按选中行判断。
+                            if (selectedPage == TaskPage.Users) {
+
+                                Spacer(Modifier.width(4.dp))
+
+                                UsersToolbarIcons(
+                                    state = usersToolbar,
+                                    onAction = usersManager::requestAction
+                                )
+                            }
+
+                            // 详细信息页：结束任务（仅图标）/ 更多（属性），
+                            // 两项都只作用于页面当前选中的进程。
+                            if (selectedPage == TaskPage.Details) {
+
+                                Spacer(Modifier.width(4.dp))
+
+                                DetailsToolbarIcons(
+                                    state = detailsToolbar,
+                                    onAction = detailsManager::requestAction
+                                )
+                            }
+
+                            // 应用历史记录页：搜索框最右端的溢出菜单，只有「打开应用」。
+                            // 菜单项是否可用由页面当前选中行决定；没有选中时禁用。
+                            if (selectedPage == TaskPage.AppHistory) {
+
+                                Spacer(Modifier.width(4.dp))
+
+                                AppHistoryOverflowMenu(
+                                    hasSelection = appHistorySelectedPackage != null,
+
+                                    onOpenApp = { appHistoryManager.openSelectedApp() }
+                                )
+                            }
                         }
 
                         // 性能页没有搜索框，这一行的右端留给它的溢出菜单（复制图表 / 资源监视器）。
@@ -917,11 +1180,56 @@ private fun MainPage(
                                                 searchQuery = text
 
                                                 UIService.instanceOrNull()
-                                                    ?.setPageSearchQuery(navigationTitle(selectedPage), text)
+                                                    ?.setPageSearchQuery(pageSearchKey(selectedPage), text)
                                             },
 
                                             modifier = Modifier.weight(1f)
                                         )
+
+                                        // 启动应用页的三个动作图标：搜索框右边，顺序为启用 / 禁用 / 属性。
+                                        // 点击只发动作，启用 / 禁用 / 打开应用设置仍由页面处理。
+                                        if (selectedPage == TaskPage.StartupApps) {
+
+                                            Spacer(Modifier.width(2.dp))
+
+                                            StartupAppToolbarIcons(
+                                                state = startupToolbar,
+                                                onAction = startupManager::requestAction
+                                            )
+                                        }
+
+                                        // 服务页：开始 / 停止 / 重新启动 三枚按钮 + 「更多」。
+                                        if (selectedPage == TaskPage.Services) {
+
+                                            Spacer(Modifier.width(2.dp))
+
+                                            ServiceToolbarIcons(
+                                                state = servicesToolbar,
+                                                onAction = servicesManager::requestAction
+                                            )
+                                        }
+
+                                        // 用户页：断开连接 / 管理用户账户 / 更多。窄屏也只画图标。
+                                        if (selectedPage == TaskPage.Users) {
+
+                                            Spacer(Modifier.width(2.dp))
+
+                                            UsersToolbarIcons(
+                                                state = usersToolbar,
+                                                onAction = usersManager::requestAction
+                                            )
+                                        }
+
+                                        // 详细信息页：结束任务（仅图标）/ 更多（属性）。
+                                        if (selectedPage == TaskPage.Details) {
+
+                                            Spacer(Modifier.width(2.dp))
+
+                                            DetailsToolbarIcons(
+                                                state = detailsToolbar,
+                                                onAction = detailsManager::requestAction
+                                            )
+                                        }
                                     }
                                 }
                             },
@@ -950,6 +1258,30 @@ private fun MainPage(
                                         onCopyChart = { performanceManager.requestCopyChart() },
 
                                         onOpenResourceMonitor = { performanceManager.openResourceMonitor() }
+                                    )
+                                }
+
+                                // 应用历史记录页：与性能页同一位置的溢出菜单，只有「打开应用」。
+                                if (selectedPage == TaskPage.AppHistory) {
+
+                                    AppHistoryOverflowMenu(
+                                        hasSelection = appHistorySelectedPackage != null,
+
+                                        onOpenApp = { appHistoryManager.openSelectedApp() }
+                                    )
+                                }
+
+                                // 启动应用页：最右端的溢出菜单，打开文件位置固定禁用，在线搜索需选中行。
+                                if (selectedPage == TaskPage.StartupApps) {
+
+                                    StartupOverflowMenu(
+                                        hasSelection = startupToolbar.canSearchOnline,
+
+                                        onSearchOnline = {
+                                            startupManager.requestAction(
+                                                StartupAppToolbarAction.ONLINE_SEARCH
+                                            )
+                                        }
                                     )
                                 }
                             }
@@ -1204,13 +1536,30 @@ private fun navigationTitle(page: TaskPage): String {
     }
 }
 
+private fun pageSearchKey(page: TaskPage): String = when (page) {
+    TaskPage.Processes -> PageSearchKeys.PROCESSES
+    TaskPage.Performance -> PageSearchKeys.PERFORMANCE
+    TaskPage.AppHistory -> PageSearchKeys.APP_HISTORY
+    TaskPage.StartupApps -> PageSearchKeys.STARTUP
+    TaskPage.Users -> PageSearchKeys.USERS
+    TaskPage.Details -> PageSearchKeys.DETAILS
+    TaskPage.Services -> PageSearchKeys.SERVICES
+    TaskPage.Debug -> PageSearchKeys.DEBUG
+    TaskPage.Settings -> PageSearchKeys.SETTINGS
+}
+
 /**
  * 这一页要不要显示标题右侧的搜索框。
  *
- * 性能页不给：它的内容是时间序列曲线，不是"可以按名字捞出来"的列表，
- * 放一个搜不出东西的框只会让人以为坏了。
+ * 只给真正做了过滤的列表页：应用历史 / 启动应用 / 用户 / 详细信息 / 服务。
+ * 进程页还没实现列表，设置、调试页不是可搜的进程数据；给它们画一个
+ * 搜不出东西的框只会让人以为坏了。
  */
-private fun pageHasSearch(page: TaskPage): Boolean = page != TaskPage.Performance
+private fun pageHasSearch(page: TaskPage): Boolean = page == TaskPage.AppHistory ||
+    page == TaskPage.StartupApps ||
+    page == TaskPage.Users ||
+    page == TaskPage.Details ||
+    page == TaskPage.Services
 
 /**
  * 页标题右侧的搜索框（36dp 高的一条，不占一整行）。
@@ -1349,16 +1698,40 @@ private fun PageContent(
         PageState.IMPLEMENTED -> Unit
     }
 
+    // 从别的页跳详细信息页的统一入口：
+    // 先清掉详细页上次留下的搜索过滤，再把范围切到「全部进程」，
+    // 然后记录 pid / startTicks / 进程名，最后请求一次刷新。
+    // 顺序不能反：搜索过滤或旧范围（系统进程/用户进程）都可能让目标行根本不在表里。
+    val openDetailsFromOtherPage: (Int, Long, String?) -> Unit = { pid, startTicks, name ->
+
+        UIService.instanceOrNull()?.let { api ->
+
+            // 搜索过滤在 UIService 里，换页虽然也会清，但这里先清一次，
+            // 保证详情页首帧就按"无过滤"渲染，不会短暂找不到目标。
+            api.setPageSearchQuery(pageSearchKey(TaskPage.Details), "")
+
+            api.setDetailProcessScope(ProcessScope.ALL)
+
+            api.selectDetailRow(pid, startTicks, name)
+
+            api.refreshDetailNow()
+        }
+
+        onNavigate(TaskPage.Details)
+    }
+
     when (page) {
         TaskPage.Processes -> ProcessScreen()
         TaskPage.Performance -> PerformanceScreen()
         TaskPage.AppHistory -> ApphistoryScreen()
         TaskPage.StartupApps -> StartupAppScreen()
         TaskPage.Users -> UsersScreen(
-            onOpenDetails = { _, _ -> onNavigate(TaskPage.Details) }
+            onOpenDetails = openDetailsFromOtherPage
         )
         TaskPage.Details -> DetailsScreen()
-        TaskPage.Services -> ServicesScreen()
+        TaskPage.Services -> ServicesScreen(
+            onOpenDetails = openDetailsFromOtherPage
+        )
         TaskPage.Debug -> DebugScreen()
         TaskPage.Settings -> SettingsScreen(
             initialValues = settingsProvider(),

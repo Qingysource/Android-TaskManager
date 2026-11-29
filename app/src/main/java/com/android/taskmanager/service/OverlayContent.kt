@@ -256,7 +256,7 @@ private fun OverlayPageBody(
 
         SettingsCatalog.PAGE_APP_HISTORY -> ApphistoryScreen()
 
-        SettingsCatalog.PAGE_STARTUP -> StartupAppScreen()
+        SettingsCatalog.PAGE_STARTUP -> StartupAppScreen(showToolbar = true)
 
         SettingsCatalog.PAGE_USERS -> UsersScreen()
 

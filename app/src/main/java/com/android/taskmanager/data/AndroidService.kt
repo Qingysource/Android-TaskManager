@@ -29,10 +29,16 @@
 package com.android.taskmanager.data
 
 import com.android.taskmanager.AppStrings
+import com.android.taskmanager.ProcessActionResult
 import com.android.taskmanager.R
 import android.app.Service
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Handler
@@ -40,11 +46,15 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.os.UserHandle
+import android.os.UserManager
 import android.util.Base64
 import android.util.Log
 import com.android.taskmanager.UpstreamIdentityMode
 import com.android.taskmanager.service.RootManager
 import com.android.taskmanager.service.ShizukuManager
+import com.android.taskmanager.service.StartupViewStore
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
@@ -130,6 +140,9 @@ class AndroidService : Service() {
         /** 读用户头像文件的超时：图片很小，但提权通道首次建连可能慢一点。 */
         private const val USER_AVATAR_TIMEOUT_MS = 5_000L
 
+        /** 头像结果的缓存时间：头像很少变，但每行每秒重建会反复起 shell / app_process。 */
+        private const val USER_AVATAR_CACHE_MS = 10 * 60_000L
+
         /** 用户名的缓存时间：dumpsys user 只需偶尔跑一次。 */
         private const val USER_NAME_CACHE_MS = 10 * 60_000L
         private const val USER_NAME_TIMEOUT_MS = 3_000L
@@ -178,6 +191,11 @@ class AndroidService : Service() {
     private val userNameLock = Any()
     private var userNameCache: Map<Int, String> = emptyMap()
     private var userNameCacheAt: Long = 0L
+
+    /** 用户头像缓存：key=userId，value=PNG 原始字节；null 也缓存，避免反复尝试失败的通路。 */
+    private val avatarLock = Any()
+    private val avatarCache = HashMap<Int, ByteArray?>()
+    private val avatarCacheAt = HashMap<Int, Long>()
 
     override fun onCreate() {
         super.onCreate()
@@ -1268,6 +1286,743 @@ class AndroidService : Service() {
         return granted
     }
 
+    // ---------- 服务页 ----------
+
+    private data class ServiceInventory(
+        val atMs: Long,
+        val userId: Int,
+        val available: Boolean,
+        val rows: List<ServiceRow>
+    )
+
+    @Volatile
+    private var serviceInventoryCache: ServiceInventory? = null
+
+    private val serviceInventoryLock = Any()
+
+    private val SERVICE_INVENTORY_TTL_MS = 60_000L
+
+    private val SERVICES_RUNNING_TIMEOUT_MS = 15_000L
+
+    private val SERVICE_CONTROL_TIMEOUT_MS = 12_000L
+
+    private val SERVICE_SCRIPT_MARKER = "__TM_SERVICE_OK__"
+
+    /**
+     * 服务页快照：PackageManager 给出“声明了什么服务”，AMS dumpsys 给出“现在谁在跑”。
+     *
+     * 阻塞（PM 查询 + shell dumpsys），调用方必须放后台线程。
+     * 一次 dumpsys 解析全设备运行记录，不对每个包单独执行，避免几十次 shell 往返。
+     */
+    fun servicesTable(): ServicesTable {
+
+        val inventory = serviceInventory()
+
+        if (!inventory.available) {
+            return ServicesTable(
+                rows = emptyList(),
+                runningAvailable = false,
+                inventoryAvailable = false,
+                currentUserId = inventory.userId
+            )
+        }
+
+        val running = runningServiceSnapshots()
+
+        val rows = inventory.rows.map { row ->
+
+            val state = running?.get(row.identity())
+
+            when {
+                running == null -> row.copy(
+                    pid = null,
+                    running = null,
+                    startRequested = null,
+                    bound = null,
+                    foreground = null
+                )
+
+                state == null -> row.copy(
+                    pid = null,
+                    running = false,
+                    startRequested = false,
+                    bound = false,
+                    foreground = false
+                )
+
+                else -> row.copy(
+                    pid = state.pid,
+                    processName = state.processName?.takeIf { it.isNotBlank() }
+                        ?: row.processName,
+                    running = state.pid != null,
+                    startRequested = state.startRequested ?: false,
+                    bound = state.bound,
+                    foreground = state.foreground ?: false
+                )
+            }
+        }
+
+        return ServicesTable(
+            rows = rows,
+            runningAvailable = running != null,
+            inventoryAvailable = true,
+            currentUserId = inventory.userId
+        )
+    }
+
+    /**
+     * 启动 / 停止 / 重启一个 Service。
+     *
+     * 命令只负责发出 `am startservice` / `am stopservice`；是否真的成功由页面刷新后
+     * 的 AMS 状态验证。`exported=false`、permission、后台限制、仍有绑定都会让请求
+     * 失败或“停止但未销毁”，这里把原样错误交给 UI，不伪造成成功。
+     */
+    fun controlService(
+        packageName: String,
+        serviceName: String,
+        userId: Int,
+        action: ServiceControlAction
+    ): ProcessActionResult {
+
+        if (packageName.isBlank() || serviceName.isBlank()) {
+            return ProcessActionResult(false, AppStrings.s(R.string.services_operation_failed))
+        }
+
+        val component = ComponentName(packageName, serviceName).flattenToString()
+
+        val quoteComponent = shellQuote(component)
+
+        val start = "am startservice --user $userId -n $quoteComponent 2>&1"
+
+        val stop = "am stopservice --user $userId -n $quoteComponent 2>&1"
+
+        val script = when (action) {
+
+            ServiceControlAction.START -> start
+
+            ServiceControlAction.STOP -> stop
+
+            ServiceControlAction.RESTART ->
+                "$stop; sleep 0.6; $start"
+        } + "; echo $SERVICE_SCRIPT_MARKER"
+
+        val output = runShell(script, SERVICE_CONTROL_TIMEOUT_MS)
+
+        Log.i(
+            TAG,
+            "服务控制 $action $component 输出: " +
+                (output?.replace("\n", " | ")?.take(300) ?: "null")
+        )
+
+        if (output == null || !output.contains(SERVICE_SCRIPT_MARKER)) {
+            return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.services_operation_failed)
+            )
+        }
+
+        serviceCommandFailure(output)?.let { reason ->
+            return ProcessActionResult(false, reason)
+        }
+
+        // `am` 在调用者没有 DUMP / shell 权限时不会报 SecurityException，
+        // 而是直接打印完整的 `Activity manager (activity) commands:` 帮助文本；
+        // 这段文本里没有 error / permission denial，旧逻辑只看结束标记就把
+        // "命令根本没执行" 当成了成功，表现为按钮点了没有报错、服务也没有变化。
+        // 这里要求真正的服务命令回执，没有回执一律交给 UI 显示失败。
+        val acknowledged = when (action) {
+            ServiceControlAction.START,
+            ServiceControlAction.RESTART -> output.contains("Starting service:")
+
+            ServiceControlAction.STOP -> output.contains("Stopping service:")
+        }
+
+        if (!acknowledged) {
+            return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.services_operation_failed)
+            )
+        }
+
+        return ProcessActionResult(true, "")
+    }
+
+    private fun serviceInventory(): ServiceInventory {
+
+        val now = SystemClock.elapsedRealtime()
+
+        serviceInventoryCache?.let { cached ->
+            if (now - cached.atMs in 0..SERVICE_INVENTORY_TTL_MS) return cached
+        }
+
+        synchronized(serviceInventoryLock) {
+
+            serviceInventoryCache?.let { cached ->
+                if (now - cached.atMs in 0..SERVICE_INVENTORY_TTL_MS) return cached
+            }
+
+            val user = Process.myUid() / 100000
+
+            val packages = try {
+                @Suppress("DEPRECATION")
+                packageManager.getInstalledPackages(
+                    PackageManager.GET_SERVICES or
+                        PackageManager.MATCH_DISABLED_COMPONENTS or
+                        PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
+                )
+            } catch (e: Throwable) {
+
+                Log.w(TAG, "读取已安装服务失败：${e.javaClass.simpleName}")
+
+                val failed = ServiceInventory(now, user, false, emptyList())
+
+                serviceInventoryCache = failed
+
+                return failed
+            }
+
+            val rows = ArrayList<ServiceRow>()
+
+            packages.forEach { pkg ->
+
+                val appInfo = pkg.applicationInfo ?: return@forEach
+
+                val services = pkg.services ?: return@forEach
+
+                if (services.isEmpty()) return@forEach
+
+                val packageName = pkg.packageName ?: return@forEach
+
+                val appLabel = runCatching {
+                    packageManager.getApplicationLabel(appInfo).toString()
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: packageName
+
+                val appEnabled = appInfo.enabled
+
+                services.forEach serviceLoop@{ info ->
+
+                    if (info.name.isNullOrBlank()) return@serviceLoop
+
+                    val fullName = qualifiedServiceName(info.name, packageName)
+
+                    val serviceLabel = simpleServiceName(fullName, packageName)
+
+                    val description = serviceDescription(info, appInfo, appLabel)
+
+                    rows += ServiceRow(
+                        packageName = packageName,
+                        serviceName = fullName,
+                        displayName = serviceLabel,
+                        appLabel = appLabel,
+                        description = description,
+                        userId = user,
+                        uid = appInfo.uid,
+                        processName = info.processName?.takeIf { it.isNotBlank() }
+                            ?: packageName,
+                        pid = null,
+                        running = null,
+                        startRequested = null,
+                        bound = null,
+                        foreground = null,
+                        isolated = (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0,
+                        exported = info.exported,
+                        enabled = appEnabled && info.enabled,
+                        systemApp = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                        permission = info.permission
+                    )
+                }
+            }
+
+            // PackageManager 会把同一个 <service> 因为声明了多个 intent-filter
+            // 返回成多条 ServiceInfo（例如 com.xiaomi.xmsf 的 AuthService 有两条
+            // BIND_AUTH_SERVICE filter）。它们其实是同一个组件，直接用会有重复行；
+            // LazyColumn 再拿 identity 当 key 就会报 "Key ... was already used"。
+            // 这里按 userId|包名|服务类名 去重，一个组件只保留一行。
+            val uniqueRows = rows.distinctBy { it.identity() }
+
+            val inventory = ServiceInventory(now, user, true, uniqueRows)
+
+            serviceInventoryCache = inventory
+
+            return inventory
+        }
+    }
+
+    /** service.descriptionRes 是资源 id；解析不到时回退应用名，不伪造描述。 */
+    private fun serviceDescription(
+        info: ServiceInfo,
+        appInfo: ApplicationInfo,
+        appLabel: String
+    ): String {
+
+        val resId = info.descriptionRes
+
+        if (resId == 0) return appLabel
+
+        return runCatching {
+            packageManager.getText(info.packageName, resId, appInfo)?.toString()?.trim()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: appLabel
+    }
+
+    private fun qualifiedServiceName(name: String, packageName: String): String = when {
+        name.startsWith(".") -> packageName + name
+        !name.contains('.') -> "$packageName.$name"
+        else -> name
+    }
+
+    private fun simpleServiceName(fullName: String, packageName: String): String {
+
+        val withoutPackage = if (fullName.startsWith("$packageName.")) {
+            fullName.removePrefix("$packageName.")
+        } else {
+            fullName
+        }
+
+        return withoutPackage.substringAfterLast('.')
+    }
+
+    private data class RunningServiceSnapshot(
+        val pid: Int?,
+        val processName: String?,
+        val startRequested: Boolean?,
+        val bound: Boolean,
+        val foreground: Boolean?
+    )
+
+    // Android 15 / HyperOS 的 ServiceRecord 末尾会再带一个组件来源字段：
+    //   * ServiceRecord{9ffc50c u0 com.google.android.gms/.nearby...LifeCycleService c:com.google.android.gms}
+    // 旧正则要求组件后面立刻是 `}`，于是所有带 `c:` 的记录都匹配不上，运行状态与 PID 全空。
+    // 这里只取记录头、用户号、组件名，`}` 前允许出现 0 个或多个附加字段。
+    private val SERVICE_RECORD_START = Regex(
+        """^\s*\*\s+ServiceRecord\{\S+\s+(?:u(\d+)\s+)?(\S+)(?:\s+[^}]*)?\}"""
+    )
+
+    private val SERVICE_APP_RECORD = Regex(
+        """app=ProcessRecord\{[^}]*\s(\d+):([^/}]+)/"""
+    )
+
+    private val SERVICE_FOREGROUND = Regex("""isForeground=(true|false)""")
+
+    private val SERVICE_STARTED = Regex("""startRequested=(true|false)""")
+
+    /**
+     * 解析 `dumpsys activity services` 的全部运行记录，按
+     * `userId|package|fullServiceName` 建索引。
+     *
+     * @return null = 提权通道不可用 / 超时；空 Map = 能执行且当前没有运行中的服务。
+     */
+    private fun runningServiceSnapshots(): Map<String, RunningServiceSnapshot>? {
+
+        val output = runShell(
+            "dumpsys activity services 2>/dev/null",
+            SERVICES_RUNNING_TIMEOUT_MS
+        ) ?: return null
+
+        // 通道可用但 dumpsys 完全没输出，不能当成“设备上没有任何服务”，
+        // 否则所有行会被错误画成“已停止”。宁可显示未知。
+        if (output.isBlank()) return null
+
+        val result = HashMap<String, RunningServiceSnapshot>()
+
+        var user = Process.myUid() / 100000
+
+        var packageName: String? = null
+
+        var className: String? = null
+
+        var pid: Int? = null
+
+        var processName: String? = null
+
+        var startRequested: Boolean? = null
+
+        var foreground: Boolean? = null
+
+        var bound = false
+
+        fun flush() {
+
+            val pkg = packageName
+
+            val cls = className
+
+            if (!pkg.isNullOrBlank() && !cls.isNullOrBlank()) {
+
+                val key = "$user|$pkg|$cls"
+
+                val snapshot = RunningServiceSnapshot(
+                    pid = pid,
+                    processName = processName,
+                    startRequested = startRequested,
+                    bound = bound,
+                    foreground = foreground
+                )
+
+                val previous = result[key]
+
+                result[key] = if (previous == null) {
+                    snapshot
+                } else {
+                    RunningServiceSnapshot(
+                        pid = snapshot.pid ?: previous.pid,
+                        processName = snapshot.processName ?: previous.processName,
+                        startRequested = snapshot.startRequested ?: previous.startRequested,
+                        bound = previous.bound || snapshot.bound,
+                        foreground = snapshot.foreground ?: previous.foreground
+                    )
+                }
+            }
+
+            packageName = null
+            className = null
+            pid = null
+            processName = null
+            startRequested = null
+            foreground = null
+            bound = false
+        }
+
+        output.lineSequence().forEach { rawLine ->
+
+            val line = rawLine.trim()
+
+            val record = SERVICE_RECORD_START.find(line)
+
+            if (record != null) {
+
+                flush()
+
+                user = record.groupValues[1].toIntOrNull() ?: (Process.myUid() / 100000)
+
+                val component = record.groupValues[2]
+
+                val slash = component.indexOf('/')
+
+                if (slash > 0) {
+
+                    val pkg = component.substring(0, slash)
+
+                    packageName = pkg
+
+                    className = qualifiedServiceName(
+                        component.substring(slash + 1),
+                        pkg
+                    )
+                }
+
+                return@forEach
+            }
+
+            if (className == null) return@forEach
+
+            when {
+                line.startsWith("packageName=") ->
+                    packageName = line.substringAfter("packageName=").trim()
+                        .takeIf { it.isNotBlank() }
+
+                line.startsWith("processName=") ->
+                    processName = line.substringAfter("processName=").trim()
+                        .takeIf { it.isNotBlank() }
+
+                line.startsWith("app=ProcessRecord{") -> {
+                    val app = SERVICE_APP_RECORD.find(line)
+                    if (app != null) {
+                        pid = app.groupValues[1].toIntOrNull()
+                        processName = app.groupValues[2].trim()
+                            .takeIf { it.isNotBlank() } ?: processName
+                    }
+                }
+
+                line.startsWith("isForeground=") -> {
+                    val value = SERVICE_FOREGROUND.find(line)?.groupValues?.get(1)
+                    foreground = value?.toBooleanStrictOrNull()
+                }
+
+                line.startsWith("startRequested=") -> {
+                    val value = SERVICE_STARTED.find(line)?.groupValues?.get(1)
+                    startRequested = value?.toBooleanStrictOrNull()
+                }
+
+                line == "Bindings:" -> bound = true
+            }
+        }
+
+        flush()
+
+        return result
+    }
+
+    private fun serviceCommandFailure(output: String): String? {
+
+        val failure = listOf(
+            "error",
+            "exception",
+            "permission denial",
+            "securityexception",
+            "unknown service",
+            "does not exist",
+            "not found"
+        )
+
+        val line = output.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != SERVICE_SCRIPT_MARKER }
+            .firstOrNull { candidate ->
+                val lower = candidate.lowercase()
+                failure.any { lower.contains(it) }
+            }
+
+        return line?.take(300)?.takeIf { it.isNotBlank() }
+    }
+
+    // ---------- 启动应用页 ----------
+
+    /**
+     * 列出声明了 BOOT_COMPLETED / LOCKED_BOOT_COMPLETED 的包，一行一个包。
+     *
+     * 阻塞（PackageManager 查询 + 安装来源查询），调用方放后台线程。
+     * Android 没有"启动影响"的实测值：启用项统一显示「未计量」，禁用项显示「无」。
+     */
+    fun startupApps(): StartupAppTable {
+
+        val specs = bootReceiverSpecs()
+
+        val disabledAt = StartupViewStore.disabledAtAll(this)
+
+        val rows = specs.mapNotNull { (pkg, list) ->
+
+            val info = try {
+                packageManager.getApplicationInfo(
+                    pkg,
+                    PackageManager.MATCH_DISABLED_COMPONENTS
+                )
+            } catch (_: Throwable) {
+                null
+            } ?: return@mapNotNull null
+
+            val appEnabled = info.enabled
+            val anyEnabled = list.any { spec ->
+                startupComponentEnabled(spec, appEnabled)
+            }
+
+            val label = runCatching {
+                packageManager.getApplicationLabel(info).toString()
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: pkg
+
+            StartupAppRow(
+                packageName = pkg,
+                label = label,
+                publisher = publisherOf(pkg),
+                enabled = anyEnabled,
+                receiverCount = list.size,
+                systemApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                impact = if (anyEnabled) StartupImpact.UNMEASURED else StartupImpact.NONE,
+                triggers = list.flatMap { it.triggers }.toSet(),
+                disabledAtMs = if (!anyEnabled) {
+                    disabledAt[pkg]
+                } else {
+                    null
+                },
+                uid = info.uid
+            )
+        }.sortedWith(
+            compareBy<StartupAppRow> { it.label.lowercase() }
+                .thenBy { it.packageName }
+        )
+
+        return StartupAppTable(
+            rows = rows,
+            bootUptimeMs = SystemClock.elapsedRealtime()
+        )
+    }
+
+    /**
+     * 启用 / 禁用某个包的启动接收器（只动 BOOT_COMPLETED 组件，不动整个应用）。
+     *
+     * 走 root / Shizuku 的 `pm enable|disable --user <当前用户> <包/组件>`；
+     * 普通应用没有权限时返回失败原因，界面显示，不假装成功。
+     */
+    fun setStartupAppEnabled(pkg: String, enabled: Boolean): ProcessActionResult {
+
+        val specs = bootReceiverSpecs()[pkg].orEmpty()
+
+        if (specs.isEmpty()) {
+            return ProcessActionResult(true, "")
+        }
+
+        val user = Process.myUid() / 100000
+        val action = if (enabled) "enable" else "disable"
+
+        // 应用整个被停用时，只 enable 开机接收器不会生效：系统仍按“应用已停用”算，
+        // 页面读到的状态也还是禁用。所以先补一条包级 enable，再逐个 enable 接收器。
+        val appEnabled = runCatching {
+            packageManager.getApplicationInfo(pkg, PackageManager.MATCH_DISABLED_COMPONENTS).enabled
+        }.getOrDefault(true)
+
+        val commands = ArrayList<String>(specs.size + 1)
+
+        if (enabled && !appEnabled) {
+            commands += "pm enable --user $user " + shellQuote(pkg)
+        }
+
+        specs.forEach { spec ->
+            commands += "pm $action --user $user " + shellQuote(spec.component.flattenToString())
+        }
+
+        // 每条命令都把 stderr 并进 stdout，并用 && 串起来：
+        // 任何一条失败都不会打印成功标记，也不会再把后面的命令当成成功。
+        // 之前只读 stdout，Shizuku 通道下 pm 的错误全在 stderr，结果“失败也显示成功”。
+        val script = commands.joinToString(" && ") { "$it 2>&1" } +
+            " && echo __TM_STARTUP_OK__"
+
+        val output = runShell(script, SHELL_TIMEOUT_MS)
+
+        if (output == null || !output.contains("__TM_STARTUP_OK__")) {
+            return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.startup_toggle_failed)
+            )
+        }
+
+        if (output.contains("Error", ignoreCase = true) ||
+            output.contains("Exception", ignoreCase = true) ||
+            output.contains("Unknown", ignoreCase = true) ||
+            output.contains("Failure", ignoreCase = true) ||
+            output.contains("Permission Denial", ignoreCase = true) ||
+            output.contains("not allowed", ignoreCase = true)
+        ) {
+            return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.startup_toggle_failed)
+            )
+        }
+
+        // 不把“命令没报错”当成“状态真的变了”：PackageManager 偶尔晚一拍，
+        // 读回真实生效状态再决定成功/失败。连续多次都读不到目标状态就如实报失败，
+        // 不再静默清掉禁用时刻、假装已经启用。
+        var observed = startupAnyEnabled(pkg, specs)
+        var attempt = 0
+
+        while (observed != enabled && attempt < 4) {
+            SystemClock.sleep(350)
+            observed = startupAnyEnabled(pkg, specs)
+            attempt++
+        }
+
+        if (observed != enabled) {
+            return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.startup_toggle_failed)
+            )
+        }
+
+        if (enabled) {
+            StartupViewStore.clearDisabled(this, pkg)
+        } else {
+            StartupViewStore.markDisabled(this, pkg, System.currentTimeMillis())
+        }
+
+        return ProcessActionResult(true, "")
+    }
+
+    /** 当前这个包在启动应用页里算不算“启用”：至少有一个开机接收器真实可用。 */
+    private fun startupAnyEnabled(pkg: String, specs: List<BootReceiverSpec>): Boolean? {
+
+        val appEnabled = runCatching {
+            packageManager.getApplicationInfo(pkg, PackageManager.MATCH_DISABLED_COMPONENTS).enabled
+        }.getOrNull() ?: return null
+
+        return specs.any { spec -> startupComponentEnabled(spec, appEnabled) }
+    }
+
+    private data class BootReceiverSpec(
+        val component: ComponentName,
+        val manifestEnabled: Boolean,
+        val triggers: MutableSet<StartupTrigger> = mutableSetOf()
+    )
+
+    /** 所有声明开机广播的接收器，按包名分组；BOOT 与 LOCKED_BOOT 合并去重。 */
+    private fun bootReceiverSpecs(): Map<String, List<BootReceiverSpec>> {
+
+        val flags = PackageManager.MATCH_ALL or PackageManager.MATCH_DISABLED_COMPONENTS
+
+        val intents = listOf(
+            Intent(Intent.ACTION_BOOT_COMPLETED) to StartupTrigger.BOOT_COMPLETED,
+            Intent("android.intent.action.LOCKED_BOOT_COMPLETED") to
+                StartupTrigger.LOCKED_BOOT_COMPLETED
+        )
+
+        val groups = LinkedHashMap<String, MutableList<BootReceiverSpec>>()
+
+        intents.forEach { (intent, trigger) ->
+
+            val resolved = runCatching {
+                packageManager.queryBroadcastReceivers(intent, flags)
+            }.getOrNull().orEmpty()
+
+            resolved.forEach { info ->
+
+                val activity = info.activityInfo ?: return@forEach
+
+                val pkg = activity.packageName ?: return@forEach
+
+                val component = ComponentName(pkg, activity.name)
+
+                val list = groups.getOrPut(pkg) { ArrayList(2) }
+
+                val existing = list.firstOrNull { it.component == component }
+
+                if (existing != null) {
+                    existing.triggers.add(trigger)
+                } else {
+                    list.add(
+                        BootReceiverSpec(
+                            component = component,
+                            manifestEnabled = activity.enabled,
+                            triggers = mutableSetOf(trigger)
+                        )
+                    )
+                }
+            }
+        }
+
+        return groups
+    }
+
+    private fun startupComponentEnabled(spec: BootReceiverSpec, appEnabled: Boolean): Boolean {
+
+        if (!appEnabled) return false
+
+        return when (runCatching {
+            packageManager.getComponentEnabledSetting(spec.component)
+        }.getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)) {
+
+            PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+
+            // DISABLED / DISABLED_USER / DISABLED_UNTIL_USED 都是“不会在开机时起来”，
+            // 不能因为 manifest 里写着 enabled 就当成启用，否则页面状态会和真实行为相反。
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER,
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED -> false
+
+            else -> spec.manifestEnabled
+        }
+    }
+
+    private fun publisherOf(pkg: String): String {
+
+        return runCatching {
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                packageManager.getInstallSourceInfo(pkg).installingPackageName.orEmpty()
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getInstallerPackageName(pkg).orEmpty()
+            }
+
+        }.getOrDefault("")
+    }
+
     fun applicationIcon(pkg: String, userId: Int = Process.myUid() / 100000): Drawable? {
 
         val cacheKey = "$userId:$pkg"
@@ -1551,14 +2306,56 @@ class AndroidService : Service() {
     /**
      * 读某个 Android 用户的头像原始 PNG/JPEG。
      *
-     * Framework 的 `UserManager.getUserIcon()` 是隐藏且受 MANAGE_USERS 保护的接口，
-     * 普通应用拿不到；这里只走 root 读系统保存头像的固定路径
-     * `/data/system/users/<id>/photo.*`。Shizuku 的 shell 身份读不到这个目录，
-     * 所以不再回退到 shell；读失败就返回 null，由界面显示通用账户图标。
+     * 头像有四个来源，按“能力从高到低”依次尝试：
+     * 1. root 直读 `/data/system/users/<id>/photo.*`（root 通道，现有方案）；
+     * 2. 普通应用身份反射 `UserManager.getUserIcon(int)`（隐藏 API，需 MANAGE_USERS，通常会失败）；
+     * 3. 普通应用身份反射 `PackageManager.getUserIcon(int/UserHandle)`（AOSP 没有，部分 OEM 可能扩展）；
+     * 4. shell 身份用 app_process 调同一个隐藏接口（Shizuku shell，通常也会被 MANAGE_USERS 挡住）。
+     *
+     * 这些备用通路都是“尽力而为”：权限/隐藏 API 被拒就继续下一条，最后返回 null，
+     * 由界面显示通用账户图标。不要为了它们去申请 READ_CONTACTS 或弹权限框。
      */
     fun userAvatarPng(userId: Int): ByteArray? {
 
-        if (userId < 0 || !privilegedMode) return null
+        if (userId < 0) return null
+
+        val now = SystemClock.elapsedRealtime()
+
+        synchronized(avatarLock) {
+            val cachedAt = avatarCacheAt[userId]
+            if (cachedAt != null && now - cachedAt < USER_AVATAR_CACHE_MS) {
+                return avatarCache[userId]
+            }
+        }
+
+        var result = rootUserAvatarPng(userId)
+        if (result != null) {
+            Log.i(TAG, "avatar user=$userId source=root")
+        } else {
+            result = userManagerUserAvatarPng(userId)
+            if (result != null) Log.i(TAG, "avatar user=$userId source=app-user-manager")
+        }
+        if (result == null) {
+            result = packageManagerUserAvatarPng(userId)
+            if (result != null) Log.i(TAG, "avatar user=$userId source=package-manager")
+        }
+        if (result == null) {
+            result = shellUserAvatarPng(userId)
+            if (result != null) Log.i(TAG, "avatar user=$userId source=shell-user-manager")
+        }
+
+        synchronized(avatarLock) {
+            avatarCache[userId] = result
+            avatarCacheAt[userId] = now
+        }
+
+        return result
+    }
+
+    /** root 通道直读系统保存的头像文件。 */
+    private fun rootUserAvatarPng(userId: Int): ByteArray? {
+
+        if (!privilegedMode) return null
 
         val output = rootScript(
             "f=/data/system/users/$userId/photo.png; " +
@@ -1573,6 +2370,112 @@ class AndroidService : Service() {
             Base64.decode(output, Base64.DEFAULT)
         }.getOrNull()
     }
+
+    /**
+     * 普通应用身份直接反射 `UserManager.getUserIcon(int)`。
+     *
+     * 这是官方 Framework 的隐藏接口（`@hide`），服务端 `UserManagerService.getUserIcon`
+     * 会先 `checkManageUsersPermission`，普通应用 / shell 一般没有 MANAGE_USERS。
+     * 所以这里必须把 SecurityException、NoSuchMethodException、隐藏 API 拦截全部吃掉。
+     */
+    private fun userManagerUserAvatarPng(userId: Int): ByteArray? = runCatching {
+
+        val manager = getSystemService(UserManager::class.java)
+
+        val method = manager.javaClass.getDeclaredMethod(
+            "getUserIcon",
+            Int::class.javaPrimitiveType
+        )
+
+        method.isAccessible = true
+
+        val bitmap = method.invoke(manager, userId) as? Bitmap ?: return@runCatching null
+
+        bitmapToPng(bitmap)
+
+    }.onFailure {
+        Log.i(TAG, "avatar UserManager 不可用：${it.javaClass.simpleName}")
+    }.getOrNull()
+
+    /**
+     * 普通应用身份反射 PackageManager 的同名扩展。
+     *
+     * AOSP 的 PackageManager 没有 `getUserIcon`，只有 `getUserBadgedIcon` /
+     * `getUserBadgeForDensity`（那是工作资料角标，不是用户照片）。部分 OEM 可能加了
+     * `getUserIcon(int)` 或 `getUserIcon(UserHandle)`，这里两种签名都试。
+     */
+    private fun packageManagerUserAvatarPng(userId: Int): ByteArray? = runCatching {
+
+        val pm = packageManager
+
+        pm.javaClass.methods
+            .filter { it.name == "getUserIcon" && it.parameterTypes.size == 1 }
+            .forEach { method ->
+
+                val argument = when (method.parameterTypes[0]) {
+                    Int::class.javaPrimitiveType -> userId
+                    UserHandle::class.java -> UserHandle.getUserHandleForUid(userId * 100000)
+                    else -> null
+                } ?: return@forEach
+
+                val bitmap = method.invoke(pm, argument) as? Bitmap
+                    ?: return@forEach
+
+                val bytes = bitmapToPng(bitmap)
+                if (bytes != null) return@runCatching bytes
+            }
+
+        null
+
+    }.onFailure {
+        Log.i(TAG, "avatar PackageManager 不可用：${it.javaClass.simpleName}")
+    }.getOrNull()
+
+    /**
+     * shell 身份反射 `UserManager.getUserIcon(int)`。
+     *
+     * 应用进程改不了 uid，所以这里借提权通道起一个 `app_process`，在 shell / root 身份下
+     * 通过 `IUserManager` Binder 调同一个隐藏接口；只把结果 base64 打到 stdout。
+     * AOSP shell 没有 MANAGE_USERS，这条通常也会失败；失败就当没有，不影响界面。
+     */
+    private fun shellUserAvatarPng(userId: Int): ByteArray? {
+
+        if (!privilegedMode) return null
+
+        val apkPath = runCatching { applicationInfo.sourceDir }.getOrNull()
+            ?: return null
+
+        val script = "CLASSPATH=${shellQuote(apkPath)} " +
+            "app_process /system/bin com.android.taskmanager.data.UserIconShell " +
+            "$userId 2>/dev/null"
+
+        val output = runShell(script, USER_AVATAR_TIMEOUT_MS)?.trim()
+            ?: return null
+
+        val line = output.lineSequence()
+            .map { it.trim() }
+            .lastOrNull { it.isNotEmpty() }
+            ?: return null
+
+        if (line.startsWith("ERR")) return null
+
+        return runCatching {
+            Base64.decode(line, Base64.DEFAULT)
+        }.getOrNull()
+    }
+
+    /** Bitmap -> PNG 字节；压缩失败 / Bitmap 已回收都返回 null。 */
+    private fun bitmapToPng(bitmap: Bitmap): ByteArray? = runCatching {
+
+        val out = ByteArrayOutputStream()
+
+        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+            return@runCatching null
+        }
+
+        out.toByteArray()
+
+    }.getOrNull()
 
 
     // ============================================================

@@ -104,14 +104,17 @@ object RootManager : IRootApi {
      * 这里**不做** su 探测：应用一启动就弹 root 授权框非常打扰，
      * 探测推迟到用户真的点"请求权限"那一刻（见 [requestRoot]）。
      *
-     * 只重置"探测结论"，**不杀**已有的长驻 root shell：那条进程本身就是用户已经授权过的东西，
-     * 重复初始化（设置页改身份、服务重建）时把它关掉，等于让用户白白再点一次授权框。
-     * 它真断了（su 自己退出）会话会自己标记为 dead，下次用到时自动重建。
+     * 关键：**不清空已经得到的探测结论**。
+     * 同一个应用进程里 Activity 会反复重建（悬浮窗的普通窗口 / 无障碍置顶窗口来回切、
+     * 横竖屏、从设置页返回都会走 onCreate）。如果这里把 probed / available 重置成 false，
+     * UIService 下一次 credentialSnapshot() 就会把当前仍是 root 的身份误判成“不可用”，
+     * 自动降级成“普通权限”；而 Root 后端进程其实还在以 uid 0 运行。
+     * Shizuku 的 initialize 是幂等的，所以 shell 身份没有这个问题 —— 这里对齐同样行为。
+     *
+     * 只清理已经死掉的会话；它真断了（su 自己退出）会话会自己标记为 dead，
+     * 下次用到时由 [execScript] / [requestRoot] 重建，不需要靠 initialize 重置缓存。
      */
     override fun initialize(context: Context) {
-
-        probed = false
-        available = false
 
         synchronized(sessionLock) {
 

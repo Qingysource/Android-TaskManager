@@ -76,6 +76,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 
 import com.android.taskmanager.AppStrings
+import com.android.taskmanager.PageSearchKeys
 import com.android.taskmanager.R
 import com.android.taskmanager.ChannelHealth
 import com.android.taskmanager.CredentialDecision
@@ -120,6 +121,10 @@ import com.android.taskmanager.normalizeThemeMode
 import com.android.taskmanager.data.AndroidService
 import com.android.taskmanager.data.AppHistoryRow
 import com.android.taskmanager.data.AppHistoryTable
+import com.android.taskmanager.data.StartupAppRow
+import com.android.taskmanager.data.StartupAppTable
+import com.android.taskmanager.data.ServiceControlAction
+import com.android.taskmanager.data.ServicesTable
 import com.android.taskmanager.data.BackendDisplayText
 import com.android.taskmanager.data.ProcessKey
 import com.android.taskmanager.data.LinuxService
@@ -172,6 +177,19 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         /** 性能页的页名（与 MainActivity.navigationTitle 同一套文案）。 */
         private const val PAGE_PERFORMANCE = "性能"
+
+        /** 设备详细信息页（性能页里的子页），预热时单独算一页。 */
+        private const val PAGE_DEVICE_DETAIL = "设备详细信息"
+
+        /**
+         * 冷启动时设置就是「已暂停」的话，每个页面第一次进入只放行两帧，
+         * 两帧间隔沿用常规档的 1 秒：足够让 CPU 利用率算出非零的第二帧，
+         * 又不会让暂停页面出现连续刷新的感觉。
+         */
+        internal const val PAUSED_STARTUP_WARMUP_INTERVAL_MS = 1_000L
+
+        /** 每个页面在本次启动里的预热帧数：只驱动两帧，之后回到暂停。 */
+        private const val PAUSED_STARTUP_WARMUP_FRAMES = 2
 
                 /**
          * 详细信息页的出厂可见列。
@@ -276,6 +294,24 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     private var pollingIntervalMs = 0L
 
     /**
+     * 本次服务启动时，设置本来就是「已暂停」。
+     *
+     * 只有这种冷启动才给每个页面两帧初始化额度；用户运行中把速度改成「已暂停」
+     * 不算，之后切页不会再偷偷采数据。
+     */
+    @Volatile
+    private var startupPausedWarmup = false
+
+    /** 每个页面还剩几帧冷启动预热额度（只在 [startupPausedWarmup] 为真时使用）。 */
+    private val startupWarmupRemaining = HashMap<String, Int>()
+
+    private val startupWarmupLock = Any()
+
+    /** 性能页的两帧预热只排一次，避免切回性能页时重复补采。 */
+    private val performanceStartupWarmupStarted =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
      * 当前前台页的页名（"进程" / "详细信息" / …）。
      *
      * 刷新调度只看这一页：只有前台的、且真的需要 Linux 数据的页才会触发采集。
@@ -357,6 +393,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         settingsSnapshot = result.values
         settingsSource = result.source.name
         settingsLoaded = true
+
+        // 冷启动时如果设置就是「已暂停」，给每个页面第一次进入留两帧初始化额度。
+        // 只在 onCreate 判定一次：运行中用户改到暂停不触发这套逻辑。
+        startupPausedWarmup = pollIntervalMs(settingsSnapshot.updateSpeed) <= 0L
 
         // 3.2 凭据存档：恢复上次身份（能力是否还在，等 3.3 的结果回来再对齐）
         restoreCredentialIdentity()
@@ -1237,17 +1277,28 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             Thread(task, "ui-detail-view").apply { isDaemon = true }
         }
 
-    /** 当前排序列（null = 原始顺序）。 */
-    private var detailSortColumnId: String? = null
+    /** 当前排序列（null = 原始顺序）。默认按名称升序，属于隐式排序。 */
+    private var detailSortColumnId: String? = DetailColumnId.NAME
 
     /** 排序是否"由高到低"。 */
-    private var detailSortDescending: Boolean = true
+    private var detailSortDescending: Boolean = false
+
+    /**
+     * 表头是否显示排序箭头。
+     *
+     * 默认的名称升序属于"隐式默认"，名称列上不画箭头（详细信息页 / 其它表格页统一这个规则）；
+     * 只有用户真的点过表头才置 true，页面才显示当前排序列与升降序。
+     */
+    private var detailSortExplicit: Boolean = false
 
     /** 当前选中的进程（点行得到）。 */
     private var detailSelectedPid: Int? = null
 
     /** 选中行的启动时刻；与 pid 一起确认"还是同一个进程"（null = 该行没有启动时刻）。 */
     private var detailSelectedStartTicks: Long? = null
+
+    /** 选中行的进程名。跨页跳转缺 startTicks 时，和 pid 一起兜底。 */
+    private var detailSelectedName: String? = null
 
     /** 最近一次长按的进程（UIService 侧记录，将来给"进程操作菜单"用）。 */
     private var detailLongPressedPid: Int? = null
@@ -1828,6 +1879,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 当前帧在性能页管理器里一直留着，切回来直接就有，不必这里再推一次。
         if (next == PAGE_PERFORMANCE) {
             LinuxService.instanceOrNull()?.requestCpuNameRefreshOnce()
+
+            // 冷启动就是「已暂停」时，性能页也先补两帧再做初始化；
+            // 这不是恢复轮询，采完两帧仍然停在暂停状态。
+            ensureStartupPerformanceWarmup()
         }
 
         reschedulePolling()
@@ -2010,6 +2065,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             if (page.isNotBlank() && page != activePageName) {
                 activePageName = page
 
+                if (page == PAGE_PERFORMANCE) ensureStartupPerformanceWarmup()
+
                 Log.i(TAG, "前台页以 Activity 为准：$page（上报值可能已丢）")
             }
         }
@@ -2052,16 +2109,23 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      *
      * "已暂停"（间隔 0）时一次都不采：暂停就是连后台也别动，别偷偷发请求。
      */
-    private fun refreshPerformanceStatsIfEnabled(force: Boolean = false) {
+    private fun refreshPerformanceStatsIfEnabled(
+        force: Boolean = false,
+        allowPausedWarmup: Boolean = false
+    ): Boolean {
 
-        if (pollIntervalMs(settingsSnapshot.updateSpeed) <= 0L) return
+        if (pollIntervalMs(settingsSnapshot.updateSpeed) <= 0L && !allowPausedWarmup) {
+            return false
+        }
 
         // 后台统计关掉 + 现在没人看得见 -> 不采、不发请求（force 是用户主动刷新，放行）
-        if (!force && !settingsSnapshot.backgroundStats && !isUiRefreshAllowed()) return
+        if (!force && !settingsSnapshot.backgroundStats && !isUiRefreshAllowed()) {
+            return false
+        }
 
-        val linux = LinuxService.instanceOrNull() ?: return
+        val linux = LinuxService.instanceOrNull() ?: return false
 
-        val snapshot = linux.deviceSnapshot(linuxRequestTimeoutMs) ?: return
+        val snapshot = linux.deviceSnapshot(linuxRequestTimeoutMs) ?: return false
 
         // Android 层的 SYSTEM 数据并进这一帧：AVF 支持只有 Framework 知道，
         // Linux 那一份 SYSTEM 设备里没有这一格。取不到就保持 null —— 页面整行不出现，
@@ -2076,6 +2140,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 交给订阅者（性能页管理器）：入历史、写页面状态都是页面私有的事，
         // 本服务到此为止，不再持有任何"图表要画什么"的数据。
         notifyPerformanceFrame(merged, sampleAt)
+
+        return true
     }
 
     /**
@@ -2119,12 +2185,94 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         performanceChartWindowLabel(settingsSnapshot.updateSpeed)
 
     /**
+     * 当前「实时更新速度」对应的页面刷新间隔（毫秒）；0 = 已暂停。
+     *
+     * 用户页 / 应用历史记录页这类自己轮询的页面也读这里，
+     * 避免各自在 UI 里写死固定频率、跟设置页脱节。
+     */
+    internal fun uiRefreshIntervalMs(): Long = pollIntervalMs(settingsSnapshot.updateSpeed)
+
+    /**
+     * 取一帧冷启动预热额度：本次服务启动时就是「已暂停」，且这一页还没用完两帧。
+     *
+     * 页面在循环里每轮调一次；返回 true 的当轮按
+     * [PAUSED_STARTUP_WARMUP_INTERVAL_MS] 的节奏取数，两帧后自动回到 0。
+     * 用户没有以「已暂停」启动、或运行中改过速度，一律返回 false。
+     */
+    internal fun consumeStartupWarmupFrame(page: String): Boolean {
+
+        if (!startupPausedWarmup || pollIntervalMs(settingsSnapshot.updateSpeed) > 0L) {
+            return false
+        }
+
+        synchronized(startupWarmupLock) {
+
+            val remaining = startupWarmupRemaining[page] ?: PAUSED_STARTUP_WARMUP_FRAMES
+
+            if (remaining <= 0) return false
+
+            startupWarmupRemaining[page] = remaining - 1
+
+            return true
+        }
+    }
+
+    /** 设备详细信息页的两帧预热；页名是子页，单独记账。 */
+    internal fun consumeDeviceDetailWarmupFrame(): Boolean =
+        consumeStartupWarmupFrame(PAGE_DEVICE_DETAIL)
+
+    /**
+     * 性能页的两帧预热：在采集线程里串行采，第一帧作为基线，第二帧隔 1 秒，
+     * 这样即使设置是「已暂停」，曲线和利用率也能完成初始化。
+     *
+     * 只排一次；Linux 服务还没就绪时有限次重试，最多等到两帧都拿到。
+     */
+    internal fun ensureStartupPerformanceWarmup() {
+
+        if (!startupPausedWarmup || pollIntervalMs(settingsSnapshot.updateSpeed) > 0L) return
+
+        if (!performanceStartupWarmupStarted.compareAndSet(false, true)) return
+
+        linuxPollExecutor.execute {
+
+            var delivered = 0
+            var attempts = 0
+
+            while (delivered < PAUSED_STARTUP_WARMUP_FRAMES &&
+                attempts < 12 &&
+                startupPausedWarmup
+            ) {
+
+                attempts++
+
+                if (engineRefreshRunning.compareAndSet(false, true)) {
+
+                    val ok = runCatching {
+                        refreshPerformanceStatsIfEnabled(
+                            force = true,
+                            allowPausedWarmup = true
+                        )
+                    }.getOrDefault(false)
+
+                    engineRefreshRunning.set(false)
+
+                    if (ok) delivered++
+                }
+
+                if (delivered < PAUSED_STARTUP_WARMUP_FRAMES && attempts < 12) {
+                    SystemClock.sleep(PAUSED_STARTUP_WARMUP_INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    /**
      * 当前更新速度对应的采集间隔（毫秒）；0 = 已暂停。
      *
      * 给性能页判断"这一帧是不是刚采过"用：进页面（含双击进预览重建子树）时本来会补采
      * 一帧，但如果距上一帧还不足一个间隔，这一帧会和上一帧几乎同时刻，看上去像加速了一拍。
      */
-    internal fun performancePollIntervalMs(): Long = pollIntervalMs(settingsSnapshot.updateSpeed)
+    internal fun performancePollIntervalMs(): Long = uiRefreshIntervalMs()
 
     override fun refreshPerformanceNow(): Boolean {
 
@@ -2864,8 +3012,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     fun linuxExtendedDeviceSnapshot(): LinuxPacket? {
 
-        if (pollIntervalMs(settingsSnapshot.updateSpeed) <= 0L) return null
-
+        // 已暂停时页面按 0 间隔不自动取数；这里不再二次拦「已暂停」，
+        // 因为冷启动的两帧预热需要正常取到数据，且没有第二个调用方。
         val linux = LinuxService.instanceOrNull() ?: return null
 
         return linux.extendedDeviceSnapshotPacket(linuxRequestTimeoutMs)
@@ -2984,6 +3132,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             SettingKey.APP_THEME -> applyTheme(next.appTheme)
 
             SettingKey.UPDATE_SPEED -> {
+                // 用户一旦在运行中改过速度，本次启动的两帧预热就作废；
+                // 之后再切到「已暂停」也不会给新页面偷偷补帧。
+                startupPausedWarmup = false
+                synchronized(startupWarmupLock) {
+                    startupWarmupRemaining.clear()
+                }
+
                 val interval = pollIntervalMs(next.updateSpeed)
 
                 if (interval > 0L) startPolling(interval) else stopPolling()
@@ -3310,10 +3465,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 // 全量列定义：给"选择列"对话框画复选框（顺序固定，不随勾选变化）
                 allColumns = detailColumns.map { applyColumnWidth(it) },
                 rows = orderedRows,
-                sortColumnId = sortId,
+                // 默认名称升序不画表头箭头：箭头只表示"用户主动选择的排序"，
+                // 行顺序仍按 sortId（默认 name）排，快照里回报 null 让页面不显示标记。
+                sortColumnId = sortId.takeIf { detailSortExplicit },
                 sortDescending = detailSortDescending,
                 selectedPid = detailSelectedPid,
                 selectedStartTicks = detailSelectedStartTicks,
+                selectedName = detailSelectedName,
                 refreshIntervalMs = pollIntervalMs(settingsSnapshot.updateSpeed),
                 // 页面拿这两个值来还原控件状态（范围三档 + 忽略开关），
                 // 也让"UIService 是否会自动刷"和页面显示的那一档始终是同一个结论
@@ -3401,6 +3559,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                     if (detailSelectedPid == row.pid && detailSelectedStartTicks == old.startTicks) {
                         detailSelectedPid = null
                         detailSelectedStartTicks = null
+                        detailSelectedName = null
                     }
 
                     if (detailLongPressedPid == row.pid && detailLongPressedStartTicks == old.startTicks) {
@@ -3409,6 +3568,17 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                     }
 
                     Log.i(TAG, "PID 复用：${row.pid} 的 startTicks ${old.startTicks} -> ${row.startTicks}，旧选中已清除")
+                }
+
+                // 跨页选中没有 startTicks 时，只能靠进程名认人：名字变了同样视为旧进程已退出。
+                if (detailSelectedPid == row.pid &&
+                    detailSelectedStartTicks == null &&
+                    detailSelectedName != null &&
+                    detailSelectedName != old.name.trim()
+                ) {
+                    detailSelectedPid = null
+                    detailSelectedStartTicks = null
+                    detailSelectedName = null
                 }
 
                 detailRows[index] = row
@@ -3446,12 +3616,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             }
 
             // 原来选中的进程已经不在了（行被删，或 PID 被别的进程复用）：取消选中，
-            // 别让页面高亮一个不存在的行。startTicks 已知时必须一起比。
+            // 别让页面高亮一个不存在的行。startTicks 已知时必须一起比；没有时用进程名兜底。
             if (detailSelectedPid != null &&
-                detailRows.none { isSameProcess(it, detailSelectedPid!!, detailSelectedStartTicks) }
+                detailRows.none { isSameProcess(it, detailSelectedPid!!, detailSelectedStartTicks, detailSelectedName) }
             ) {
                 detailSelectedPid = null
                 detailSelectedStartTicks = null
+                detailSelectedName = null
             }
 
             detailNote = if (detailRows.isEmpty()) {
@@ -3584,8 +3755,19 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private val pageSearchQueries = androidx.compose.runtime.mutableStateMapOf<String, String>()
 
-    /** 这一页要不要显示搜索框：性能页是曲线，没有"按名字捞出来"的概念。 */
-    override fun pageSupportsSearch(page: String): Boolean = page != "性能"
+    /**
+     * 这一页要不要显示搜索框。
+     *
+     * 只对真正有行、且页面自己做了过滤的列表开放：
+     * 应用历史 / 启动应用 / 用户 / 详细信息 / 服务。性能页是曲线，
+     * 进程页还没有列表，设置页与调试页不是可搜的进程数据，都不显示搜索框。
+     */
+    override fun pageSupportsSearch(page: String): Boolean =
+        page == PageSearchKeys.APP_HISTORY ||
+            page == PageSearchKeys.STARTUP ||
+            page == PageSearchKeys.USERS ||
+            page == PageSearchKeys.DETAILS ||
+            page == PageSearchKeys.SERVICES
 
     override fun setPageSearchQuery(page: String, query: String) {
 
@@ -4080,8 +4262,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 diskBytesPerSecond = disk,
                 networkBytesPerSecond = if (net != null) net else null,
                 processes = processes.sortedWith(
-                    compareByDescending<UserProcessRow> { it.cpuPercent }
-                        .thenBy { it.name }
+                    compareBy<UserProcessRow> { it.name.lowercase() }
+                        .thenBy { it.pid }
                 )
             )
         }
@@ -4101,8 +4283,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         return UsersTable(
             groups = groups.sortedWith(
-                compareByDescending<UserGroupRow> { it.cpuPercent }
-                    .thenBy { it.userLabel }
+                compareBy<UserGroupRow> { it.userLabel.lowercase() }
+                    .thenBy { it.uid }
             ),
             totalCpuPercent = groups.sumOf { it.cpuPercent },
             totalMemoryBytes = groups.sumOf { it.memoryBytes },
@@ -4118,8 +4300,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 用户页头像原始字节：交给界面解码。
      *
-     * 头像文件在 `/data/system/users/<id>/photo.*`，只有 root 通道读得到；
-     * 读不到返回 null，界面用通用账户图标兜底。
+     * 优先 root 直读 `/data/system/users/<id>/photo.*`；读不到时后端会继续尝试
+     * `UserManager.getUserIcon` 的普通应用 / shell 身份反射，以及 OEM 的
+     * `PackageManager.getUserIcon` 扩展。全部失败返回 null，界面用通用账户图标兜底。
      */
     fun androidUserAvatar(userId: Int): ByteArray? {
         return AndroidService.instanceOrNull()?.userAvatarPng(userId)
@@ -4170,8 +4353,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val users = userIds.map { userId ->
 
             val groups = grouped[userId].orEmpty().sortedWith(
-                compareByDescending<UserGroupRow> { it.cpuPercent }
-                    .thenBy { it.userLabel }
+                compareBy<UserGroupRow> { it.userLabel.lowercase() }
+                    .thenBy { it.uid }
             )
 
             val cpu = groups.sumOf { it.cpuPercent }
@@ -4222,8 +4405,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         return AndroidUsersTable(
             users = users.sortedWith(
-                compareByDescending<AndroidUserSummary> { it.isCurrent }
-                    .thenByDescending { it.cpuPercent }
+                compareBy<AndroidUserSummary> { it.label.lowercase() }
                     .thenBy { it.userId }
             ),
             totalUsers = users.size,
@@ -4450,6 +4632,94 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             beginMs = beginMs
         )
     }
+
+    override fun startupAppsTable(): StartupAppTable {
+
+        val table = AndroidService.instanceOrNull()?.startupApps() ?: StartupAppTable()
+
+        // 只请求 CMDLINE：启动页只需要"这个包现在是否在跑 + 它的命令行"，
+        // 不需要为了这一列把 43 个字段全扫一遍。空包 / 后端没起来 = 不认识运行状态。
+        val packet = runCatching {
+            LinuxService.instanceOrNull()?.snapshot(
+                LinuxField.CMDLINE,
+                ProcessScope.ALL,
+                linuxRequestTimeoutMs
+            )
+        }.getOrNull()?.takeIf { it.isOk } ?: return table
+
+        val byUid = packet.processes
+            .filter { it.uid != null }
+            .groupBy { it.uid!! }
+
+        return table.copy(
+            rows = table.rows.map { row ->
+
+                val candidates = byUid[row.uid].orEmpty()
+
+                val match = candidates.firstOrNull { record ->
+                    startupCommandBelongsTo(
+                        row.packageName,
+                        record.fieldOf(DetailColumnId.CMDLINE)
+                    )
+                }
+
+                row.copy(
+                    running = match != null,
+                    commandLine = match?.fieldOf(DetailColumnId.CMDLINE)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                )
+            }
+        )
+    }
+
+    /**
+     * `/proc/<pid>/cmdline` 的首段是否属于这个包。
+     *
+     * Android 框架进程首段通常就是包名；子进程写成 `包名:服务`，部分厂商写成
+     * `包名.后缀`。同 uid 前提下认这三种，避免把共享 uid 的其他包算进来。
+     */
+    private fun startupCommandBelongsTo(packageName: String, commandLine: String?): Boolean {
+
+        val first = commandLine
+            ?.trim()
+            ?.substringBefore(' ')
+            ?.substringAfterLast('/')
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+
+        return first == packageName ||
+            first.startsWith("$packageName:") ||
+            first.startsWith("$packageName.")
+    }
+
+    override fun setStartupAppEnabled(pkg: String, enabled: Boolean): ProcessActionResult =
+        AndroidService.instanceOrNull()?.setStartupAppEnabled(pkg, enabled)
+            ?: ProcessActionResult(false, AppStrings.s(R.string.startup_toggle_failed))
+
+    override fun servicesTable(): ServicesTable =
+        AndroidService.instanceOrNull()?.servicesTable()
+            ?: ServicesTable(
+                runningAvailable = false,
+                inventoryAvailable = false,
+                currentUserId = android.os.Process.myUid() / 100000
+            )
+
+    override fun controlService(
+        packageName: String,
+        serviceName: String,
+        userId: Int,
+        action: ServiceControlAction
+    ): ProcessActionResult =
+        AndroidService.instanceOrNull()?.controlService(
+            packageName,
+            serviceName,
+            userId,
+            action
+        ) ?: ProcessActionResult(
+            false,
+            AppStrings.s(R.string.services_operation_failed)
+        )
 
     /**
      * 确认本应用是否持有 appop GET_USAGE_STATS（按 uid 读网络统计的前提）。
@@ -5225,31 +5495,40 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (LinuxService.instanceOrNull() == null) return false
 
-        linuxPollExecutor.execute {
+        // 占位要在派任务之前完成：如果本刻正有一轮采集在跑（常见于刚从用户页/服务页
+        // 跳过来），这里直接返回 false，让调用方知道"这一帧没排上"，可以下一轮再试。
+        // 以前是在任务体里才算，调用方永远拿到 true，范围刚切到「全部进程」时那一帧
+        // 被丢掉就再也没人补，详细信息页会一直显示旧范围的行。
+        if (!engineRefreshRunning.compareAndSet(false, true)) return false
 
-            if (!engineRefreshRunning.compareAndSet(false, true)) return@execute
+        try {
+            linuxPollExecutor.execute {
+                try {
+                    val mask = detailDemandMask()
 
-            try {
-                val mask = detailDemandMask()
+                    if (mask == LinuxField.NONE) return@execute
 
-                if (mask == LinuxField.NONE) return@execute
+                    val packet = GetDataFromLinuxSvc(mask)
 
-                val packet = GetDataFromLinuxSvc(mask)
+                    if (packet?.isOk != true) return@execute
 
-                if (packet?.isOk != true) return@execute
+                    synchronized(detailLock) {
 
-                synchronized(detailLock) {
+                        // 与定时刷新同一条规则：表里有手工填的行（调试页的 Test 行）时不覆盖
+                        if (detailRows.isNotEmpty() && !detailRowsFromSnapshot) return@synchronized
 
-                    // 与定时刷新同一条规则：表里有手工填的行（调试页的 Test 行）时不覆盖
-                    if (detailRows.isNotEmpty() && !detailRowsFromSnapshot) return@synchronized
+                        detailRowsFromSnapshot = true
 
-                    detailRowsFromSnapshot = true
-
-                    replaceProcessRows(linuxSnapshotToRows(packet))
+                        replaceProcessRows(linuxSnapshotToRows(packet))
+                    }
+                } finally {
+                    engineRefreshRunning.set(false)
                 }
-            } finally {
-                engineRefreshRunning.set(false)
             }
+        } catch (e: Exception) {
+            engineRefreshRunning.set(false)
+            Log.w(TAG, "详细信息按需刷新派发失败：${e.message}")
+            return false
         }
 
         return true
@@ -5318,6 +5597,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             if (columnId == null) {
                 detailSortColumnId = null
                 detailSortDescending = true
+                detailSortExplicit = false
 
                 return true
             }
@@ -5326,6 +5606,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
             // 隐藏的列不允许当排序依据：表里根本看不到它，排出来的顺序无法解释
             if (columnId !in detailVisibleIds) return false
+
+            detailSortExplicit = true
 
             if (detailSortColumnId == columnId) {
                 detailSortDescending = !detailSortDescending
@@ -5339,7 +5621,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /** 选中某一个进程（点行调用）；传 null 取消选中。 */
-    override fun selectDetailRow(pid: Int?, startTicks: Long) {
+    override fun selectDetailRow(pid: Int?, startTicks: Long, name: String?) {
 
         synchronized(detailLock) {
 
@@ -5347,6 +5629,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
             // 只有真的给了启动时刻才记录（0 是合法值，init 就是 0；-1 = 这行没有 start_ticks）
             detailSelectedStartTicks = if (pid != null && startTicks >= 0L) startTicks else null
+
+            // 跨页跳转常常没有 startTicks：这时记住进程名，配合 pid 防止选中一个被复用了 PID 的新进程。
+            detailSelectedName = if (pid != null) {
+                name?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
         }
     }
 
@@ -5371,13 +5660,31 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 判断"表里这一行是不是选中的那个进程"。
      *
-     * 规则：pid 必须相同；若双方都有 startTicks，还必须相同。
-     * startTicks 只在一方有值时不做否定判断（否则测试数据/旧快照会永远匹配不上）。
-     * 这里用 -1 表示"没有"，0 是合法值（init 的 starttime 就是 0）。
+     * 身份优先级：
+     * 1. pid 必须相同；
+     * 2. 双方的 startTicks 都已知时必须相同 —— 这是防止 PID 复用最可靠的依据；
+     * 3. 缺少 startTicks（跨页跳转常见）时，用进程名兜底；名字也对不上就不是同一个人；
+     * 4. 两个字段都没有时只能按 pid 认。
+     * 0 是合法启动时刻（init）；-1 = 没有。
      */
-    private fun isSameProcess(row: ProcessRow, pid: Int, startTicks: Long?): Boolean {
+    private fun isSameProcess(
+        row: ProcessRow,
+        pid: Int,
+        startTicks: Long?,
+        name: String?
+    ): Boolean {
 
         if (row.pid != pid) return false
+
+        if (startTicks != null && startTicks >= 0L && row.startTicks >= 0L) {
+            return row.startTicks == startTicks
+        }
+
+        val wantedName = name?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (wantedName != null) {
+            return row.name.trim() == wantedName
+        }
 
         if (startTicks == null || startTicks < 0L) return true
 
@@ -5412,8 +5719,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (numeric) {
 
-            val leftNumber = leftText?.toDoubleOrNull()
-            val rightNumber = rightText?.toDoubleOrNull()
+            val leftNumber = parseDetailNumericText(leftText)
+            val rightNumber = parseDetailNumericText(rightText)
 
             // 空值 / 非数值：始终垫底，与升降序无关
             if (leftNumber == null && rightNumber == null) return left.pid.compareTo(right.pid)
@@ -5432,6 +5739,80 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         return left.pid.compareTo(right.pid)
+    }
+
+    /**
+     * 数值列的排序键。
+     *
+     * 表格里显示的不是裸数字：内存列是 `1,234 K`，CPU 时间是 `12:34`，
+     * 百分比是 `12.3 %`，字节速率可能带 `MB`。直接 `toDoubleOrNull()` 会把这些
+     * 全部判成"没有数值"，于是点这些列看起来完全不排序。这里把显示文本还原成
+     * 可比较的 double：
+     *
+     * - 时间 `mm:ss` / `h:mm:ss` -> 秒；
+     * - `ms` -> 0.001 秒，`s` -> 秒；
+     * - `K/M/G/T/P/E`（可带 B）-> 1024 的幂；
+     * - `%` -> 原数值；
+     * - 普通数字 / 带千分位逗号的数字 -> 原数值。
+     *
+     * 认不出来（`—`、`—（暂无数据）`、`不支持`、中文状态）返回 null，排序时垫底。
+     */
+    private fun parseDetailNumericText(text: String?): Double? {
+
+        val raw = text?.trim().orEmpty()
+
+        if (raw.isEmpty() || raw.startsWith("—") || raw.contains("不支持")) return null
+
+        // 时间格式：mm:ss 或 h:mm:ss，可带小数秒
+        val timeMatch = Regex(
+            """^([+-])?(\d+):(\d{1,2})(?::(\d{1,2}))?(?:\.(\d+))?$"""
+        ).matchEntire(raw)
+
+        if (timeMatch != null) {
+
+            val sign = if (timeMatch.groupValues[1] == "-") -1.0 else 1.0
+
+            val first = timeMatch.groupValues[2].toDoubleOrNull() ?: return null
+            val second = timeMatch.groupValues[3].toDoubleOrNull() ?: return null
+            val third = timeMatch.groupValues[4].toDoubleOrNull()
+            val fraction = timeMatch.groupValues[5].toDoubleOrNull() ?: 0.0
+
+            val seconds = if (third != null) {
+                first * 3600.0 + second * 60.0 + third + fraction
+            } else {
+                first * 60.0 + second + fraction
+            }
+
+            return sign * seconds
+        }
+
+        // 去掉千分位和空白后再识别数字 + 单位
+        val compact = raw.replace(",", "").replace(" ", "")
+
+        val unitMatch = Regex(
+            """^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(ms|s|%|[kmgtpe](?:b)?|b)?$""",
+            RegexOption.IGNORE_CASE
+        ).matchEntire(compact) ?: return null
+
+        val number = unitMatch.groupValues[1].toDoubleOrNull() ?: return null
+
+        val unit = unitMatch.groupValues[2].lowercase()
+
+        val multiplier = when (unit) {
+            "", "b" -> 1.0
+            "%" -> 1.0
+            "ms" -> 0.001
+            "s" -> 1.0
+            "k", "kb" -> 1024.0
+            "m", "mb" -> 1024.0 * 1024.0
+            "g", "gb" -> 1024.0 * 1024.0 * 1024.0
+            "t", "tb" -> 1024.0 * 1024.0 * 1024.0 * 1024.0
+            "p", "pb" -> 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0
+            "e", "eb" -> 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0
+            else -> return null
+        }
+
+        return number * multiplier
     }
 
     /**

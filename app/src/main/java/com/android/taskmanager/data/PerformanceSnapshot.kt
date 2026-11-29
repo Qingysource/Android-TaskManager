@@ -793,7 +793,7 @@ data class CpuUsagePoint(
  * 换算成 GB / MB 是显示层的事（按量级自动选单位，见 [memorySizeText]）。
  *
  * @param totalBytes            实际内存大小（MemTotal，内核能用的量，图表顶端刻度）
- * @param nominalBytes          标称容量（高通 dt 的 ddr_size，商品上写的那个数）；Linux 给不出就是 null
+ * @param nominalBytes          标称容量（高通 dt 的 ddr_size；联发科走 dramc / dram_info 与 ro.boot.* 兜底）；两边都给不出就是 null
  * @param specText              内存规格，如 LPDDR5 / LPDDR4X / DDR3（高通 ddr_device_type 枚举换算）
  * @param manufacturer          颗粒厂商代码（dt 的 ddr_manufacturer_id 按 JEDEC 编号换成英文码，
  *                              如 SAMSUNG / MICRON）；读不到 / 编码不在表里就是 null，页面不画这一行。
