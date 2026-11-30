@@ -91,6 +91,8 @@ import com.android.taskmanager.data.ProcessIconCache
 import com.android.taskmanager.data.ServiceControlAction
 import com.android.taskmanager.data.ServiceRow
 import com.android.taskmanager.data.ServicesTable
+import com.android.taskmanager.manager.PageDataCache
+import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.manager.ServiceToolbarAction
 import com.android.taskmanager.manager.ServiceToolbarState
@@ -150,8 +152,9 @@ fun ServicesScreen(
     val servicesManager = remember { PageManagers.services() }
     val toolbarState by servicesManager.toolbar.collectAsState()
 
-    var table by remember { mutableStateOf<ServicesTable?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    // 首帧先读进程级缓存：转屏 / 浮窗 / 切页回来时直接画上一帧，再按原节奏刷新。
+    var table by remember { mutableStateOf(PageDataCache.get<ServicesTable>(PageDataKey.SERVICES)) }
+    var loading by remember { mutableStateOf(table == null) }
 
     val initialView = remember { loadServiceView(context) }
 
@@ -193,6 +196,9 @@ fun ServicesScreen(
     fun applyLoadedTable(loaded: ServicesTable) {
 
         table = loaded
+
+        // 每拿到一帧就更新缓存；离开页面不需要再做一次 IO。
+        PageDataCache.put(PageDataKey.SERVICES, loaded)
 
         runningOverrides = runningOverrides.filterNot { (key, expected) ->
             loaded.rows.firstOrNull { it.identity() == key }?.running == expected
@@ -459,7 +465,7 @@ fun ServicesScreen(
         AlertDialog(
             onDismissRequest = { errorMessage = null },
             title = { Text(AppStrings.s(R.string.details_operation_failed)) },
-            text = { Text(reason) },
+            text = { OperationFailureBody(reason) },
             confirmButton = {
                 TextButton(onClick = { errorMessage = null }) {
                     Text(AppStrings.s(R.string.common_ok))
@@ -503,24 +509,13 @@ fun ServicesScreen(
 
                 displayRows.isEmpty() -> {
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = when {
-                                searchQuery.isNotEmpty() ->
-                                    AppStrings.s(R.string.search_no_match, searchQuery)
-
-                                table == null || table?.inventoryAvailable == false ->
-                                    AppStrings.s(R.string.services_inventory_unavailable)
-
-                                else -> AppStrings.s(R.string.services_empty)
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (rows.isEmpty()) {
+                        Box(Modifier.fillMaxSize())
+                    } else {
+                        SearchNoResultsState(
+                            hint = AppStrings.s(R.string.search_hint_service),
+                            onReset = { resetPageSearch(PageSearchKeys.SERVICES) },
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }

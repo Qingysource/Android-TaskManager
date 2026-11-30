@@ -51,6 +51,7 @@ import com.android.taskmanager.data.LinuxField
 import com.android.taskmanager.data.LinuxPacket
 import com.android.taskmanager.data.LinuxProtocol
 import com.android.taskmanager.data.PerformanceSnapshot
+import com.android.taskmanager.data.ProcessOverviewTable
 import com.android.taskmanager.data.LinuxRequestType
 import com.android.taskmanager.data.ProcessScope
 import com.android.taskmanager.data.StartupAppTable
@@ -111,6 +112,17 @@ interface ISettingsChangeSink {
 // ============================================================
 // UI 辅助服务（实现：UIService.kt）
 // ============================================================
+
+/**
+ * 调试页「通知测试」的结果。
+ *
+ * 与普通业务结果一样只回文本：调试页不需要知道内部走了 root 还是 Shizuku，
+ * 只需要看到最终是否入队、NMS 返回了什么、以及实际投递参数。
+ */
+data class UserNotificationTestResult(
+    val ok: Boolean,
+    val output: String
+)
 
 /**
  * UI 辅助服务对外能力。
@@ -217,6 +229,47 @@ interface IUIServiceApi {
      * 异步执行，调用方不需要等结果，看上游输出框即可。
      */
     fun restartAndroidService()
+
+    /**
+     * 调试页：以 root 身份调用 NMS 的 enqueueNotificationWithTag，
+     * 把通知投递到指定 Android 用户。
+     *
+     * 参数与 AOSP API 对齐：
+     * - sourcePackage：通知归属包名（NMS 侧 pkg）
+     * - title / content：通知标题与正文
+     * - userId：目标 Android 用户（不是 Binder 调用者 UID）
+     * - channelId：目标包在目标用户下的通知渠道；空串时自动探测第一个可用渠道
+     *
+     * 实现会在应用进程构造 Notification（Android 15 的 Notification 构造函数依赖
+     * Application/DeviceConfig，root 的 app_process 里没有这些），再把 Parcel 字节
+     * 交给 root helper 只做 Binder transact。
+     */
+    fun sendTestNotification(
+        sourcePackage: String,
+        title: String,
+        content: String,
+        userId: Int,
+        channelId: String
+    ): UserNotificationTestResult
+
+    /**
+     * [调试页专用] 在目标包 / 目标用户下强行创建通知渠道。
+     *
+     * - sourcePackage：渠道归属的目标包
+     * - userId：目标 Android 用户
+     * - channelId：渠道 ID（必填）
+     * - channelName：渠道显示名称；空串时用“任务消息”
+     *
+     * 走 NMS 的 createNotificationChannelsForPackage(pkg, uid, channels)，
+     * 调用者是 root（uid 0），因此能通过 enforceSystemOrSystemUI()，
+     * 且渠道会建在目标包 / 目标用户的 uid 下。
+     */
+    fun createTestNotificationChannel(
+        sourcePackage: String,
+        userId: Int,
+        channelId: String,
+        channelName: String
+    ): UserNotificationTestResult
 }
 
 // ============================================================
@@ -668,6 +721,41 @@ enum class PermissionRequestResult {
  * - 设置页不得自己判断权限（它拿不到 Shizuku / Root 的真实状态），一律问本接口；
  * - 本接口不碰 SettingsStore，也不进 SettingKey / SettingsValues。
  */
+/**
+ * 设置页两个"特殊权限"的静默授权入口。
+ *
+ * 只作为便捷通道：当前凭据是 Shell(adb) 或 root 时，直接调用 Android 的
+ * `appops` / `settings` 命令把权限授予本应用；普通权限、通道不可用、命令被拒或
+ * 校验未通过，一律返回 false，由设置页回到原有的系统页引导 / 说明对话框。
+ *
+ * 约束：
+ * - 严格使用当前凭据，不在 Shell 失败后改用 root；
+ * - 不向界面返回错误文案，失败就是 false；
+ * - 回调统一切回主线程，设置页可以直接改 Compose 状态。
+ */
+interface IPermissionAutoGrantApi {
+
+    /**
+     * 尝试静默授予「显示在其他应用上层」。
+     *
+     * 实现方式：`cmd appops set --user <当前用户> <包名> SYSTEM_ALERT_WINDOW allow`，
+     * 命令返回后再用 [android.provider.Settings.canDrawOverlays] 复核真实结果。
+     *
+     * @param onResult true = 已拿到权限；false = 没拿到 / 当前凭据不允许，调用方走原流程
+     */
+    fun tryAutoGrantOverlayPermission(onResult: (Boolean) -> Unit)
+
+    /**
+     * 尝试静默启用本应用的无障碍服务。
+     *
+     * 实现方式：把本应用组件追加进 `enabled_accessibility_services`（保留已有服务），
+     * 再打开 `accessibility_enabled`，最后用 A11yTopWindow.isEnabled 复核。
+     *
+     * @param onResult true = 服务已启用；false = 没拿到 / 当前凭据不允许，调用方走原流程
+     */
+    fun tryAutoGrantAccessibility(onResult: (Boolean) -> Unit)
+}
+
 interface IUserCredentialApi {
 
     /**
@@ -1019,6 +1107,36 @@ interface IPageDataApi {
      * 页面每次刷新只调这一个方法：列、行、排序、选中、刷新间隔全部在里面。
      */
     fun detailTable(): DetailTable
+
+    // ---------- 进程页：四类分组 + 轻量快照 ----------
+
+    /**
+     * 取进程页当前这一帧。
+     *
+     * 数据来自专用快照 typeCode=7（只采 名称/状态/CPU/内存/读写字节 六项），
+     * 由 UIService 完成包归属、前台/后台判定、按包聚合与速率结算；页面只读结果。
+     */
+    fun processOverviewTable(): ProcessOverviewTable
+
+    /**
+     * 让进程页立刻采一帧（页面首次进入 / 设置"已暂停"时补首帧用）。
+     *
+     * @return true = 已排进采集队列；false = 没有 Linux 后端可用
+     */
+    fun refreshProcessOverviewNow(): Boolean
+
+    /**
+     * 按包结束整个 Android 应用（ActivityManager 的 force-stop，不是 kill 单进程）。
+     *
+     * 权限规则：
+     * - Shell(adb) / Root 身份通常可以执行；
+     * - 应用自身 UID、无提权通道时会被系统拒绝，返回 [ProcessActionResult.ok] = false，
+     *   reason 为「拒绝访问。」；页面必须如实显示，不能改成成功。
+     *
+     * @param packageName 目标包名（非空）
+     * @param userId Android 用户 id（由目标进程 uid 推导，工作资料 / 多用户不能写死 0）
+     */
+    fun forceStopPackage(packageName: String, userId: Int): ProcessActionResult
 
     /**
      * 填入一行进程（一行 = 一个进程）。
@@ -1375,7 +1493,20 @@ data class ProcessRow(
      */
     val packageName: String? = null,
     /** 进程属主 uid；用来推导 Android 用户 id，图标要按用户查。null = 后端没采到。 */
-    val uid: Int? = null
+    val uid: Int? = null,
+    /**
+     * 应用名（`description` 那一格读到的可读名字）。拿不到时为 null，页面退回显示包名。
+     *
+     * 与 [values] 里 `description` 同源，但这里是原始字符串，方便按包名分组时直接当标题用。
+     */
+    val packageLabel: String? = null,
+    /**
+     * 这一行是不是 Android Framework 托管的进程（由 AndroidService.prepareRound 判定）。
+     *
+     * 进程页靠它区分 "应用/后台" 与 "Android 进程/Linux 进程"；
+     * 详细信息页不读这个字段，保持原来的 43 列语义。
+     */
+    val isAndroidProcess: Boolean = false
 ) {
     /**
      * 行身份字符串：`pid/startTicks`（startTicks 未知时退化为 `pid`）。
@@ -1503,7 +1634,9 @@ data class UserProcessRow(
      * PACKAGE_NAME 列的显示值。packageName 为空时按详细信息页同样的规则从这里兜底取包名
      * （去掉“包名（版本）”这种括号后缀）；没有这一列时为 null。
      */
-    val packageDisplayName: String? = null
+    val packageDisplayName: String? = null,
+    /** GPU 占用百分比；当前后端还没有按进程的 GPU 数据，留 null，接入后填 0..100。 */
+    val gpuPercent: Double? = null
 )
 
 /**
@@ -1524,6 +1657,8 @@ data class UserGroupRow(
     val memoryBytes: Long,
     val diskBytesPerSecond: Long,
     val networkBytesPerSecond: Long?,
+    /** 该 uid 下所有进程的 GPU 占用之和；没有按进程 GPU 数据时为 null。 */
+    val gpuPercent: Double? = null,
     val processes: List<UserProcessRow> = emptyList()
 )
 
@@ -1531,6 +1666,9 @@ data class UserGroupRow(
  * 「用户」页整张表。
  *
  * @param totalNetworkBytesPerSecond null = 这台机器取不到按用户统计的网络速率
+ * @param totalMemoryBytes 所有用户各自全部进程 RSS 之和
+ * @param totalGpuPercent 所有用户 GPU 占用之和；全部没有数据时为 null
+ * @param memoryCapacityBytes 设备实际内存上限（性能页同一口径）；null = 还没拿到
  */
 data class UsersTable(
     val groups: List<UserGroupRow> = emptyList(),
@@ -1538,6 +1676,8 @@ data class UsersTable(
     val totalMemoryBytes: Long = 0L,
     val totalDiskBytesPerSecond: Long = 0L,
     val totalNetworkBytesPerSecond: Long? = null,
+    val totalGpuPercent: Double? = null,
+    val memoryCapacityBytes: Long? = null,
     val refreshIntervalMs: Long = 0L,
     val note: String = ""
 )
@@ -1565,7 +1705,9 @@ data class AndroidUserSummary(
     /** 已连接 / 运行中；空串 = 不显示（未知 uid 不冒充状态）。 */
     val status: String = "",
     /** 这个用户是不是 in running 状态；用户页只列 true 的。 */
-    val running: Boolean = true
+    val running: Boolean = true,
+    /** 该 Android 用户下所有应用的 GPU 占用之和；没有按进程 GPU 数据时为 null。 */
+    val gpuPercent: Double? = null
 )
 
 /** 用户页长按用户菜单里的账户动作（都走 ActivityManager / UserManager 的系统接口）。 */
@@ -1584,6 +1726,9 @@ enum class AndroidUserAction {
  * 「用户」页的 Android 视图整张表。
  *
  * @param totalNetworkBytesPerSecond null = 取不到按用户统计的网络速率
+ * @param totalMemoryBytes 所有 Android 用户各自全部进程 RSS 之和
+ * @param totalGpuPercent 所有 Android 用户 GPU 占用之和；全部没有数据时为 null
+ * @param memoryCapacityBytes 设备实际内存上限（性能页同一口径）；null = 还没拿到
  */
 data class AndroidUsersTable(
     val users: List<AndroidUserSummary> = emptyList(),
@@ -1593,6 +1738,8 @@ data class AndroidUsersTable(
     val totalMemoryBytes: Long = 0L,
     val totalDiskBytesPerSecond: Long = 0L,
     val totalNetworkBytesPerSecond: Long? = null,
+    val totalGpuPercent: Double? = null,
+    val memoryCapacityBytes: Long? = null,
     val refreshIntervalMs: Long = 0L
 )
 
@@ -1666,6 +1813,14 @@ object DetailColumnId {
     const val GPU_SHARED_MEM = "gpu_shared_mem"
     const val CET_PROTECT = "cet_protect"
     const val ISOLATION = "isolation"
+
+    /**
+     * Android 包的签名发布者（证书 Subject 的 O / OU / CN）。
+     *
+     * 这一格只由 AndroidService 在内存里补，不进 Linux 的 43 位掩码协议，
+     * 也不参与详细信息页的固定列定义；进程页扩展列单独读它。
+     */
+    const val PUBLISHER = "publisher"
 }
 
 /**

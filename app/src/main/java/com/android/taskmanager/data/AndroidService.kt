@@ -54,8 +54,11 @@ import com.android.taskmanager.UpstreamIdentityMode
 import com.android.taskmanager.service.RootManager
 import com.android.taskmanager.service.ShizukuManager
 import com.android.taskmanager.service.StartupViewStore
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 
 /**
  * 以 Service 形式常驻的数据提供者。
@@ -109,6 +112,20 @@ class AndroidService : Service() {
 
         /** 一条 shell 命令的默认超时（读一次 /proc 循环、读一次包信息都在这个量级）。 */
         private const val SHELL_TIMEOUT_MS = 3_000L
+
+        /** `am force-stop` 可能要等 ActivityManager 收尾，给得比普通查询宽。 */
+        private const val FORCE_STOP_TIMEOUT_MS = 6_000L
+
+        /** 强制停止脚本的退出码标记前缀。 */
+        private const val FORCE_STOP_RC_PREFIX = "__TM_FORCE_STOP_RC__"
+
+        /**
+         * 一次性读回全部进程 I/O 计数的超时。
+         *
+         * 进程页在非 root 后端下拿不到 `/proc/<pid>/io`（shell 身份被 SELinux 挡住），
+         * 于是用同一条 root shell 批量补读；几百个 pid 也只是几百次小文件读。
+         */
+        private const val PROCESS_IO_TIMEOUT_MS = 4_000L
 
         /** 包表那条命令的超时：`cmd package list packages` 在低端机上偶尔要一两秒。 */
         private const val PACKAGE_LIST_TIMEOUT_MS = 4_000L
@@ -700,6 +717,7 @@ class AndroidService : Service() {
             // 包信息是异步补齐的：第一次见到这个包的那一轮还是 null，下一轮就有了
             targetSdk = meta?.targetSdk,
             description = meta?.label,
+            publisher = meta?.publisher,
             androidPriority = priority,
             isolation = BackendDisplayText.ISOLATION_YES
         )
@@ -977,10 +995,12 @@ class AndroidService : Service() {
 
     // ---------- 包信息（targetSdk / 应用名） ----------
 
-    /** 一个包能回答的两格；两份都可能为 null（例如只有 shell 能看到 targetSdk）。 */
+    /** 一个包能回答的三格；都可能为 null（例如只有 shell 能看到 targetSdk）。 */
     private data class PkgMeta(
         val targetSdk: Int? = null,
-        val label: String? = null
+        val label: String? = null,
+        /** 签名证书里的发布者；没有证书 / 取不到时保持 null。 */
+        val publisher: String? = null
     )
 
     private val metaCache = HashMap<String, PkgMeta>()
@@ -1038,7 +1058,17 @@ class AndroidService : Service() {
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() && it != pkg }
 
-            PkgMeta(targetSdk = info.targetSdkVersion, label = label)
+            // 发布者与启动应用页共用同一份证书解析；内部按包 + 更新时间缓存，
+            // 进程页每轮只查可见包，不会反复解证书。
+            val publisher = runCatching { publisherOf(info) }.getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "-" }
+
+            PkgMeta(
+                targetSdk = info.targetSdkVersion,
+                label = label,
+                publisher = publisher
+            )
 
         } catch (e: Exception) {
 
@@ -1193,6 +1223,18 @@ class AndroidService : Service() {
     private val ICON_CACHE_LIMIT = 256
 
     private val iconLock = Any()
+
+    /**
+     * 包名 + lastUpdateTime -> 发布者。
+     *
+     * 证书查询走 PackageManager，不一致的地方是每换一次版本（lastUpdateTime 变）才重算，
+     * 避免每次打开启动页都把几十个包的签名证书重新解析一遍。
+     */
+    private val publisherCache = HashMap<String, String>()
+
+    private val publisherLock = Any()
+
+    private val PUBLISHER_CACHE_LIMIT = 256
 
     /**
      * 取一个包的应用图标。
@@ -1812,7 +1854,7 @@ class AndroidService : Service() {
             StartupAppRow(
                 packageName = pkg,
                 label = label,
-                publisher = publisherOf(pkg),
+                publisher = publisherOf(info),
                 enabled = anyEnabled,
                 receiverCount = list.size,
                 systemApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
@@ -2009,18 +2051,153 @@ class AndroidService : Service() {
         }
     }
 
-    private fun publisherOf(pkg: String): String {
+    /**
+     * 取启动应用页的"发布者"：签名证书 Subject 里的 O（组织），没有 O 用 OU（组织单位），
+     * 再没有用 CN，全都没有就是 "-"。
+     *
+     * 不再自己解压 APK 去读 META-INF 里的 .RSA 签名文件：PackageManager 本来就维护了每个包的签名信息，
+     * `GET_SIGNING_CERTIFICATES`（API 28+）/ `GET_SIGNATURES`（API 24–27）只回证书字节，
+     * 后续用 X509 解析 Subject，成本远低于逐个 APK 开 zip。结果按包 + 更新时间缓存。
+     */
+    private fun publisherOf(info: ApplicationInfo): String {
 
-        return runCatching {
+        @Suppress("DEPRECATION")
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                packageManager.getInstallSourceInfo(pkg).installingPackageName.orEmpty()
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getInstallerPackageName(pkg).orEmpty()
+        val packageInfo = runCatching {
+            packageManager.getPackageInfo(info.packageName, flags)
+        }.getOrNull()
+
+        val cacheKey = "${info.packageName}@${packageInfo?.lastUpdateTime ?: 0L}"
+
+        synchronized(publisherLock) {
+            publisherCache[cacheKey]?.let { return it }
+        }
+
+        val publisher = packageInfo
+            ?.let { runCatching { signingPublisher(it) }.getOrNull() }
+            .orEmpty()
+            .ifBlank { "-" }
+
+        synchronized(publisherLock) {
+            if (publisherCache.size >= PUBLISHER_CACHE_LIMIT) publisherCache.clear()
+            publisherCache[cacheKey] = publisher
+        }
+
+        return publisher
+    }
+
+    private fun signingPublisher(packageInfo: android.content.pm.PackageInfo): String {
+
+        val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+
+            // 多签名包取第一张证书；发布者字段通常只对主签名有意义。
+            packageInfo.signingInfo
+                ?.apkContentsSigners
+                ?.firstOrNull()
+                ?.toByteArray()
+
+        } else {
+
+            @Suppress("DEPRECATION")
+            packageInfo.signatures
+                ?.firstOrNull()
+                ?.toByteArray()
+        }
+
+        if (certBytes == null || certBytes.isEmpty()) return ""
+
+        val certificate = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(certBytes)) as? X509Certificate
+            ?: return ""
+
+        val subject = certificate.subjectX500Principal.name
+
+        return certificateSubjectValue(subject, "O").ifBlank {
+            certificateSubjectValue(subject, "OU").ifBlank {
+                certificateSubjectValue(subject, "CN")
+            }
+        }
+    }
+
+    /**
+     * 从 RFC2253 的 DN 字符串里取某一个 RDN 的值（如 `O` / `CN`）。
+     *
+     * 不引入 javax.naming：Android 上不一定有 `LdapName`，这里按逗号 / 加号切分，
+     * 并处理 `\,` `\=` 这类转义。证书 Subject 的字段数很少，这点解析成本可以忽略。
+     */
+    private fun certificateSubjectValue(dn: String, type: String): String {
+
+        var start = 0
+
+        while (start < dn.length) {
+
+            val equals = dn.indexOf('=', start)
+
+            if (equals < 0) return ""
+
+            val key = dn.substring(start, equals).trim()
+
+            var end = equals + 1
+
+            var escaped = false
+
+            while (end < dn.length) {
+
+                val ch = dn[end]
+
+                var separator = false
+
+                if (escaped) {
+                    escaped = false
+                } else {
+                    when (ch) {
+                        '\\' -> escaped = true
+                        ',', '+' -> separator = true
+                    }
+                }
+
+                if (separator) break
+
+                end++
             }
 
-        }.getOrDefault("")
+            if (key.equals(type, ignoreCase = true)) {
+                return unescapeDnValue(dn.substring(equals + 1, end).trim())
+            }
+
+            start = if (end < dn.length) end + 1 else dn.length
+
+            while (start < dn.length && dn[start] == ' ') start++
+        }
+
+        return ""
+    }
+
+    private fun unescapeDnValue(value: String): String {
+
+        val builder = StringBuilder(value.length)
+
+        var index = 0
+
+        while (index < value.length) {
+
+            val ch = value[index]
+
+            if (ch == '\\' && index + 1 < value.length) {
+                builder.append(value[index + 1])
+                index += 2
+            } else {
+                builder.append(ch)
+                index++
+            }
+        }
+
+        return builder.toString()
     }
 
     fun applicationIcon(pkg: String, userId: Int = Process.myUid() / 100000): Drawable? {
@@ -2128,7 +2305,117 @@ class AndroidService : Service() {
     // ---------- 提权通道执行 ----------
 
     /**
-     * 以提权通道跑一段 sh 脚本，读完整输出；通道不可用 / 超时 / 出错都返回 null。
+     * 以当前提权身份强制停止一个 Android 应用包。
+     *
+     * 包级结束只走 ActivityManager 的 `am force-stop`：它会同时停掉该包的全部进程、
+     * Service、Activity，并把包标记为 stopped。不要拿单 PID 的 `kill` 冒充包级结束，
+     * 也不要拿 `am kill` 替代 `force-stop` —— 后者只动后台进程，语义不同。
+     *
+     * Shell(adb) 身份通常有 FORCE_STOP_PACKAGES 权限，能成功；应用自身 UID / 无授权时
+     * 会返回 SecurityException。这里不伪造成功，一律把拒绝访问如实交回页面。
+     */
+    fun forceStopPackage(packageName: String, userId: Int): ProcessActionResult {
+
+        if (packageName.isBlank() || userId < 0) {
+            return ProcessActionResult(false, AppStrings.s(R.string.svc_bad_argument))
+        }
+
+        val script = "am force-stop --user $userId " + shellQuote(packageName) +
+            " 2>&1; echo __TM_FORCE_STOP_RC__\$?"
+
+        val output = runShell(script, FORCE_STOP_TIMEOUT_MS)
+            ?: return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.svc_access_denied)
+            )
+
+        var exitCode = -1
+        val message = StringBuilder()
+
+        output.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith(FORCE_STOP_RC_PREFIX)) {
+                exitCode = trimmed.removePrefix(FORCE_STOP_RC_PREFIX).toIntOrNull() ?: -1
+            } else if (trimmed.isNotEmpty()) {
+                message.append(trimmed).append('\n')
+            }
+        }
+
+        val text = message.toString().trim()
+        val lower = text.lowercase()
+
+        // 只有明确"权限/安全异常"才说拒绝访问；其它失败交给页面显示通用失败原因
+        val denied = lower.contains("securityexception") ||
+            lower.contains("permission denial") ||
+            lower.contains("not allowed") ||
+            lower.contains("does not have") ||
+            lower.contains("force-stop") && lower.contains("denied")
+
+        if (denied || exitCode != 0) {
+            return ProcessActionResult(
+                false,
+                if (denied) AppStrings.s(R.string.svc_access_denied)
+                else AppStrings.s(R.string.svc_force_stop_failed)
+            )
+        }
+
+        return ProcessActionResult(true)
+    }
+
+    /**
+     * 批量读进程 I/O 累计字节（`read_bytes` + `write_bytes`）。
+     *
+     * 为什么要单独走 root：Linux 后端可能以 shell（uid 2000）身份运行，
+     * 此时 `/proc/<pid>/io` 对绝大多数进程是拒绝访问的，进程页磁盘列就全是「—」。
+     * 这里用[RootManager.execScript]的长驻 root shell 一次读完，不每个 pid 起一次 su。
+     *
+     * @return pid -> (读字节, 写字节)；unavailable / 读失败返回空表，
+     *         调用方应保持「没有值」而不是拿 0 冒充。
+     */
+    fun processIoSnapshot(pids: Collection<Int>): Map<Int, Pair<Long, Long>> {
+
+        val safePids = pids.asSequence()
+            .filter { it > 0 }
+            .distinct()
+            .take(4096)
+            .toList()
+
+        if (safePids.isEmpty()) return emptyMap()
+
+        val script = buildString {
+            append("for p in ")
+            append(safePids.joinToString(" "))
+            append("; do r=; w=; ")
+            append("while read -r k v; do ")
+            append("case \"\$k\" in read_bytes:) r=\$v ;; write_bytes:) w=\$v ;; esac; ")
+            append("done < /proc/\$p/io 2>/dev/null; ")
+            append("if [ -n \"\$r\" ] && [ -n \"\$w\" ]; then echo \"\$p \$r \$w\"; fi; done")
+        }
+
+        // 先 root（这是唯一能稳定读到全部进程的通道），root 不可用再退回当前提权通道
+        val output = rootScript(script, PROCESS_IO_TIMEOUT_MS)
+            ?: runShell(script, PROCESS_IO_TIMEOUT_MS)
+            ?: return emptyMap()
+
+        val result = HashMap<Int, Pair<Long, Long>>(safePids.size)
+
+        output.lineSequence().forEach { line ->
+
+            val parts = line.trim().split(Regex("\\s+"))
+
+            if (parts.size < 3) return@forEach
+
+            val pid = parts[0].toIntOrNull() ?: return@forEach
+            val read = parts[1].toLongOrNull() ?: return@forEach
+            val write = parts[2].toLongOrNull() ?: return@forEach
+
+            result[pid] = read to write
+        }
+
+        return result
+    }
+
+    /** 以提权通道跑一段 sh 脚本，读完整输出；通道不可用 / 超时 / 出错都返回 null。
      *
      * 为什么垫一层 `sh -c`：要干的是"一条命令里做多件事"（循环读 /proc、两条 list 串联、
      * 管道过滤），而 Shizuku 的 newProcess 和 su 的 `-c` 都是"跑一个程序"的语义。
@@ -2729,21 +3016,24 @@ data class ProcessKey(
 )
 
 /**
- * Android 侧补出来的五格（Linux 那侧回的都是 NOT_AVAILABLE）。
+ * Android 侧补出来的六格（Linux 那侧回的都是 NOT_AVAILABLE）。
  *
- * 取值来源都是 Android Framework 的事实：包的归属、目标 SDK、应用名、框架给的分档优先级；
- * 具体怎么查（shell / 本地 PackageManager）由本服务决定，调用方不需要知道。
+ * 取值来源都是 Android Framework 的事实：包的归属、目标 SDK、应用名、签名发布者、
+ * 框架给的分档优先级；具体怎么查（shell / 本地 PackageManager）由本服务决定，
+ * 调用方不需要知道。
  *
  * 每个字段 null = 这一格 Android 也给不出（不可见包的应用名、读不到的分档等），
  * 调用方必须保留 Linux 的"暂无数据"，绝不填 0 或空串冒充有值。
  *
  * [isolation] 一定有结论：YES = 该进程属于 Android Framework 管的进程（uid 在包表里），
- * NO = 纯 Linux 原生进程。这是"要不要继续查另外四格"的判据，不是内核的隔离命名空间。
+ * NO = 纯 Linux 原生进程。这是"要不要继续查另外五格"的判据，不是内核的隔离命名空间。
  */
 data class ProcessSupplement(
     val packageName: String? = null,
     val targetSdk: Int? = null,
     val description: String? = null,
+    /** 签名证书 Subject 里的发布者；只有本地 PackageManager 能读到证书时才非 null。 */
+    val publisher: String? = null,
     val androidPriority: Int? = null,
     val isolation: String? = null
 )

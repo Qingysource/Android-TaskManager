@@ -397,7 +397,7 @@ class PerformanceManager internal constructor(appContext: Context) {
      * 一块网卡的"设备类型名"：WLAN / Wi-Fi、手机网络、以太网 …
      *
      * 这是页头左上角、左栏大字、剪贴板标题、摘要视图共用的那一套**正式类型名**。
-     * 它和适配器名（wlan0 / rmnet_data0，即 `name` 字段，右栏右上角那个）是两码事：
+     * 它和适配器名（Linux 侧规范化后的 `name` 字段，右栏右上角那个）是两码事：
      * 类型名回答"这是什么设备"，适配器名回答"具体是哪一块"。
      *
      * 无线局域网按地区取舍（中国 WLAN、其它 Wi-Fi，见 [networkDisplayName]）；
@@ -413,6 +413,9 @@ class PerformanceManager internal constructor(appContext: Context) {
         network?.isVpnTunnel() == true -> AppStrings.s(R.string.perf_ethernet_vpn)
 
         network?.isWired() == true -> AppStrings.s(R.string.perf_type_ethernet)
+
+        // P2P / SoftAP 是独立的 WLAN Direct 类型，UI 仍复用 WLAN 页
+        network?.isWlanDirect() == true -> AppStrings.s(R.string.perf_type_wlan_direct)
 
         // 无线与"底层没给角色"（老后端 / 调试注入）都落到这里
         else -> networkDisplayName
@@ -449,6 +452,8 @@ class PerformanceManager internal constructor(appContext: Context) {
         network?.isCellular() == true -> AppStrings.s(R.string.perf_type_cellular)
 
         network?.isWired() == true -> AppStrings.s(R.string.perf_type_ethernet)
+
+        network?.isWlanDirect() == true -> AppStrings.s(R.string.perf_type_wlan_direct)
 
         else -> networkDisplayName
     }
@@ -548,7 +553,7 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         val network = networks.getOrNull(index) ?: return null
 
-        val key = chartKeyOf(network.iface, network.id, index)
+        val key = chartKeyOf(network.node, network.id, index)
 
         return networkCharts[key]
     }
@@ -687,13 +692,18 @@ class PerformanceManager internal constructor(appContext: Context) {
         //
         // 调试注入的空网卡始终拼在后面、不过这道筛（它们天生没有任何字段，
         // 目的就是把"有一块设备但读不到细节"摆出来）。
+        // Wi‑Fi Aware / NAN 在本产品里没有展示价值，连调试“显示所有”也不放出来。
+        val candidateNetworks = snapshot.networks.filterNot { it.isWifiAware() }
+
         val registeredNetworks = if (debugShowAllNetworks) {
-            snapshot.networks
+            candidateNetworks
         } else {
-            snapshot.networks.filter { isRegisteredNetwork(it) }
+            candidateNetworks.filter { isRegisteredNetwork(it) }
         }
 
-        val networks = registeredNetworks + extraNetworks
+        // WLAN Direct（P2P / 热点共享）排在普通 WLAN 前面；其余类型保持原有顺序。
+        val networks = registeredNetworks
+            .sortedWith(compareBy { networkOrderRank(it) }) + extraNetworks
 
         return snapshot.copy(
             disks = snapshot.disks + extraDisks,
@@ -723,13 +733,30 @@ class PerformanceManager internal constructor(appContext: Context) {
      */
     private fun isRegisteredNetwork(network: NetworkSnapshot): Boolean = when {
 
-        network.isWirelessLan() -> !network.ssid.isNullOrBlank()
+        // Aware 在 merge 前已被剔除；这里保留判断作为兜底
+        network.isWifiAware() -> false
+
+        // P2P / 热点共享：必须真的建立 / 开启才注册；未连上的 p2p0、没开的热点整条隐藏
+        network.isWlanDirect() -> network.isWifiActiveNow() && !network.ssid.isNullOrBlank()
+
+        // 普通 WLAN：连上（底层 active=1 且有 SSID）才注册
+        network.isWirelessLan() -> network.isWifiActiveNow() && !network.ssid.isNullOrBlank()
 
         network.isCellular() -> network.hasAddress()
 
         network.isWired() -> network.hasAddress()
 
         else -> false
+    }
+
+    /** 列表排序：WLAN Direct 在最前，普通 WLAN 次之，手机网络 / 以太网等保持原序。 */
+    private fun networkOrderRank(network: NetworkSnapshot): Int = when {
+
+        network.isWlanDirect() -> 0
+
+        network.isWirelessLan() -> 1
+
+        else -> 2
     }
 
     /** 空磁盘：只有 id，其它字段留空 / 置 0（"读不到"与"确实是 0"分开表达）。 */
@@ -762,7 +789,9 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         id = "debug-net-$index",
 
-        // 同空磁盘：默认名称 NAME
+        // 同空磁盘：身份节点与显示名都写 NAME（没有真实硬件可解析）
+        node = "NAME",
+
         name = "NAME",
 
         role = ROLE_WIFI
@@ -1102,7 +1131,7 @@ class PerformanceManager internal constructor(appContext: Context) {
     }
 
     /**
-     * 曲线缓存的键：物理短名优先（磁盘 node=块名、网卡 iface、显卡 node=来源节点），
+     * 曲线缓存的键：物理短名优先（磁盘 node=块名、网卡 node=接口节点、显卡 node=来源节点），
      * 其次底层 id，最后本帧下标。
      *
      * **wwid 不参与建键**。它是硬件序列号那类字符串，一帧读不到、下一帧又读到，
@@ -1207,7 +1236,7 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         networks.forEachIndexed { index, network ->
 
-            val key = chartKeyOf(network.iface, network.id, index)
+            val key = chartKeyOf(network.node, network.id, index)
 
             val buffers = networkBuffers.getOrPut(key) { NetworkBuffers() }
 

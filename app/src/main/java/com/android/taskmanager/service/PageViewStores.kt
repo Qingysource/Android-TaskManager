@@ -11,7 +11,7 @@ import java.io.File
  * 和 `detail_view.json` 一样，这些文件只属于对应页面，不塞进 settings.json：
  * 设置页不显示、不管理它们，"重置所有设置"也不会顺手抹掉用户调好的列布局。
  *
- * 位置：files/config/Users.json、files/config/AppHistory.json
+ * 位置：files/config/Users.json、files/config/Process.json、files/config/AppHistory.json
  * 写入：先写 .tmp，再 rename；失败只返回 false，不让页面崩。
  */
 
@@ -427,6 +427,130 @@ object UsersViewStore {
 
     fun save(context: Context, state: State): Boolean =
         save(context, state.visibleColumns, state.columnWidths, state.resourceModes)
+}
+
+// ============================================================
+// 进程页：可见列 + 资源值显示方式
+// ============================================================
+
+object ProcessViewStore {
+
+    /** 页面专属存档：files/config/Process.json。 */
+    const val FILE_NAME = "Process.json"
+
+    private const val KEY_VISIBLE_COLUMNS = "visible_columns"
+
+    private const val KEY_RESOURCE_MODES = "resource_modes"
+
+    /** 名称列是表格骨架，不出现在列选择里，也永远不能被取消。 */
+    private const val FIXED_NAME_COLUMN = "NAME"
+
+    data class State(
+        val visibleColumns: Set<String>,
+        val resourceModes: Map<String, String>
+    )
+
+    fun filePath(context: Context): File = pageConfigFile(context, FILE_NAME)
+
+    /**
+     * 读进程页视图状态。
+     *
+     * - 没有存档 / 文件坏了 / 一个认识的列都没有：用默认可见列并立即写盘；
+     * - 存档里少了 NAME：补回来后写盘；
+     * - 资源值模式只认 `value` / `percent`，其余退回默认。
+     */
+    fun load(
+        context: Context,
+        knownColumns: Set<String>,
+        defaultVisible: Set<String>,
+        defaultResourceModes: Map<String, String>
+    ): State {
+
+        val fallbackVisible = defaultVisible
+            .filter { it in knownColumns }
+            .ifEmpty { knownColumns.toSet() }
+            .toMutableSet()
+
+        if (FIXED_NAME_COLUMN in knownColumns) fallbackVisible.add(FIXED_NAME_COLUMN)
+
+        val json = readPageConfig(context, FILE_NAME)
+
+        var changed = json == null
+
+        val rawVisible = json?.optJSONArray(KEY_VISIBLE_COLUMNS)?.let { array ->
+
+            (0 until array.length())
+                .mapNotNull { index ->
+                    array.optString(index).takeIf { it.isNotBlank() }
+                }
+        }
+
+        val visible = rawVisible
+            ?.filter { it in knownColumns }
+            ?.toMutableSet()
+            ?: mutableSetOf()
+
+        if (visible.isEmpty()) {
+            changed = true
+            visible.addAll(fallbackVisible)
+        } else if (rawVisible != null && rawVisible.size != visible.size) {
+            changed = true
+        }
+
+        if (FIXED_NAME_COLUMN in knownColumns) {
+            if (FIXED_NAME_COLUMN !in visible) changed = true
+            visible.add(FIXED_NAME_COLUMN)
+        }
+
+        val rawModes = json?.optJSONObject(KEY_RESOURCE_MODES)
+
+        val modes = HashMap<String, String>(defaultResourceModes.size)
+
+        defaultResourceModes.forEach { (kind, fallback) ->
+
+            val saved = rawModes?.optString(kind, "").orEmpty()
+
+            val mode = if (saved == "percent" || saved == "value") saved else fallback
+
+            modes[kind] = mode
+
+            if (saved != mode) changed = true
+        }
+
+        val state = State(visible, modes)
+
+        if (changed) save(context, state)
+
+        return state
+    }
+
+    fun save(
+        context: Context,
+        visibleColumns: Set<String>,
+        resourceModes: Map<String, String>
+    ): Boolean {
+
+        if (visibleColumns.isEmpty()) return false
+
+        val json = JSONObject()
+
+        val columnArray = JSONArray()
+
+        visibleColumns.forEach { columnArray.put(it) }
+
+        json.put(KEY_VISIBLE_COLUMNS, columnArray)
+
+        val modeObject = JSONObject()
+
+        resourceModes.forEach { (kind, mode) -> modeObject.put(kind, mode) }
+
+        json.put(KEY_RESOURCE_MODES, modeObject)
+
+        return writePageConfig(context, FILE_NAME, json)
+    }
+
+    fun save(context: Context, state: State): Boolean =
+        save(context, state.visibleColumns, state.resourceModes)
 }
 
 // ============================================================

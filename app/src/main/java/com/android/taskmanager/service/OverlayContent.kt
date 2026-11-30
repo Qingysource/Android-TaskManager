@@ -275,7 +275,7 @@ private fun OverlayPageBody(
         )
 
         // 兜底：一律回进程页，绝不把悬浮窗画成空白
-        else -> ProcessScreen()
+        else -> ProcessScreen(hostedInOverlay = true)
     }
 }
 

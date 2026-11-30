@@ -73,8 +73,10 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.lang.ref.WeakReference
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 
 import com.android.taskmanager.data.ProcessScope
 import com.android.taskmanager.service.A11yTopWindow
@@ -291,6 +293,30 @@ class MainActivity : ComponentActivity() {
         @Volatile
         var currentPage: String = SettingsCatalog.PAGE_PROCESSES
             private set
+
+        /**
+         * 当前 Activity 的弱引用。
+         *
+         * 应用只有一个 Activity；「结束自身」需要先把界面任务移出最近任务列表，
+         * 再由 UIService 杀掉进程。弱引用避免静态字段反向持有界面。
+         */
+        @Volatile
+        private var currentActivity: WeakReference<MainActivity>? = null
+
+        /**
+         * 主动退出前结束界面任务。
+         *
+         * 只 finish() 会在最近任务里留一张空卡片；这里用 finishAndRemoveTask()，
+         * 让「结束自己」看起来和任务管理器结束其他应用一样干净。
+         */
+        internal fun finishForAppShutdown() {
+
+            val activity = currentActivity?.get() ?: return
+
+            if (!activity.isDestroyed) {
+                runCatching { activity.finishAndRemoveTask() }
+            }
+        }
     }
 
     /**
@@ -451,6 +477,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        currentActivity = WeakReference(this)
 
         // ① 启动快速读取：只要三个值（默认起始页 / 是否置顶 / 一次性"回原位"记录），
         //    读不到就回落默认（进程页、不置顶）。不等 UIService：
@@ -893,6 +921,17 @@ private fun MainPage(
         }
     }
 
+    // MainActivity 的搜索栏清空接口：页面点了「重置筛选器」后，除了清 UIService 里的
+    // 过滤词，还要把这里输入框自己的状态清掉，否则页面恢复全量、框里却还留着旧关键字。
+    LaunchedEffect(Unit) {
+        PageSearchClearBus.clearRequests.collect { pageKey ->
+            if (pageKey == pageSearchKey(selectedPage)) {
+                searchQuery = ""
+                UIService.instanceOrNull()?.setPageSearchQuery(pageKey, "")
+            }
+        }
+    }
+
     var railExpanded by rememberSaveable { mutableStateOf(false) }
 
     // 设备详细信息页的开关：只有性能页动作区那一个按钮会把它置 true，
@@ -1100,6 +1139,16 @@ private fun MainPage(
                             }
                         }
 
+                        // 进程页：右上角三枚按钮（结束任务 / 效率模式 / 菜单）。
+                        // 必须排在搜索框之后，横屏才与竖屏一致：搜索在左、按钮在右。
+                        // 只做视觉，点击不执行实际动作；菜单位于页面组件内部。
+                        if (selectedPage == TaskPage.Processes) {
+
+                            Spacer(Modifier.width(8.dp))
+
+                            ProcessToolbarIcons()
+                        }
+
                         // 性能页没有搜索框，这一行的右端留给它的溢出菜单（复制图表 / 资源监视器）。
                         // 这里只决定按钮画在哪，点下去转交性能页管理器，复制逻辑仍在页面里。
                         if (selectedPage == TaskPage.Performance) {
@@ -1246,6 +1295,12 @@ private fun MainPage(
                                 }
                             },
                             actions = {
+                                // 进程页右上角三枚按钮：结束任务 / 效率模式 / 菜单。
+                                // 与宽屏页名行同一组控件；只做视觉，不接动作。
+                                if (selectedPage == TaskPage.Processes) {
+                                    ProcessToolbarIcons()
+                                }
+
                                 // 性能页的溢出菜单：顶栏右侧，与宽屏页名行是同一个位置。
                                 // 详细信息入口排在它左边（actions 里靠前的先画、更靠左）
                                 if (selectedPage == TaskPage.Performance) {
@@ -1551,11 +1606,11 @@ private fun pageSearchKey(page: TaskPage): String = when (page) {
 /**
  * 这一页要不要显示标题右侧的搜索框。
  *
- * 只给真正做了过滤的列表页：应用历史 / 启动应用 / 用户 / 详细信息 / 服务。
- * 进程页还没实现列表，设置、调试页不是可搜的进程数据；给它们画一个
- * 搜不出东西的框只会让人以为坏了。
+ * 只给真正做了过滤的列表页：进程 / 应用历史 / 启动应用 / 用户 / 详细信息 / 服务。
+ * 设置、调试页不是可搜的进程数据；给它们画一个搜不出东西的框只会让人以为坏了。
  */
-private fun pageHasSearch(page: TaskPage): Boolean = page == TaskPage.AppHistory ||
+private fun pageHasSearch(page: TaskPage): Boolean = page == TaskPage.Processes ||
+    page == TaskPage.AppHistory ||
     page == TaskPage.StartupApps ||
     page == TaskPage.Users ||
     page == TaskPage.Details ||
@@ -1721,7 +1776,9 @@ private fun PageContent(
     }
 
     when (page) {
-        TaskPage.Processes -> ProcessScreen()
+        TaskPage.Processes -> ProcessScreen(
+            onOpenDetails = openDetailsFromOtherPage
+        )
         TaskPage.Performance -> PerformanceScreen()
         TaskPage.AppHistory -> ApphistoryScreen()
         TaskPage.StartupApps -> StartupAppScreen()

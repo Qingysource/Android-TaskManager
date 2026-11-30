@@ -47,6 +47,542 @@ static bool net_is_wireless(const char *iface_path)
 }
 
 
+/** 不区分大小写地找子串（不依赖 GNU 的 strcasestr）。 */
+static bool net_text_contains_ci(const char *text, const char *needle)
+{
+    if (text == NULL || needle == NULL || needle[0] == '\0') {
+        return false;
+    }
+
+    size_t needle_length = strlen(needle);
+
+    for (const char *cursor = text; *cursor != '\0'; cursor++) {
+
+        size_t index = 0;
+
+        while (index < needle_length && cursor[index] != '\0'
+               && tolower((unsigned char) cursor[index])
+                  == tolower((unsigned char) needle[index])) {
+            index++;
+        }
+
+        if (index == needle_length) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
+/**
+ * 从路径 / 设备树字符串里抽 WCN 后面的型号。
+ *
+ * 例：`/sys/devices/platform/soc/17110040.qcom,wcn6750` -> `6750`。
+ * 只认 wcn 后面至少带一个数字的结构，避免把 `wcnss` 这种子系统名当成型号。
+ * 输出统一大写，调用方负责补厂商前缀。
+ */
+static bool net_extract_wcn_model(const char *text, char *out, int capacity)
+{
+    if (out == NULL || capacity <= 1 || text == NULL) {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    for (const char *cursor = text; cursor[0] != '\0'; cursor++) {
+
+        if ((cursor[0] == 'w' || cursor[0] == 'W')
+            && cursor[1] != '\0'
+            && (cursor[1] == 'c' || cursor[1] == 'C')
+            && cursor[2] != '\0'
+            && (cursor[2] == 'n' || cursor[2] == 'N')
+            && isdigit((unsigned char) cursor[3])) {
+
+            int index = 0;
+
+            const char *model = cursor + 3;
+
+            while (*model != '\0'
+                   && (isalnum((unsigned char) *model) || *model == '_')
+                   && index < capacity - 1) {
+                out[index++] = ascii_upper(*model);
+                model++;
+            }
+
+            out[index] = '\0';
+
+            return index > 0;
+        }
+    }
+
+    return false;
+}
+
+
+/** 把一条 sysfs 路径解析成真实目标；读不到就试 readlink，最后才放弃。 */
+static bool net_resolve_path_text(const char *path, char *out, int capacity)
+{
+    if (path == NULL || out == NULL || capacity <= 1) {
+        return false;
+    }
+
+    char resolved[PATH_MAX];
+
+    if (realpath(path, resolved) != NULL) {
+        snprintf(out, (size_t) capacity, "%s", resolved);
+        return true;
+    }
+
+    ssize_t length = readlink(path, out, (size_t) (capacity - 1));
+
+    if (length >= 0) {
+        out[length] = '\0';
+        return length > 0;
+    }
+
+    return false;
+}
+
+
+/**
+ * 从一段身份文本里抠出联发科 Wi-Fi 型号的数字部分。
+ *
+ * 只认 `MT` + 四位数字，例如 mt7921 / MT6631 / mt7663。
+ * 调用方必须先确认这段文本确实带无线上下文，避免把 SoC 型号 mt6893
+ * 当成网卡型号。
+ */
+static bool net_extract_mediatek_model(const char *text, char *out, int capacity)
+{
+    if (text == NULL || text[0] == '\0' || out == NULL || capacity <= 5) {
+        return false;
+    }
+
+    for (const char *cursor = text; cursor[0] != '\0' && cursor[1] != '\0'; cursor++) {
+
+        if (ascii_upper(cursor[0]) != 'M' || ascii_upper(cursor[1]) != 'T') {
+            continue;
+        }
+
+        // 防止 "format7921" 这种词尾误命中；路径里的 `_`、`-`、`/` 都允许。
+        if (cursor != text && isalnum((unsigned char) cursor[-1])) {
+            continue;
+        }
+
+        if (!isdigit((unsigned char) cursor[2])
+            || !isdigit((unsigned char) cursor[3])
+            || !isdigit((unsigned char) cursor[4])
+            || !isdigit((unsigned char) cursor[5])) {
+            continue;
+        }
+
+        if (isdigit((unsigned char) cursor[6])) {
+            continue;
+        }
+
+        snprintf(out, (size_t) capacity, "%.4s", cursor + 2);
+        return true;
+    }
+
+    return false;
+}
+
+
+/**
+ * 联发科型号必须和无线身份出现在同一段证据里。
+ * `driver=mt7921e` / `compatible=mediatek,mt6631-wifi` 都算；
+ * 单纯 `mediatek,mt6893` 这种 SoC 节点不算。
+ */
+static bool net_mediatek_model_from_text(const char *text, char *out, int capacity)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+
+    static const char *const context[] = {
+        "wlan", "wifi", "wireless", "conninfra", "mt66", "mt76", "mt79"
+    };
+
+    bool has_context = false;
+
+    for (size_t i = 0; i < sizeof(context) / sizeof(context[0]); i++) {
+
+        if (net_text_contains_ci(text, context[i])) {
+            has_context = true;
+            break;
+        }
+    }
+
+    return has_context && net_extract_mediatek_model(text, out, capacity);
+}
+
+
+/** 读一个 sysfs 十六进制 ID（PCI vendor/device、USB idVendor 都适用）。 */
+static bool net_read_hex_id(const char *path, unsigned int *out)
+{
+    if (path == NULL || out == NULL) {
+        return false;
+    }
+
+    char text[64];
+
+    if (read_text_file(path, text, (int) sizeof(text)) <= 0) {
+        return false;
+    }
+
+    char *end = NULL;
+
+    unsigned long value = strtoul(text, &end, 16);
+
+    if (end == text) {
+        return false;
+    }
+
+    *out = (unsigned int) value;
+
+    return true;
+}
+
+
+/**
+ * MediaTek PCIe 无线卡的 device id -> 型号。
+ *
+ * 联发科 Android 手机上的 Wi-Fi 多是平台/SDIO 集成，没有 PCI id；
+ * 这张表只服务外置 PCIe 模块（MT7921 / MT7922 / MT7925 / MT7927 等）。
+ */
+static bool net_mediatek_model_from_pci_device(unsigned int device_id,
+                                               char *out, int capacity)
+{
+    const char *model = NULL;
+
+    switch (device_id) {
+        case 0x7961:
+        case 0x0608: model = "7921"; break;
+        case 0x0616:
+        case 0x7922: model = "7922"; break;
+        case 0x7920: model = "7920"; break;
+        case 0x7902: model = "7902"; break;
+        case 0x0717:
+        case 0x7925: model = "7925"; break;
+        case 0x0738:
+        case 0x6639:
+        case 0x7927: model = "7927"; break;
+        case 0x7663: model = "7663"; break;
+        case 0x7615: model = "7615"; break;
+        case 0x7915: model = "7915"; break;
+        case 0x7906:
+        case 0x7916: model = "7916"; break;
+        case 0x7603: model = "7603"; break;
+        default: return false;
+    }
+
+    snprintf(out, (size_t) capacity, "%s", model);
+
+    return true;
+}
+
+
+/** 联发科无线的显示名：有明确型号就 `MediaTek MTxxxx`，否则只写厂商。 */
+static void net_wifi_mediatek_display_name(const char *iface_path,
+                                           char *out, int capacity)
+{
+    char model[32];
+
+    model[0] = '\0';
+
+    char path[TM_PATH_MAX];
+    char text[TM_PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s/device/driver", iface_path);
+
+    if (net_resolve_path_text(path, text, (int) sizeof(text))) {
+        net_mediatek_model_from_text(text, model, (int) sizeof(model));
+    }
+
+    if (model[0] == '\0') {
+
+        snprintf(path, sizeof(path), "%s/device/uevent", iface_path);
+
+        if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+            net_mediatek_model_from_text(text, model, (int) sizeof(model));
+        }
+    }
+
+    if (model[0] == '\0') {
+
+        snprintf(path, sizeof(path), "%s/device/of_node/compatible", iface_path);
+
+        if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+            net_mediatek_model_from_text(text, model, (int) sizeof(model));
+        }
+    }
+
+    if (model[0] == '\0') {
+
+        unsigned int device_id = 0;
+
+        snprintf(path, sizeof(path), "%s/device/device", iface_path);
+
+        if (net_read_hex_id(path, &device_id)) {
+            net_mediatek_model_from_pci_device(device_id, model, (int) sizeof(model));
+        }
+    }
+
+    if (model[0] != '\0') {
+        snprintf(out, (size_t) capacity, "MediaTek MT%s", model);
+    } else {
+        snprintf(out, (size_t) capacity, "MediaTek");
+    }
+}
+
+
+/** 检查一段文本里有没有高通标记 / WCN 型号。 */
+static void net_inspect_wifi_identity(const char *text, bool *has_qcom,
+                                      char *model, int model_capacity)
+{
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+
+    if (has_qcom != NULL && net_text_contains_ci(text, "qcom")) {
+        *has_qcom = true;
+    }
+
+    if (model != NULL && model[0] == '\0') {
+        net_extract_wcn_model(text, model, model_capacity);
+    }
+}
+
+
+/** 从 sysfs 路径 / 一个小文本文件里补高通身份（实时路径优先，文本文件兜底）。 */
+static void net_scan_wifi_identity(const char *path, bool *has_qcom,
+                                   char *model, int model_capacity)
+{
+    char text[TM_PATH_MAX];
+
+    struct stat info;
+
+    // uevent / compatible 是普通文件：realpath 成功只会返回文件路径，
+    // 必须读内容；目录 / 软链（device、driver）才走 realpath 看目标。
+    if (stat(path, &info) == 0 && S_ISREG(info.st_mode)) {
+
+        if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+            net_inspect_wifi_identity(text, has_qcom, model, model_capacity);
+        }
+
+        return;
+    }
+
+    if (net_resolve_path_text(path, text, (int) sizeof(text))) {
+        net_inspect_wifi_identity(text, has_qcom, model, model_capacity);
+        return;
+    }
+
+    if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+        net_inspect_wifi_identity(text, has_qcom, model, model_capacity);
+    }
+}
+
+
+/**
+ * 无线的规范化名称（这一版只做高通；认不出来就用 node 原名）。
+ *
+ * 证据来自两处，任意一处命中就算高通：
+ *   `/sys/class/net/<node>/device/driver` 的软链目标（例如 qca-wcn6855）；
+ *   `/sys/class/net/<node>/device` 的真实路径 / uevent / of_node compatible
+ *   （例如 `/sys/devices/platform/soc/17110040.qcom,wcn6750`）。
+ *
+ * 输出口径：
+ *   qcom + WCN6750 -> `Qualcomm(R) WCM6750`
+ *   只有 qcom      -> `Qualcomm(R)`
+ *   都没有         -> `node`（wlan0 …）
+ *
+ * 为什么还要看 device 本身：这台机器的 driver 只叫 `icnss2`，WCN 型号在
+ * 上一层设备节点 `17110040.qcom,wcn6750` 里；只看 driver 会漏。
+ */
+static void net_wifi_display_name(const char *iface_path, const char *node,
+                                  char *out, int capacity)
+{
+    bool has_qcom = false;
+
+    char model[32];
+
+    model[0] = '\0';
+
+    char path[TM_PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s/device/driver", iface_path);
+    net_scan_wifi_identity(path, &has_qcom, model, (int) sizeof(model));
+
+    snprintf(path, sizeof(path), "%s/device", iface_path);
+    net_scan_wifi_identity(path, &has_qcom, model, (int) sizeof(model));
+
+    snprintf(path, sizeof(path), "%s/device/uevent", iface_path);
+    net_scan_wifi_identity(path, &has_qcom, model, (int) sizeof(model));
+
+    snprintf(path, sizeof(path), "%s/device/of_node/compatible", iface_path);
+    net_scan_wifi_identity(path, &has_qcom, model, (int) sizeof(model));
+
+    if (model[0] != '\0') {
+        snprintf(out, (size_t) capacity, "Qualcomm(R) WCM%s", model);
+    } else if (has_qcom) {
+        snprintf(out, (size_t) capacity, "Qualcomm(R)");
+    } else {
+        snprintf(out, (size_t) capacity, "%s", node);
+    }
+}
+
+
+/** 从 sysfs 路径 / 文本里识别网卡厂商（只写能确认的，认不出就不发）。 */
+static void net_vendor_from_text(const char *text, char *out, int capacity)
+{
+    if (text == NULL || text[0] == '\0' || out == NULL || capacity <= 1) {
+        return;
+    }
+
+    static const struct {
+        const char *needle;
+        const char *vendor;
+    } table[] = {
+        {"qcom", "Qualcomm"},
+        {"qca", "Qualcomm"},
+        {"wcn", "Qualcomm"},
+        {"icnss", "Qualcomm"},
+        {"mediatek", "MediaTek"},
+        {"mtk", "MediaTek"},
+        {"14c3", "MediaTek"},
+        {"0e8d", "MediaTek"},
+        {"conninfra", "MediaTek"},
+        {"wlan_drv_gen", "MediaTek"},
+        {"mt66", "MediaTek"},
+        {"mt76", "MediaTek"},
+        {"mt79", "MediaTek"},
+        {"wmt", "MediaTek"},
+        {"bcmdhd", "Broadcom"},
+        {"brcm", "Broadcom"},
+        {"broadcom", "Broadcom"},
+        {"realtek", "Realtek"},
+        {"rtl", "Realtek"},
+        {"intel", "Intel"},
+        {"iwl", "Intel"},
+    };
+
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+
+        if (net_text_contains_ci(text, table[i].needle)) {
+            snprintf(out, (size_t) capacity, "%s", table[i].vendor);
+            return;
+        }
+    }
+}
+
+
+/** PCI/USB 厂商 ID 兜底：平台驱动名看不出厂商时，这条最可靠。 */
+static bool net_vendor_from_hardware_id(unsigned int id, const char *kind,
+                                        char *out, int capacity)
+{
+    const char *vendor = NULL;
+
+    if (strcmp(kind, "pci") == 0) {
+
+        switch (id) {
+            case 0x14c3: vendor = "MediaTek"; break;
+            case 0x17cb: vendor = "Qualcomm"; break;
+            case 0x14e4: vendor = "Broadcom"; break;
+            case 0x10ec: vendor = "Realtek"; break;
+            case 0x8086: vendor = "Intel"; break;
+            default: break;
+        }
+    } else {
+
+        switch (id) {
+            case 0x0e8d: vendor = "MediaTek"; break;
+            case 0x0bda: vendor = "Realtek"; break;
+            case 0x0a5c: vendor = "Broadcom"; break;
+            case 0x17cb: vendor = "Qualcomm"; break;
+            case 0x8087: vendor = "Intel"; break;
+            default: break;
+        }
+    }
+
+    if (vendor == NULL) {
+        return false;
+    }
+
+    snprintf(out, (size_t) capacity, "%s", vendor);
+
+    return true;
+}
+
+
+/**
+ * 一块网卡的厂商：先看 device/driver 的软链目标，再看 device 本体路径，
+ * 然后读 device/uevent，最后用 PCI/USB 厂商 ID 兜底。
+ * 证据不明确就不写，避免把别家无线也套进高通命名规则。
+ */
+static void net_vendor_of(const char *iface_path, const char *node, char *out, int capacity)
+{
+    if (out == NULL || capacity <= 1) {
+        return;
+    }
+
+    out[0] = '\0';
+
+    char path[TM_PATH_MAX];
+    char text[TM_PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s/device/driver", iface_path);
+
+    if (net_resolve_path_text(path, text, (int) sizeof(text))) {
+        net_vendor_from_text(text, out, capacity);
+    }
+
+    if (out[0] == '\0') {
+
+        snprintf(path, sizeof(path), "%s/device", iface_path);
+
+        if (net_resolve_path_text(path, text, (int) sizeof(text))) {
+            net_vendor_from_text(text, out, capacity);
+        }
+    }
+
+    if (out[0] == '\0') {
+
+        snprintf(path, sizeof(path), "%s/device/uevent", iface_path);
+
+        if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+            net_vendor_from_text(text, out, capacity);
+        }
+    }
+
+    if (out[0] == '\0') {
+
+        unsigned int hardware_id = 0;
+
+        snprintf(path, sizeof(path), "%s/device/vendor", iface_path);
+
+        if (net_read_hex_id(path, &hardware_id)) {
+            net_vendor_from_hardware_id(hardware_id, "pci", out, capacity);
+        }
+    }
+
+    if (out[0] == '\0') {
+
+        unsigned int hardware_id = 0;
+
+        snprintf(path, sizeof(path), "%s/device/idVendor", iface_path);
+
+        if (net_read_hex_id(path, &hardware_id)) {
+            net_vendor_from_hardware_id(hardware_id, "usb", out, capacity);
+        }
+    }
+
+    if (out[0] == '\0') {
+        net_vendor_from_text(node, out, capacity);
+    }
+}
+
+
 /** 接口名是否以某一组前缀开头（移动网络这类没有 sysfs 标记，只能按名字分）。 */
 static bool net_name_has_prefix(const char *name, const char *const *prefixes, size_t count)
 {
@@ -343,6 +879,42 @@ static bool net_find_value(const char *text, const char *key, char *out, int cap
 }
 
 
+/**
+ * 从一行速率文本里认出 802.11 代际。
+ *
+ * `tx bitrate: 866.7 MBit/s 80MHz HE MCS9` -> 802.11ax
+ * `... VHT MCS9` -> 802.11ac，`... HT` -> 802.11n，`... OFDM/ERP` -> 802.11g。
+ * EHT 必须排在 HE 前面，否则 "EHT" 里也含 "HE" 会被误判。
+ */
+static void net_standard_from_rate_text(const char *text, char *out, int capacity)
+{
+    if (text == NULL || out == NULL || capacity <= 1) {
+        return;
+    }
+
+    if (strstr(text, "EHT") != NULL) {
+
+        snprintf(out, (size_t) capacity, "802.11be");
+
+    } else if (strstr(text, "HE") != NULL) {
+
+        snprintf(out, (size_t) capacity, "802.11ax");
+
+    } else if (strstr(text, "VHT") != NULL) {
+
+        snprintf(out, (size_t) capacity, "802.11ac");
+
+    } else if (strstr(text, "HT") != NULL) {
+
+        snprintf(out, (size_t) capacity, "802.11n");
+
+    } else if (strstr(text, "OFDM") != NULL || strstr(text, "ERP") != NULL) {
+
+        snprintf(out, (size_t) capacity, "802.11g");
+    }
+}
+
+
 static void net_read_iw_link(const char *iface, TmNetLink *out)
 {
     memset(out, 0, sizeof(*out));
@@ -404,27 +976,291 @@ static void net_read_iw_link(const char *iface, TmNetLink *out)
     char tx[96];
 
     if (net_find_value(text, "tx bitrate:", tx, (int) sizeof(tx))) {
+        net_standard_from_rate_text(tx, out->link_standard,
+                                    (int) sizeof(out->link_standard));
+    }
+}
 
-        if (strstr(tx, "EHT") != NULL) {
 
-            snprintf(out->link_standard, sizeof(out->link_standard), "802.11be");
+/**
+ * `iw dev <if> info`：拿接口类型，以及 AP / 已连 STA 的 SSID。
+ *
+ * 热点接口的 `iw ... link` 会写 "Not connected"（它不是在别人网里当客户端），
+ * 但 `info` 里仍有 `type AP` 和热点 SSID；只看 link 会把热点整条漏掉。
+ * 这里只补 link 没给到的字段，不覆盖已经拿到的链路 SSID。
+ */
+static void net_read_iw_info(const char *iface, TmNetLink *out)
+{
+    char command[128];
 
-        } else if (strstr(tx, "HE") != NULL) {
+    snprintf(command, sizeof(command), "iw dev %s info 2>/dev/null", iface);
 
-            snprintf(out->link_standard, sizeof(out->link_standard), "802.11ax");
+    FILE *file = popen(command, "r");
 
-        } else if (strstr(tx, "VHT") != NULL) {
+    if (file == NULL) {
+        return;
+    }
 
-            snprintf(out->link_standard, sizeof(out->link_standard), "802.11ac");
+    char text[2048];
 
-        } else if (strstr(tx, "HT") != NULL) {
+    int total = 0;
 
-            snprintf(out->link_standard, sizeof(out->link_standard), "802.11n");
+    while (total < (int) sizeof(text) - 1) {
 
-        } else if (strstr(tx, "OFDM") != NULL || strstr(tx, "ERP") != NULL) {
+        size_t got = fread(text + total, 1, (size_t) (sizeof(text) - 1 - total), file);
 
-            snprintf(out->link_standard, sizeof(out->link_standard), "802.11g");
+        if (got == 0) {
+            break;
         }
+
+        total += (int) got;
+    }
+
+    text[total] = '\0';
+
+    pclose(file);
+
+    char value[64];
+
+    if (net_find_value(text, "type", value, (int) sizeof(value))) {
+        snprintf(out->if_type, sizeof(out->if_type), "%s", value);
+    }
+
+    if (out->ssid[0] == '\0'
+        && net_find_value(text, "ssid", value, (int) sizeof(value))) {
+        snprintf(out->ssid, sizeof(out->ssid), "%s", value);
+    }
+}
+
+
+/**
+ * 从 `iw dev <if> station dump` 里找对端的速率行。
+ *
+ * 热点 / P2P GO 自己不是 STA，`iw ... link` 没有 tx bitrate；但只要有客户端
+ * 连上来，station dump 会给出该客户端的 rx/tx bitrate，里面同样带 HE / VHT / HT。
+ * 没有客户端时这段输出为空，连接类型就只能按“热点配置 / 不支持”处理。
+ */
+static bool net_read_station_standard(const char *iface, char *out, int capacity)
+{
+    if (out == NULL || capacity <= 1) {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    char command[128];
+
+    snprintf(command, sizeof(command), "iw dev %s station dump 2>/dev/null", iface);
+
+    FILE *file = popen(command, "r");
+
+    if (file == NULL) {
+        return false;
+    }
+
+    char text[4096];
+
+    int total = 0;
+
+    while (total < (int) sizeof(text) - 1) {
+
+        size_t got = fread(text + total, 1, (size_t) (sizeof(text) - 1 - total), file);
+
+        if (got == 0) {
+            break;
+        }
+
+        total += (int) got;
+    }
+
+    text[total] = '\0';
+
+    pclose(file);
+
+    const char *cursor = text;
+
+    while (*cursor != '\0') {
+
+        const char *newline = strchr(cursor, '\n');
+
+        size_t length = (newline != NULL) ? (size_t) (newline - cursor) : strlen(cursor);
+
+        if (length > 0) {
+
+            char line[256];
+
+            if (length >= sizeof(line)) {
+                length = sizeof(line) - 1;
+            }
+
+            memcpy(line, cursor, length);
+
+            line[length] = '\0';
+
+            if (strstr(line, "bitrate:") != NULL) {
+
+                net_standard_from_rate_text(line, out, capacity);
+
+                if (out[0] != '\0') {
+                    return true;
+                }
+            }
+        }
+
+        if (newline == NULL) {
+            break;
+        }
+
+        cursor = newline + 1;
+    }
+
+    return false;
+}
+
+
+/**
+ * hostapd 配置是否说的就是这块网卡。
+ *
+ * 带接口名的文件名（hostapd_wlan2.conf）可以直接信；通用 hostapd.conf
+ * 必须看里面 interface= 行，否则可能把另一块网卡的配置套上来。
+ */
+static bool net_hostapd_config_matches(const char *config, const char *iface, bool named_file)
+{
+    char value[64];
+
+    if (net_find_value(config, "interface=", value, (int) sizeof(value))) {
+        return strcmp(value, iface) == 0;
+    }
+
+    return named_file;
+}
+
+
+/**
+ * 热点 AP 的连接类型：hostapd 配置里直接写着代际开关。
+ *
+ * 本机高通实测 `/data/vendor/wifi/hostapd/hostapd_wlan2.conf` 含：
+ *   ieee80211n=1 / ieee80211ac=1 / ieee80211ax=1 / ieee80211be=0
+ * 所以当前热点就是 802.11ax。联发科/OEM 有的用通用 hostapd.conf，
+ * 因此同时认带接口名的文件和通用文件，并用 interface= 校验归属。
+ * 配置读不到时，再用 station dump 的客户端速率兜底；
+ * 一个客户端都没有时没有真实链路可报，返回 false 由上层写“不支持”。
+ */
+static bool net_read_ap_standard(const char *iface, char *out, int capacity)
+{
+    if (out == NULL || capacity <= 1) {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    char path[TM_PATH_MAX];
+
+    char config[2048];
+
+    static const char *const config_formats[] = {
+        "/data/vendor/wifi/hostapd/hostapd_%s.conf",
+        "/data/misc/wifi/hostapd/hostapd_%s.conf",
+        "/data/vendor/wifi/hostapd/hostapd.conf",
+        "/data/misc/wifi/hostapd/hostapd.conf",
+        "/data/vendor/wifi/wpa/hostapd.conf",
+        "/data/misc/wifi/wpa/hostapd.conf",
+    };
+
+    for (size_t i = 0; i < sizeof(config_formats) / sizeof(config_formats[0]); i++) {
+
+        bool named_file = strstr(config_formats[i], "%s") != NULL;
+
+        if (named_file) {
+            snprintf(path, sizeof(path), config_formats[i], iface);
+        } else {
+            snprintf(path, sizeof(path), "%s", config_formats[i]);
+        }
+
+        if (read_text_file(path, config, (int) sizeof(config)) <= 0) {
+            continue;
+        }
+
+        if (!net_hostapd_config_matches(config, iface, named_file)) {
+            continue;
+        }
+
+        if (strstr(config, "ieee80211be=1") != NULL) {
+
+            snprintf(out, (size_t) capacity, "802.11be");
+
+        } else if (strstr(config, "ieee80211ax=1") != NULL) {
+
+            snprintf(out, (size_t) capacity, "802.11ax");
+
+        } else if (strstr(config, "ieee80211ac=1") != NULL) {
+
+            snprintf(out, (size_t) capacity, "802.11ac");
+
+        } else if (strstr(config, "ieee80211n=1") != NULL) {
+
+            snprintf(out, (size_t) capacity, "802.11n");
+        }
+
+        if (out[0] != '\0') {
+            return true;
+        }
+    }
+
+    return net_read_station_standard(iface, out, capacity);
+}
+
+
+/**
+ * 无线接口正在承担的角色：
+ *   station : 普通 STA（wlan0，已连上才有 SSID）
+ *   hotspot : SoftAP（wlan2，type=AP；本机热点开启时出现）
+ *   direct  : Wi‑Fi Direct / P2P（p2p0，连上组后 link 才有 SSID）
+ *   aware   : Wi‑Fi Aware / NAN（wifi-aware0，本产品不展示）
+ *
+ * active 只回答“现在是否真的在工作”：STA / P2P 看 link SSID，AP 看 info SSID。
+ * 名字只是厂商实现细节，能拿到 nl80211 type 时以 type 为准；p2p0 有些驱动
+ * 即使空闲也报 managed，所以再按 p2p 前缀兜底。
+ */
+static void net_wifi_function_of(const char *node, const TmNetLink *link,
+                                 char *out, int capacity, bool *active)
+{
+    if (out == NULL || capacity <= 1) {
+        return;
+    }
+
+    static const char *const aware_prefixes[] = {"wifi-aware", "aware"};
+
+    static const char *const p2p_prefixes[] = {"p2p", "wifi-direct"};
+
+    bool is_aware = net_name_has_prefix(node, aware_prefixes,
+                                        sizeof(aware_prefixes) / sizeof(aware_prefixes[0]))
+                    || strcmp(link->if_type, "NAN") == 0;
+
+    bool is_p2p_type = strncmp(link->if_type, "P2P", 3) == 0;
+
+    bool is_p2p = net_name_has_prefix(node, p2p_prefixes,
+                                      sizeof(p2p_prefixes) / sizeof(p2p_prefixes[0]))
+                  || is_p2p_type;
+
+    bool is_ap = strcmp(link->if_type, "AP") == 0;
+
+    const char *function = "station";
+
+    if (is_aware) {
+        function = "aware";
+    } else if (is_p2p) {
+        function = "direct";
+    } else if (is_ap) {
+        function = "hotspot";
+    }
+
+    snprintf(out, (size_t) capacity, "%s", function);
+
+    if (active != NULL) {
+
+        *active = (strcmp(function, "aware") != 0)
+                  && link->ssid[0] != '\0';
     }
 }
 
@@ -740,15 +1576,18 @@ static bool net_measure_rate(const char *iface_path, const char *iface,
  * 拼一帧里的网卡设备：每块一块，带类型、型号、SSID、地址、信号、收发速率。
  *
  * 字段清单（键名与客户端 buildNetworkSnapshot 一一对应）：
- *   iface          接口名（wlan0 / eth0 / rmnet_data0 …）
+ *   node           接口名（wlan0 / eth0 / rmnet_data0 …）
  *   role           WIFI / ETHERNET / CELLULAR / OTHER（上层按它决定显不显示）
+ *   vendor         能确认时的厂商（Qualcomm / MediaTek / Broadcom / Realtek / Intel）
  *   name           网卡型号；读不到就用接口名（不写占位符 NAME）
- *   ssid           无线 SSID（没连上 / 读不到就不发）
+ *   wifi_function  station / hotspot / direct / aware（仅 WIFI）
+ *   wifi_active    该无线角色当前是否真的在工作（1/0，仅 WIFI）
+ *   ssid           无线 SSID（STA 连上 / AP 开启时才有）
  *   link_type      无线代际（802.11ax / 802.11ac …，同上）
  *   ipv4 / ipv6    地址各取第一个
  *   has_data_address 这条链路有没有"真在用"的地址（0/1；非链路本地才算，手机网络用它在
  *                  上层筛掉一堆只有 fe80:: 的 rmnet 空壳；读失败就不发这一格）
- *   signal_percent 信号强度百分比（没连上不发）
+ *   signal_percent 信号强度百分比（STA 没连上不发；热点 / 直连至少 100）
  *   freq_mhz       当前频段（没连上不发）
  *   receive_bytes_per_sec / send_bytes_per_sec  收发速率（首帧 NO_BASELINE）
  */
@@ -773,40 +1612,93 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
         device_put(&out[i], "role", role);
 
-        device_put(&out[i], "iface", devices[i].name);
+        // 上层做身份 / 曲线键用 node（以前的 iface），显示才用 name。
+        device_put(&out[i], "node", devices[i].name);
 
-        // 型号：/sys/class/net/<if>/device/model 只有挂在真实总线上的网卡才有；
-        // 没有就用接口名顶上，页面上至少看得出是哪一块
-        char model[96];
+        // 厂商：能确认就写（Qualcomm / MediaTek / Broadcom / Realtek / Intel），
+        // 认不出来就不发；UI 不用它也能工作，但后续规则可以据此收窄。
+        char vendor[32];
 
-        model[0] = '\0';
+        vendor[0] = '\0';
 
-        char path[TM_PATH_MAX];
+        net_vendor_of(devices[i].path, devices[i].name, vendor, (int) sizeof(vendor));
 
-        snprintf(path, sizeof(path), "%s/device/model", devices[i].path);
-
-        if (read_text_file(path, model, (int) sizeof(model)) > 0) {
-
-            // 去掉行尾换行与首尾空白
-            int length = (int) strlen(model);
-
-            while (length > 0 && (model[length - 1] == '\n' || model[length - 1] == '\r' ||
-                                  model[length - 1] == ' ' || model[length - 1] == '\t')) {
-                model[--length] = '\0';
-            }
-
-            char *head = model;
-
-            while (*head == ' ' || *head == '\t') {
-                head++;
-            }
-
-            if (head != model) {
-                memmove(model, head, strlen(head) + 1);
-            }
+        if (vendor[0] != '\0') {
+            device_put(&out[i], "vendor", vendor);
         }
 
-        device_put(&out[i], "name", (model[0] != '\0') ? model : devices[i].name);
+        // 无线角色（station / hotspot / direct / aware）与“当前是否在工作”。
+        // 热点 / 直连在 UI 上都要先判断 active，没开就整条隐藏。
+        char wifi_function[24];
+
+        wifi_function[0] = '\0';
+
+        bool wifi_active = false;
+
+        // name：这一版只给 WIFI 做规范化，其它类型（以太网 / 手机网络 / 其它）
+        // 仍沿用原逻辑：device/model 有就写，没有就用 node。
+        char display_name[96];
+
+        display_name[0] = '\0';
+
+        if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
+
+            // 只对确认厂商的无线做规范化命名；别家无线保持 node 原名。
+            if (strcmp(vendor, "Qualcomm") == 0) {
+
+                net_wifi_display_name(devices[i].path, devices[i].name,
+                                      display_name, (int) sizeof(display_name));
+
+            } else if (strcmp(vendor, "MediaTek") == 0) {
+
+                net_wifi_mediatek_display_name(devices[i].path,
+                                               display_name, (int) sizeof(display_name));
+
+            } else {
+
+                snprintf(display_name, sizeof(display_name), "%s", devices[i].name);
+            }
+
+        } else {
+
+            char model[96];
+
+            model[0] = '\0';
+
+            char path[TM_PATH_MAX];
+
+            snprintf(path, sizeof(path), "%s/device/model", devices[i].path);
+
+            if (read_text_file(path, model, (int) sizeof(model)) > 0) {
+
+                // 去掉行尾换行与首尾空白
+                int length = (int) strlen(model);
+
+                while (length > 0 && (model[length - 1] == '\n' || model[length - 1] == '\r' ||
+                                      model[length - 1] == ' ' || model[length - 1] == '\t')) {
+                    model[--length] = '\0';
+                }
+
+                char *head = model;
+
+                while (*head == ' ' || *head == '\t') {
+                    head++;
+                }
+
+                if (head != model) {
+                    memmove(model, head, strlen(head) + 1);
+                }
+            }
+
+            snprintf(display_name, sizeof(display_name), "%s",
+                     (model[0] != '\0') ? model : devices[i].name);
+        }
+
+        if (display_name[0] == '\0') {
+            snprintf(display_name, sizeof(display_name), "%s", devices[i].name);
+        }
+
+        device_put(&out[i], "name", display_name);
 
         // 地址
         char ipv4[64];
@@ -842,8 +1734,38 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
             net_read_iw_link(devices[i].name, &link);
 
+            // 热点接口的 link 输出是 "Not connected"，SSID / type 只在 info 里
+            net_read_iw_info(devices[i].name, &link);
+
+            net_wifi_function_of(devices[i].name, &link,
+                                 wifi_function, (int) sizeof(wifi_function),
+                                 &wifi_active);
+
+            if (wifi_function[0] != '\0') {
+                device_put(&out[i], "wifi_function", wifi_function);
+            }
+
+            device_put_value(&out[i], "wifi_active",
+                             query_value_int(wifi_active ? 1 : 0, TM_QUERY_NOT_AVAILABLE));
+
             if (link.ssid[0] != '\0') {
                 device_put(&out[i], "ssid", link.ssid);
+            }
+
+            // 热点 / P2P GO 的 link 没有 tx bitrate：热点读 hostapd 配置，
+            // P2P GO 读客户端 station dump，能确认代际就补上。
+            if (link.link_standard[0] == '\0') {
+
+                if (strcmp(wifi_function, "hotspot") == 0) {
+
+                    net_read_ap_standard(devices[i].name, link.link_standard,
+                                         (int) sizeof(link.link_standard));
+
+                } else if (strcmp(wifi_function, "direct") == 0) {
+
+                    net_read_ap_standard(devices[i].name, link.link_standard,
+                                         (int) sizeof(link.link_standard));
+                }
             }
 
             if (link.link_standard[0] != '\0') {
@@ -854,7 +1776,22 @@ int build_network_devices(TmOutDevice *out, int capacity,
                 device_put(&out[i], "freq_mhz", link.freq_mhz);
             }
 
-            if (net_signal_percent(devices[i].name, &link, &signal)) {
+            bool has_signal = net_signal_percent(devices[i].name, &link, &signal);
+
+            // 热点自己没有 STA 链路信号；直连没有信号时也按满格处理。
+            // 其余无线仍按 iw / proc 的真实 dBm 换算。
+            if (strcmp(wifi_function, "hotspot") == 0) {
+
+                signal = 100.0;
+                has_signal = true;
+
+            } else if (strcmp(wifi_function, "direct") == 0 && !has_signal) {
+
+                signal = 100.0;
+                has_signal = true;
+            }
+
+            if (has_signal) {
                 device_put_value(&out[i], "signal_percent",
                                  query_value_float(true, signal, 0, TM_QUERY_NOT_AVAILABLE));
             }

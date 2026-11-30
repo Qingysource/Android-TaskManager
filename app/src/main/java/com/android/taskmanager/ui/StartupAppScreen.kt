@@ -92,6 +92,8 @@ import com.android.taskmanager.data.StartupAppRow
 import com.android.taskmanager.data.StartupAppTable
 import com.android.taskmanager.data.StartupImpact
 import com.android.taskmanager.data.StartupTrigger
+import com.android.taskmanager.manager.PageDataCache
+import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.manager.StartupAppToolbarAction
 import com.android.taskmanager.manager.StartupAppToolbarState
@@ -151,8 +153,11 @@ fun StartupAppScreen(
     val toolbarState by startupManager.toolbar.collectAsState()
     val enabledOverrides by startupManager.enabledOverrides.collectAsState()
 
-    var table by remember { mutableStateOf<StartupAppTable?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    // 首帧先画缓存，再走原来的取数流程；转屏 / 浮窗回来不会先空表。
+    var table by remember {
+        mutableStateOf(PageDataCache.get<StartupAppTable>(PageDataKey.STARTUP))
+    }
+    var loading by remember { mutableStateOf(table == null) }
 
     val initialView = remember { loadStartupView(context) }
 
@@ -185,8 +190,15 @@ fun StartupAppScreen(
     }
 
     LaunchedEffect(Unit) {
-        loading = true
-        table = loadTable()
+        loading = table == null
+
+        val next = loadTable()
+
+        if (next != null) {
+            table = next
+            PageDataCache.put(PageDataKey.STARTUP, next)
+        }
+
         loading = false
     }
 
@@ -264,7 +276,12 @@ fun StartupAppScreen(
                     System.currentTimeMillis()
                 )
 
-                table = loadTable()
+                val next = loadTable()
+
+                if (next != null) {
+                    table = next
+                    PageDataCache.put(PageDataKey.STARTUP, next)
+                }
             } else {
                 errorMessage = result.reason
             }
@@ -369,7 +386,7 @@ fun StartupAppScreen(
         AlertDialog(
             onDismissRequest = { errorMessage = null },
             title = { Text(AppStrings.s(R.string.details_operation_failed)) },
-            text = { Text(reason) },
+            text = { OperationFailureBody(reason) },
             confirmButton = {
                 TextButton(onClick = { errorMessage = null }) {
                     Text(AppStrings.s(R.string.common_ok))
@@ -447,20 +464,13 @@ fun StartupAppScreen(
 
                 displayRows.isEmpty() -> {
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (searchQuery.isEmpty()) {
-                                AppStrings.s(R.string.startup_empty)
-                            } else {
-                                AppStrings.s(R.string.search_no_match, searchQuery)
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (table?.rows.orEmpty().isEmpty()) {
+                        Box(Modifier.fillMaxSize())
+                    } else {
+                        SearchNoResultsState(
+                            hint = AppStrings.s(R.string.search_hint_app),
+                            onReset = { resetPageSearch(PageSearchKeys.STARTUP) },
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }

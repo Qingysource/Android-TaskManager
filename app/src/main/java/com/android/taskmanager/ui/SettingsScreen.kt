@@ -458,7 +458,8 @@ fun SettingsScreen(
     initialValues: SettingsValues = SettingsApi.defaultValues,
     onSettingChanged: (SettingKey, Any) -> Unit = { _, _ -> },
     hostedInOverlay: Boolean = false,
-    credentialApi: () -> IUserCredentialApi? = { UIService.instanceOrNull() }
+    credentialApi: () -> IUserCredentialApi? = { UIService.instanceOrNull() },
+    autoGrantApi: () -> IPermissionAutoGrantApi? = { UIService.instanceOrNull() }
 ) {
 
     // =====================================================
@@ -586,6 +587,9 @@ fun SettingsScreen(
     /** 取"用户凭据"接口；服务没起来时是 null（此时不切换身份、按钮点了也不发请求）。 */
     val credentialApiRef = credentialApi()
 
+    /** 取特殊权限静默授权接口；服务没起来时是 null（直接回退原有系统页流程）。 */
+    val autoGrantApiRef = autoGrantApi()
+
     /** 当前生效身份（服务说了算）。 */
     val credentialIdentity = UserCredentialState.identity.value
 
@@ -656,6 +660,18 @@ fun SettingsScreen(
     }
 
     var pendingEnableA11y by rememberSaveable {
+        mutableStateOf(false)
+    }
+
+    /**
+     * 静默授权正在后台执行：只用来防止连点重复下发命令，不给界面加转圈。
+     * 成功 / 失败都会在回调里复位；授权本身很快，不需要持久化。
+     */
+    var autoGrantOverlayInFlight by remember {
+        mutableStateOf(false)
+    }
+
+    var autoGrantA11yInFlight by remember {
         mutableStateOf(false)
     }
 
@@ -1110,6 +1126,40 @@ fun SettingsScreen(
         val a11yUsable = a11yTopWindow && A11yTopWindow.isEnabled(context)
 
         if (value && !Settings.canDrawOverlays(context) && !a11yUsable) {
+            // 先试静默授权：当前凭据是 Shell(adb) / root 时，直接调 Android 的 appops
+            // 把权限开给本应用。成功就立刻落盘，并在普通界面里弹“重启生效”确认；
+            // 普通权限 / 通道不可用 / 被系统拒绝都只回 false，安静地回到原来的系统页流程。
+            val api = autoGrantApiRef
+
+            if (api != null) {
+                if (autoGrantOverlayInFlight) return
+
+                autoGrantOverlayInFlight = true
+
+                api.tryAutoGrantOverlayPermission { granted ->
+                    autoGrantOverlayInFlight = false
+
+                    if (granted && Settings.canDrawOverlays(context)) {
+                        pendingEnableOverlay = false
+
+                        windowAlwaysOnTop = true
+
+                        onSettingChanged(SettingKey.WINDOW_ALWAYS_ON_TOP, true)
+
+                        // 普通界面里的顶层窗口是启动时建的：自动授权成功后与无障碍通路一致，
+                        // 先弹“重启生效”确认，用户确认后再软重启；浮窗里窗口已经挂着，不打扰。
+                        if (!hostedInOverlay) showOverlayRestartDialog = true
+                    } else {
+                        // 失败了不报错：保留"用户点过"的意图，弹回原来的权限说明框。
+                        pendingEnableOverlay = true
+
+                        showOverlayPermissionDialog = true
+                    }
+                }
+
+                return
+            }
+
             // 记下"用户点过"，这样他真去授了权、回到这页时能补上这次勾选（并落盘）
             pendingEnableOverlay = true
 
@@ -1176,6 +1226,35 @@ fun SettingsScreen(
 
         // 开：先要无障碍权限（与「置于顶层」同样的"先权限、后勾选"顺序）
         if (value && !A11yTopWindow.isEnabled(context)) {
+            // 先试静默启用：Shell(adb) / root 可以直接把本应用服务追加进
+            // enabled_accessibility_services 并打开总开关。成功就当场勾上并落盘；
+            // 失败不报错，保留"用户点过"的意图，弹回原来的系统无障碍设置引导框。
+            val api = autoGrantApiRef
+
+            if (api != null) {
+                if (autoGrantA11yInFlight) return
+
+                autoGrantA11yInFlight = true
+
+                api.tryAutoGrantAccessibility { granted ->
+                    autoGrantA11yInFlight = false
+
+                    if (granted && A11yTopWindow.isEnabled(context)) {
+                        pendingEnableA11y = false
+
+                        a11yTopWindow = true
+
+                        onSettingChanged(SettingKey.A11Y_TOP_WINDOW, true)
+                    } else {
+                        pendingEnableA11y = true
+
+                        showA11yPermissionDialog = true
+                    }
+                }
+
+                return
+            }
+
             // 记下"用户点过"：他真去系统页打开了本应用的服务、回到这页时补上这次勾选。
             // 若此刻正有顶层窗口在跑（悬浮窗通路），这次勾选会让 UIService 当场换成无障碍窗口。
             pendingEnableA11y = true

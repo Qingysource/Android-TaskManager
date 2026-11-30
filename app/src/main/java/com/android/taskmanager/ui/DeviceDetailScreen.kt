@@ -81,6 +81,8 @@ import androidx.compose.ui.unit.sp
 import com.android.taskmanager.data.CpuClusterExt
 import com.android.taskmanager.data.CpuCoreExt
 import com.android.taskmanager.data.CpuExtendedSnapshot
+import com.android.taskmanager.manager.PageDataCache
+import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.service.UIService
 
 import kotlinx.coroutines.Dispatchers
@@ -169,13 +171,13 @@ internal fun DeviceDetailPage(onBack: () -> Unit) {
     }
 
     // 当前一帧；null = 还没采到（首屏 / 后端未就绪 / 老后端不支持 typeCode=6）
-    var frame by remember { mutableStateOf<CpuExtendedSnapshot?>(null) }
+    // 先画缓存，转屏 / 浮窗回来不会先空一屏；后台照常轮询覆盖。
+    var frame by remember {
+        mutableStateOf(PageDataCache.get<CpuExtendedSnapshot>(PageDataKey.DEVICE_DETAIL))
+    }
 
     // 设置页那一档对应的间隔（毫秒）；0 = 已暂停
     var intervalMs by remember { mutableStateOf(0L) }
-
-    // 没数据时的一句话说明：只写事实（后端没就绪 / 没报告核心），不猜原因
-    var emptyNote by remember { mutableStateOf(AppStrings.s(R.string.devdetail_reading)) }
 
     // 选中的逻辑核号；null = 还没点过，默认用第一颗
     var selectedCoreId by remember { mutableStateOf<Int?>(null) }
@@ -210,10 +212,11 @@ internal fun DeviceDetailPage(onBack: () -> Unit) {
 
                     frame = snapshot
 
-                    emptyNote = ""
+                    PageDataCache.put(PageDataKey.DEVICE_DETAIL, snapshot)
+
                 } else if (frame == null) {
 
-                    emptyNote = AppStrings.s(R.string.devdetail_empty)
+                    // 取不到数据时不在页面里写“后端未就绪”之类的原因，统一由空状态画 0。
                 }
             }
 
@@ -291,7 +294,11 @@ internal fun DeviceDetailPage(onBack: () -> Unit) {
 
                     if (cores.isEmpty()) {
 
-                        EmptyHint(text = emptyNote.ifEmpty { AppStrings.s(R.string.devdetail_no_data) })
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(180.dp)
+                        )
                     } else {
 
                         // 分区顺序按簇序号：Cluster 0 在最上面

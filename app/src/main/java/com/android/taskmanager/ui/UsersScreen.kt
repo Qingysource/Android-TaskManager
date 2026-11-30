@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -51,6 +52,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,6 +86,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.android.taskmanager.data.ProcessIconCache
 import com.android.taskmanager.SettingsCatalog
+import com.android.taskmanager.manager.PageDataCache
+import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.manager.UsersToolbarAction
 import com.android.taskmanager.manager.UsersToolbarState
@@ -133,6 +137,129 @@ private const val USERS_COLUMN_MIN_WIDTH_DP = 60
 private const val USERS_COLUMN_MAX_WIDTH_DP = 420
 private const val USERS_COLUMN_RESIZE_TOUCH_DP = 18
 
+/** 允许点击表头排序的列；会话 / 客户端 / GPU 引擎没有可比数据，不参与排序。 */
+private val USERS_SORTABLE_COLUMNS = setOf(
+    UsersColumn.USER,
+    UsersColumn.ID,
+    UsersColumn.STATUS,
+    UsersColumn.CPU,
+    UsersColumn.MEMORY,
+    UsersColumn.DISK,
+    UsersColumn.NETWORK,
+    UsersColumn.GPU
+)
+
+private fun compareUserText(a: String, b: String, ascending: Boolean): Int {
+    val result = a.lowercase().compareTo(b.lowercase())
+    return if (ascending) result else -result
+}
+
+private fun compareUserLong(a: Long, b: Long, ascending: Boolean): Int =
+    if (ascending) a.compareTo(b) else b.compareTo(a)
+
+private fun compareUserDouble(a: Double, b: Double, ascending: Boolean): Int =
+    if (ascending) a.compareTo(b) else b.compareTo(a)
+
+/** 空值永远排最后，不随升降序翻到前面。 */
+private fun compareUserNullableLong(a: Long?, b: Long?, ascending: Boolean): Int {
+    if (a == null && b == null) return 0
+    if (a == null) return 1
+    if (b == null) return -1
+    return compareUserLong(a, b, ascending)
+}
+
+private fun compareUserNullableDouble(a: Double?, b: Double?, ascending: Boolean): Int {
+    if (a == null && b == null) return 0
+    if (a == null) return 1
+    if (b == null) return -1
+    return compareUserDouble(a, b, ascending)
+}
+
+/** 用户行排序；同值时用用户 id 兜底，刷新后顺序不会乱跳。 */
+private fun androidUserComparator(
+    column: UsersColumn,
+    ascending: Boolean
+): Comparator<AndroidUserSummary> = Comparator { a, b ->
+
+    val primary = when (column) {
+        UsersColumn.USER -> compareUserText(a.label, b.label, ascending)
+        UsersColumn.ID -> compareUserLong(a.userId.toLong(), b.userId.toLong(), ascending)
+        UsersColumn.STATUS -> compareUserText(a.status, b.status, ascending)
+        UsersColumn.CPU -> compareUserDouble(a.cpuPercent, b.cpuPercent, ascending)
+        UsersColumn.MEMORY -> compareUserLong(a.memoryBytes, b.memoryBytes, ascending)
+        UsersColumn.DISK -> compareUserLong(a.diskBytesPerSecond, b.diskBytesPerSecond, ascending)
+        UsersColumn.NETWORK -> compareUserNullableLong(
+            a.networkBytesPerSecond,
+            b.networkBytesPerSecond,
+            ascending
+        )
+        UsersColumn.GPU -> compareUserNullableDouble(a.gpuPercent, b.gpuPercent, ascending)
+        else -> 0
+    }
+
+    val tieBreak = compareUserText(a.label, b.label, true)
+
+    when {
+        primary != 0 -> primary
+        tieBreak != 0 -> tieBreak
+        else -> a.userId.compareTo(b.userId)
+    }
+}
+
+/** 展开后的进程行按同一列排序；名称默认也按名称升序。 */
+private fun userProcessComparator(
+    column: UsersColumn,
+    ascending: Boolean
+): Comparator<UserProcessRow> = Comparator { a, b ->
+
+    val primary = when (column) {
+        UsersColumn.USER -> compareUserText(a.name, b.name, ascending)
+        UsersColumn.ID -> compareUserLong(a.pid.toLong(), b.pid.toLong(), ascending)
+        UsersColumn.STATUS -> compareUserText(a.state, b.state, ascending)
+        UsersColumn.CPU -> compareUserDouble(a.cpuPercent, b.cpuPercent, ascending)
+        UsersColumn.MEMORY -> compareUserLong(a.memoryBytes, b.memoryBytes, ascending)
+        UsersColumn.DISK -> compareUserLong(a.diskBytesPerSecond, b.diskBytesPerSecond, ascending)
+        UsersColumn.NETWORK -> compareUserNullableLong(
+            a.networkBytesPerSecond,
+            b.networkBytesPerSecond,
+            ascending
+        )
+        UsersColumn.GPU -> compareUserNullableDouble(a.gpuPercent, b.gpuPercent, ascending)
+        else -> 0
+    }
+
+    val tieBreak = compareUserText(a.name, b.name, true)
+
+    when {
+        primary != 0 -> primary
+        tieBreak != 0 -> tieBreak
+        else -> a.pid.compareTo(b.pid)
+    }
+}
+
+/**
+ * 只改显示顺序，不改数值：用户行按列重排，展开的进程行按同一列重排。
+ * 分组本身不显示为一行，但组内进程会平铺出来，所以每组都要排。
+ */
+private fun sortUsersForColumns(
+    users: List<AndroidUserSummary>,
+    column: UsersColumn,
+    ascending: Boolean
+): List<AndroidUserSummary> {
+
+    val processComparator = userProcessComparator(column, ascending)
+
+    return users
+        .sortedWith(androidUserComparator(column, ascending))
+        .map { user ->
+            user.copy(
+                groups = user.groups.map { group ->
+                    group.copy(processes = group.processes.sortedWith(processComparator))
+                }
+            )
+        }
+}
+
 /**
  * 按进程关键字筛这个用户，返回只保留命中进程的副本。
  *
@@ -156,12 +283,41 @@ private fun AndroidUserSummary.filterByProcessQuery(query: String): AndroidUserS
             )
         }
 
-        if (matchingProcesses.isEmpty()) null else group.copy(processes = matchingProcesses)
+        if (matchingProcesses.isEmpty()) {
+            null
+        } else {
+            group.copy(
+                processes = matchingProcesses,
+                cpuPercent = matchingProcesses.sumOf { it.cpuPercent },
+                memoryBytes = matchingProcesses.sumOf { it.memoryBytes },
+                diskBytesPerSecond = matchingProcesses.sumOf { it.diskBytesPerSecond },
+                // 网络只有 uid 级累计值，过滤子进程时无法拆开，保留原组值
+                gpuPercent = matchingProcesses
+                    .mapNotNull { it.gpuPercent }
+                    .takeIf { it.isNotEmpty() }
+                    ?.sum()
+            )
+        }
     }
 
     if (matchingGroups.isEmpty()) return null
 
-    return copy(groups = matchingGroups)
+    val processes = matchingGroups.flatMap { it.processes }
+
+    return copy(
+        groups = matchingGroups,
+        cpuPercent = processes.sumOf { it.cpuPercent },
+        memoryBytes = processes.sumOf { it.memoryBytes },
+        diskBytesPerSecond = processes.sumOf { it.diskBytesPerSecond },
+        networkBytesPerSecond = matchingGroups
+            .mapNotNull { it.networkBytesPerSecond }
+            .takeIf { it.isNotEmpty() }
+            ?.sum(),
+        gpuPercent = processes
+            .mapNotNull { it.gpuPercent }
+            .takeIf { it.isNotEmpty() }
+            ?.sum()
+    )
 }
 
 /** 「资源值」子菜单控制的三个指标。 */
@@ -214,11 +370,21 @@ fun UsersScreen(
 
     val scope = rememberCoroutineScope()
 
-    val totalMemoryBytes = remember { readTotalMemoryBytes(context) }
+    // 性能页还没出帧时的兜底；正常路径用 table.memoryCapacityBytes（设备实际内存上限）。
+    val activityTotalMemoryBytes = remember { readTotalMemoryBytes(context) }
 
-    var table by remember { mutableStateOf(AndroidUsersTable()) }
+    // 转屏 / 浮窗 / 切页回来时先画上一帧；没有缓存才走首屏 spinner。
+    val cachedUsers = remember {
+        PageDataCache.get<AndroidUsersTable>(PageDataKey.USERS)
+    }
 
-    var loaded by remember { mutableStateOf(false) }
+    var table by remember { mutableStateOf(cachedUsers ?: AndroidUsersTable()) }
+
+    val totalMemoryBytes = table.memoryCapacityBytes
+        ?.takeIf { it > 0L }
+        ?: activityTotalMemoryBytes
+
+    var loaded by remember { mutableStateOf(cachedUsers != null) }
 
     var refreshKey by remember { mutableStateOf(0) }
 
@@ -228,6 +394,9 @@ fun UsersScreen(
     var selectedRowKey by remember { mutableStateOf<String?>(null) }
 
     var userMenuTarget by remember { mutableStateOf<AndroidUserSummary?>(null) }
+
+    // 「发送消息」编辑框的目标用户（长按选中的那一行）。菜单关闭后再弹编辑框，避免两个对话框叠在一起。
+    var messageTarget by remember { mutableStateOf<AndroidUserSummary?>(null) }
 
     var processMenuTarget by remember { mutableStateOf<UserProcessRow?>(null) }
 
@@ -384,11 +553,10 @@ fun UsersScreen(
 
     LaunchedEffect(refreshKey) {
 
-        loaded = false
-
-        // 首次进页面先取一帧；之后严格按设置页的「实时更新速度」轮询。
-        // 「已暂停」时只走空闲 heartbeat，不自动取数，但循环不退出，
-        // 用户改回其它档位后无需退出重进就会恢复刷新。
+        // 只有第一次进页面、且没有缓存时才显示首屏 spinner。
+        // 结束进程 / 注销用户触发的 refreshKey 变化不能把已显示的表格清掉，
+        // 否则会像以前那样整页闪一下再重新加载。这里保持旧表，后台取到新表再替换，
+        // 就是详细信息页那种“原位刷新”。
         var firstRefreshDone = false
 
         while (true) {
@@ -417,7 +585,10 @@ fun UsersScreen(
                         service.androidUsersTable()
                     }
 
-                    table = next ?: AndroidUsersTable()
+                    // 采集接口保证返回一整张表（失败时是空表），直接原地替换旧表。
+                    table = next
+
+                    PageDataCache.put(PageDataKey.USERS, next)
 
                     loaded = true
 
@@ -442,19 +613,7 @@ fun UsersScreen(
 
     if (table.users.isEmpty()) {
 
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = AppStrings.s(R.string.users_android_empty),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-            )
-        }
+        Box(Modifier.fillMaxSize())
 
         return
     }
@@ -477,34 +636,35 @@ fun UsersScreen(
 
     if (displayUsers.isEmpty()) {
 
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = AppStrings.s(R.string.search_no_match, searchQuery),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-            )
-        }
+        SearchNoResultsState(
+            hint = AppStrings.s(R.string.search_hint_user),
+            onReset = { resetPageSearch(PageSearchKeys.USERS) },
+            modifier = Modifier.fillMaxSize()
+        )
 
         return
     }
 
-    val maxDiskRate = table.users.maxOfOrNull { it.diskBytesPerSecond } ?: 0L
+    // 行内热度用「本页全部用户合计」作分母：磁盘/网络每一行的份额加起来才是 100%。
+    val diskTotalRate = table.totalDiskBytesPerSecond
 
-    val maxNetworkRate = table.users
-        .mapNotNull { it.networkBytesPerSecond }
-        .maxOrNull() ?: 0L
+    val networkTotalRate = table.totalNetworkBytesPerSecond ?: 0L
 
     var widths by remember { mutableStateOf(initialUsersView.columnWidths) }
 
     var visibleColumns by remember { mutableStateOf(initialUsersView.visibleColumns) }
 
     val columns = UsersColumn.values().filter { it in visibleColumns }
+
+    // 默认按名称升序；默认状态不画箭头，用户点过表头才画。
+    // 不持久化：关掉软件再回来，仍是名称升序且无箭头。
+    var sortColumn by remember { mutableStateOf(UsersColumn.USER) }
+    var sortAscending by remember { mutableStateOf(true) }
+    var sortArrowVisible by remember { mutableStateOf(false) }
+
+    val sortedDisplayUsers = remember(displayUsers, sortColumn, sortAscending) {
+        sortUsersForColumns(displayUsers, sortColumn, sortAscending)
+    }
 
     val horizontalState = rememberScrollState()
 
@@ -531,6 +691,24 @@ fun UsersScreen(
                 memoryPercent = memoryPercent(table.totalMemoryBytes, totalMemoryBytes),
                 diskRate = table.totalDiskBytesPerSecond,
                 networkRate = table.totalNetworkBytesPerSecond,
+                gpuPercent = table.totalGpuPercent,
+                sortColumn = sortColumn,
+                sortAscending = sortAscending,
+                showSortArrow = sortArrowVisible,
+                onSort = { column ->
+                    if (column in USERS_SORTABLE_COLUMNS) {
+                        sortArrowVisible = true
+                        if (sortColumn == column) {
+                            sortAscending = !sortAscending
+                        } else {
+                            sortColumn = column
+                            // 名称 / 状态 / ID 首次点击按升序，数值列首次按降序
+                            sortAscending = column == UsersColumn.USER ||
+                                column == UsersColumn.STATUS ||
+                                column == UsersColumn.ID
+                        }
+                    }
+                },
                 onColumnMenu = { columnMenuVisible = true },
                 onColumnWidthChange = { column, widthDp ->
                     widths = widths + (column to widthDp)
@@ -549,7 +727,7 @@ fun UsersScreen(
                 verticalArrangement = Arrangement.Top
             ) {
 
-                displayUsers.forEach { user ->
+                sortedDisplayUsers.forEach { user ->
 
                     // 搜索时强制展开：命中的进程直接露出来，不用再点一次用户行。
                     val isExpanded = searchQuery.isNotEmpty() || expanded[user.userId] == true
@@ -563,8 +741,8 @@ fun UsersScreen(
                             columns = columns,
                             widths = widths,
                             totalMemoryBytes = totalMemoryBytes,
-                            maxDiskRate = maxDiskRate,
-                            maxNetworkRate = maxNetworkRate,
+                            diskTotalRate = diskTotalRate,
+                            networkTotalRate = networkTotalRate,
                             resourceModes = resourceModes,
                             onToggle = {
                                 // 读 map 里的当前值，而不是捕获本轮 isExpanded：
@@ -583,10 +761,7 @@ fun UsersScreen(
 
                         val processes = user.groups
                             .flatMap { it.processes }
-                            .sortedWith(
-                                compareBy<UserProcessRow> { it.name.lowercase() }
-                                    .thenBy { it.pid }
-                            )
+                            .sortedWith(userProcessComparator(sortColumn, sortAscending))
 
                         if (processes.isEmpty()) {
 
@@ -616,8 +791,8 @@ fun UsersScreen(
                                 columns = columns,
                                 widths = widths,
                                 totalMemoryBytes = totalMemoryBytes,
-                                maxDiskRate = maxDiskRate,
-                                maxNetworkRate = maxNetworkRate,
+                                diskTotalRate = diskTotalRate,
+                                networkTotalRate = networkTotalRate,
                                 resourceModes = resourceModes,
                                 onSelect = {
                                     // 再次单击同一行保持选中，不取消；点另一行才替换。
@@ -640,6 +815,7 @@ fun UsersScreen(
 
         UsersActionDialog(
             onDismiss = { userMenuTarget = null },
+            isCurrentUser = user.isCurrent,
             expanded = expanded[user.userId] == true,
             onToggle = {
                 expanded[user.userId] = !(expanded[user.userId] == true)
@@ -654,6 +830,11 @@ fun UsersScreen(
                 userMenuTarget = null
                 performUserAction(user.userId, AndroidUserAction.STOP)
             },
+            onSendMessage = {
+                userMenuTarget = null
+                // 目标用户就是长按选中的这一行；标题里的用户名另取当前用户（消息来源）。
+                messageTarget = user
+            },
             onSwitch = {
                 userMenuTarget = null
                 performUserAction(user.userId, AndroidUserAction.SWITCH)
@@ -661,6 +842,62 @@ fun UsersScreen(
             onManage = {
                 userMenuTarget = null
                 openUserSettings(context)
+            }
+        )
+    }
+
+    messageTarget?.let { target ->
+
+        UsersSendMessageDialog(
+            // 标题里的「来自 X」是当前用户（发送者），不是被投递的目标用户。
+            senderLabel = table.users.firstOrNull { it.isCurrent }?.label
+                ?.takeIf { it.isNotBlank() }
+                ?: target.label,
+            targetUserId = target.userId,
+            onDismiss = { messageTarget = null },
+            onSend = { title, body ->
+
+                // 点确定就关框，发送在后台继续；成功不提示，失败才弹泡泡。
+                messageTarget = null
+
+                scope.launch {
+
+                    val result = withContext(Dispatchers.IO) {
+                        UIService.instanceOrNull()?.sendTestNotification(
+                            sourcePackage = "com.android.systemui",
+                            title = title,
+                            content = body,
+                            userId = target.userId,
+                            channelId = "ALR"
+                        )
+                    }
+
+                    if (result == null || !result.ok) {
+
+                        // 失败时把真实原因带出来（例如 Shell 权限被 NMS 拒绝），不吞掉。
+                        val reason = result?.output
+                            ?.lineSequence()
+                            ?.map { it.trim() }
+                            ?.firstOrNull { line ->
+                                line.isNotEmpty() &&
+                                    !line.startsWith("pkg=") &&
+                                    !line.startsWith("tag=") &&
+                                    !line.startsWith("调用者：") &&
+                                    !line.startsWith("caller=")
+                            }
+                            ?.take(120)
+
+                        Toast.makeText(
+                            context,
+                            if (reason == null) {
+                                AppStrings.s(R.string.users_send_message_failed)
+                            } else {
+                                AppStrings.s(R.string.users_send_message_failed_reason, reason)
+                            },
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
         )
     }
@@ -1044,11 +1281,11 @@ private fun UsersOverflowMenu(
 }
 
 /**
- * 表头：第一行是汇总数值（8% / 91% / 0 / 0），第二行才是列名。
+ * 表头：第一行是汇总数值（8.0% / 91.2% / 0.0 MB/s / 0.00 Mbps），第二行才是列名。
  * 汇总值不是 0 占位：没有网络统计时显示「—」。
  *
  * 表头固定在 LazyColumn 顶部；横向跟表格一起滚。
- * 按住任意列的右边界左右拖 = 改这一列的宽度。
+ * 按住任意列的右边界左右拖 = 改这一列的宽度；点击任意列 = 按这一列排序。
  */
 @Composable
 private fun UsersHeader(
@@ -1058,6 +1295,11 @@ private fun UsersHeader(
     memoryPercent: Double,
     diskRate: Long,
     networkRate: Long?,
+    gpuPercent: Double?,
+    sortColumn: UsersColumn,
+    sortAscending: Boolean,
+    showSortArrow: Boolean,
+    onSort: (UsersColumn) -> Unit,
     onColumnMenu: () -> Unit,
     onColumnWidthChange: (UsersColumn, Int) -> Unit,
     onColumnWidthCommit: (UsersColumn, Int) -> Unit
@@ -1075,8 +1317,21 @@ private fun UsersHeader(
     val currentWidthChange by rememberUpdatedState(onColumnWidthChange)
     val currentWidthCommit by rememberUpdatedState(onColumnWidthCommit)
     val currentColumnMenu by rememberUpdatedState(onColumnMenu)
+    val currentSort by rememberUpdatedState(onSort)
 
     val resizeTouchPx = with(density) { USERS_COLUMN_RESIZE_TOUCH_DP.dp.toPx() }
+
+    // 点表头任意一行都能排序；offset 落在哪一列按当前列宽累加判断。
+    fun columnAt(x: Float): UsersColumn? {
+        var edge = 0f
+        for (column in latestColumns) {
+            edge += with(density) {
+                (latestWidths[column] ?: column.defaultWidthDp).dp.toPx()
+            }
+            if (x < edge) return column
+        }
+        return null
+    }
 
     val dividerColor = MaterialTheme.colorScheme.outlineVariant
 
@@ -1172,7 +1427,16 @@ private fun UsersHeader(
         Row(
             Modifier
                 .width(totalWidth)
-                .height(27.dp),
+                .height(27.dp)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { offset ->
+                            columnAt(offset.x)?.let { column ->
+                                if (column in USERS_SORTABLE_COLUMNS) currentSort(column)
+                            }
+                        }
+                    )
+                },
             verticalAlignment = Alignment.CenterVertically
         ) {
 
@@ -1182,12 +1446,12 @@ private fun UsersHeader(
 
                 when (column) {
                     UsersColumn.CPU -> UsersHeaderValueSummary(
-                        value = String.format(Locale.getDefault(), "%.0f%%", cpuPercent),
+                        value = String.format(Locale.US, "%.1f%%", cpuPercent),
                         widthDp = widthDp
                     )
 
                     UsersColumn.MEMORY -> UsersHeaderValueSummary(
-                        value = String.format(Locale.getDefault(), "%.0f%%", memoryPercent),
+                        value = String.format(Locale.US, "%.1f%%", memoryPercent),
                         widthDp = widthDp
                     )
 
@@ -1202,33 +1466,51 @@ private fun UsersHeader(
                         widthDp = widthDp
                     )
 
+                    UsersColumn.GPU -> UsersHeaderValueSummary(
+                        value = gpuPercent?.let {
+                            String.format(Locale.US, "%.1f%%", it)
+                        } ?: AppStrings.s(R.string.users_no_value),
+                        widthDp = widthDp
+                    )
+
                     else -> Spacer(Modifier.width(widthDp.dp))
                 }
             }
         }
 
-        // 长按列名这一行打开「选择列」；拖动列宽仍由外层 pointerInput 处理
+        // 点列名 = 按这一列排序；长按打开「选择列」。拖列宽仍由外层 pointerInput 处理。
         Row(
             Modifier
                 .width(totalWidth)
                 .height(26.dp)
                 .pointerInput(Unit) {
-                    detectTapGestures(onLongPress = { currentColumnMenu() })
+                    detectTapGestures(
+                        onTap = { offset ->
+                            columnAt(offset.x)?.let { column ->
+                                if (column in USERS_SORTABLE_COLUMNS) currentSort(column)
+                            }
+                        },
+                        onLongPress = { currentColumnMenu() }
+                    )
                 },
             verticalAlignment = Alignment.CenterVertically
         ) {
 
             columns.forEach { column ->
 
+                val active = showSortArrow && sortColumn == column
+
                 UsersHeaderLabel(
-                    text = AppStrings.s(column.labelRes),
+                    text = AppStrings.s(column.labelRes) + if (active) {
+                        if (sortAscending) " ↑" else " ↓"
+                    } else "",
                     widthDp = widths[column] ?: column.defaultWidthDp
                 )
             }
         }
 
         HorizontalDivider(
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            color = MaterialTheme.colorScheme.outlineVariant
         )
     }
 }
@@ -1294,8 +1576,8 @@ private fun UsersUserRow(
     columns: List<UsersColumn>,
     widths: Map<UsersColumn, Int>,
     totalMemoryBytes: Long,
-    maxDiskRate: Long,
-    maxNetworkRate: Long,
+    diskTotalRate: Long,
+    networkTotalRate: Long,
     resourceModes: UsersResourceModes,
     onToggle: () -> Unit,
     onSelect: () -> Unit,
@@ -1305,9 +1587,9 @@ private fun UsersUserRow(
     val totalWidth = columns.sumOf { widths[it] ?: it.defaultWidthDp }.dp
 
     val background = if (selected) {
-        MaterialTheme.colorScheme.secondaryContainer
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
     } else {
-        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.08f)
+        Color.Transparent
     }
 
     // pointerInput 只在 key 变化时重启；用 rememberUpdatedState 保证点击时调用的是最新回调，
@@ -1330,7 +1612,7 @@ private fun UsersUserRow(
     Row(
         modifier = Modifier
             .width(totalWidth)
-            .height(52.dp)
+            .height(40.dp)
             .background(background),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1384,7 +1666,7 @@ private fun UsersUserRow(
 
                 Box(
                     Modifier
-                        .size(26.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
                     contentAlignment = Alignment.Center
@@ -1392,21 +1674,27 @@ private fun UsersUserRow(
                     UsersUserAvatar(userId = user.userId)
                 }
 
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
 
-                Column(Modifier.weight(1f)) {
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
 
                     Text(
                         text = displayName,
-                        style = MaterialTheme.typography.bodyMedium,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+
+                    Spacer(Modifier.width(4.dp))
 
                     Text(
                         text = AppStrings.s(R.string.users_processes_count, user.processCount),
-                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1423,8 +1711,8 @@ private fun UsersUserRow(
                     user = user,
                     widthDp = widths[column] ?: column.defaultWidthDp,
                     totalMemoryBytes = totalMemoryBytes,
-                    maxDiskRate = maxDiskRate,
-                    maxNetworkRate = maxNetworkRate,
+                    diskTotalRate = diskTotalRate,
+                    networkTotalRate = networkTotalRate,
                     resourceModes = resourceModes
                 )
             }
@@ -1454,7 +1742,7 @@ private fun UsersUserAvatar(userId: Int) {
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .size(26.dp)
+                .size(22.dp)
                 .clip(CircleShape)
         )
 
@@ -1499,8 +1787,8 @@ private fun UsersProcessRow(
     columns: List<UsersColumn>,
     widths: Map<UsersColumn, Int>,
     totalMemoryBytes: Long,
-    maxDiskRate: Long,
-    maxNetworkRate: Long,
+    diskTotalRate: Long,
+    networkTotalRate: Long,
     resourceModes: UsersResourceModes,
     onSelect: () -> Unit,
     onLongPress: () -> Unit
@@ -1509,7 +1797,7 @@ private fun UsersProcessRow(
     val totalWidth = columns.sumOf { widths[it] ?: it.defaultWidthDp }.dp
 
     val background = if (selected) {
-        MaterialTheme.colorScheme.secondaryContainer
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
     } else {
         Color.Transparent
     }
@@ -1521,7 +1809,7 @@ private fun UsersProcessRow(
     Row(
         modifier = Modifier
             .width(totalWidth)
-            .height(44.dp)
+            .height(34.dp)
             .background(background)
             .pointerInput(process.pid, process.startTicks) {
                 detectTapGestures(
@@ -1546,9 +1834,19 @@ private fun UsersProcessRow(
 
             Text(
                 text = process.name,
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+
+            Spacer(Modifier.width(5.dp))
+
+            Text(
+                text = process.pid.toString(),
+                fontSize = 9.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
             )
         }
 
@@ -1561,8 +1859,8 @@ private fun UsersProcessRow(
                 process = process,
                 widthDp = widths[column] ?: column.defaultWidthDp,
                 totalMemoryBytes = totalMemoryBytes,
-                maxDiskRate = maxDiskRate,
-                maxNetworkRate = maxNetworkRate,
+                diskTotalRate = diskTotalRate,
+                networkTotalRate = networkTotalRate,
                 resourceModes = resourceModes
             )
         }
@@ -1576,29 +1874,29 @@ private fun UsersUserDataCell(
     user: AndroidUserSummary,
     widthDp: Int,
     totalMemoryBytes: Long,
-    maxDiskRate: Long,
-    maxNetworkRate: Long,
+    diskTotalRate: Long,
+    networkTotalRate: Long,
     resourceModes: UsersResourceModes
 ) {
 
     when (column) {
         UsersColumn.ID -> UsersValueCell(
             text = if (user.userId >= 0) user.userId.toString() else "",
-            fraction = 0.0,
-            widthDp = widthDp
+            fraction = null,
+            widthDp = widthDp,
+            emphasize = true
         )
 
         UsersColumn.STATUS -> UsersStatusCell(
             text = user.status,
-            widthDp = widthDp,
-            compact = false
+            widthDp = widthDp
         )
 
         UsersColumn.CPU -> UsersValueCell(
-            text = String.format(Locale.getDefault(), "%.0f%%", user.cpuPercent),
+            text = String.format(Locale.getDefault(), "%.1f%%", user.cpuPercent),
             fraction = (user.cpuPercent / 100.0).coerceIn(0.0, 1.0),
             widthDp = widthDp,
-            emphasize = user.cpuPercent >= 1.0
+            emphasize = true
         )
 
         UsersColumn.MEMORY -> UsersValueCell(
@@ -1608,35 +1906,46 @@ private fun UsersUserDataCell(
                 formatMemory(user.memoryBytes)
             },
             fraction = fraction(user.memoryBytes, totalMemoryBytes),
-            widthDp = widthDp
+            widthDp = widthDp,
+            emphasize = true
         )
 
         UsersColumn.DISK -> UsersValueCell(
             text = if (resourceModes.disk == UsersResourceMode.PERCENT) {
-                resourcePercentText(user.diskBytesPerSecond, maxDiskRate)
+                resourcePercentText(user.diskBytesPerSecond, diskTotalRate)
             } else {
                 formatRatePerSecond(user.diskBytesPerSecond)
             },
-            fraction = fraction(user.diskBytesPerSecond, maxDiskRate),
-            widthDp = widthDp
+            fraction = fraction(user.diskBytesPerSecond, diskTotalRate),
+            widthDp = widthDp,
+            emphasize = true
         )
 
         UsersColumn.NETWORK -> UsersValueCell(
             text = when {
                 user.networkBytesPerSecond == null -> AppStrings.s(R.string.users_no_value)
                 resourceModes.network == UsersResourceMode.PERCENT ->
-                    resourcePercentText(user.networkBytesPerSecond, maxNetworkRate)
+                    resourcePercentText(user.networkBytesPerSecond, networkTotalRate)
                 else -> formatBitsPerSecond(user.networkBytesPerSecond)
             },
             fraction = user.networkBytesPerSecond
-                ?.let { fraction(it, maxNetworkRate) } ?: 0.0,
-            widthDp = widthDp
+                ?.let { fraction(it, networkTotalRate) },
+            widthDp = widthDp,
+            emphasize = true
+        )
+
+        UsersColumn.GPU -> UsersValueCell(
+            text = user.gpuPercent?.let {
+                String.format(Locale.US, "%.1f%%", it)
+            } ?: AppStrings.s(R.string.users_no_value),
+            fraction = user.gpuPercent?.div(100.0)?.coerceIn(0.0, 1.0),
+            widthDp = widthDp,
+            emphasize = true
         )
 
         // Android 没有对应概念，列可以显示，但格子留空
         UsersColumn.SESSION,
         UsersColumn.CLIENT_NAME,
-        UsersColumn.GPU,
         UsersColumn.GPU_ENGINE -> Spacer(Modifier.width(widthDp.dp))
 
         UsersColumn.USER -> Unit
@@ -1650,29 +1959,27 @@ private fun UsersProcessDataCell(
     process: UserProcessRow,
     widthDp: Int,
     totalMemoryBytes: Long,
-    maxDiskRate: Long,
-    maxNetworkRate: Long,
+    diskTotalRate: Long,
+    networkTotalRate: Long,
     resourceModes: UsersResourceModes
 ) {
 
     when (column) {
         UsersColumn.ID -> UsersValueCell(
             text = process.pid.toString(),
-            fraction = 0.0,
+            fraction = null,
             widthDp = widthDp
         )
 
         UsersColumn.STATUS -> UsersStatusCell(
             text = process.state,
-            widthDp = widthDp,
-            compact = true
+            widthDp = widthDp
         )
 
         UsersColumn.CPU -> UsersValueCell(
             text = String.format(Locale.getDefault(), "%.1f%%", process.cpuPercent),
             fraction = (process.cpuPercent / 100.0).coerceIn(0.0, 1.0),
-            widthDp = widthDp,
-            emphasize = process.cpuPercent >= 1.0
+            widthDp = widthDp
         )
 
         UsersColumn.MEMORY -> UsersValueCell(
@@ -1687,11 +1994,11 @@ private fun UsersProcessDataCell(
 
         UsersColumn.DISK -> UsersValueCell(
             text = if (resourceModes.disk == UsersResourceMode.PERCENT) {
-                resourcePercentText(process.diskBytesPerSecond, maxDiskRate)
+                resourcePercentText(process.diskBytesPerSecond, diskTotalRate)
             } else {
                 formatRatePerSecond(process.diskBytesPerSecond)
             },
-            fraction = fraction(process.diskBytesPerSecond, maxDiskRate),
+            fraction = fraction(process.diskBytesPerSecond, diskTotalRate),
             widthDp = widthDp
         )
 
@@ -1699,17 +2006,24 @@ private fun UsersProcessDataCell(
             text = when {
                 process.networkBytesPerSecond == null -> AppStrings.s(R.string.users_no_value)
                 resourceModes.network == UsersResourceMode.PERCENT ->
-                    resourcePercentText(process.networkBytesPerSecond, maxNetworkRate)
+                    resourcePercentText(process.networkBytesPerSecond, networkTotalRate)
                 else -> formatBitsPerSecond(process.networkBytesPerSecond)
             },
             fraction = process.networkBytesPerSecond
-                ?.let { fraction(it, maxNetworkRate) } ?: 0.0,
+                ?.let { fraction(it, networkTotalRate) },
+            widthDp = widthDp
+        )
+
+        UsersColumn.GPU -> UsersValueCell(
+            text = process.gpuPercent?.let {
+                String.format(Locale.US, "%.1f%%", it)
+            } ?: AppStrings.s(R.string.users_no_value),
+            fraction = process.gpuPercent?.div(100.0)?.coerceIn(0.0, 1.0),
             widthDp = widthDp
         )
 
         UsersColumn.SESSION,
         UsersColumn.CLIENT_NAME,
-        UsersColumn.GPU,
         UsersColumn.GPU_ENGINE -> Spacer(Modifier.width(widthDp.dp))
 
         UsersColumn.USER -> Unit
@@ -1719,27 +2033,22 @@ private fun UsersProcessDataCell(
 @Composable
 private fun UsersStatusCell(
     text: String,
-    widthDp: Int,
-    compact: Boolean
+    widthDp: Int
 ) {
 
     Box(
         Modifier
             .width(widthDp.dp)
             .fillMaxHeight()
-            .padding(start = 8.dp, end = 4.dp),
-        contentAlignment = Alignment.CenterStart
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
     ) {
 
         Text(
             text = text,
-            style = if (compact) {
-                MaterialTheme.typography.labelSmall
-            } else {
-                MaterialTheme.typography.bodySmall
-            },
+            fontSize = 11.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = if (compact) 1 else 2,
+            maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
@@ -1796,69 +2105,145 @@ private fun UsersProcessIcon(packageName: String?, userId: Int) {
 }
 
 /**
- * 一个数值格：文字压在从左往右的热度底上。
- * 热度底宽度 = 占表头最大值的比例，给 0 时不画（不拿假底色充数）。
+ * 一个数值格：文字压在按数值比例着色的底上。
+ *
+ * 和进程页统一口径：整格浅蓝底色，颜色深浅只由 fraction 决定；
+ * null = 没有数据（`—`）不画底色，0 是真实值，给最浅一档。
  */
 @Composable
 private fun UsersValueCell(
     text: String,
-    fraction: Double,
+    fraction: Double?,
     widthDp: Int,
     emphasize: Boolean = false
 ) {
 
+    val safeFraction = fraction?.toFloat()?.coerceIn(0.0f, 1.0f)
+
+    // 和进程页同一种画法：底色铺满整格，文字靠右，0 也给最浅一档，null 不画。
     Box(
         Modifier
             .width(widthDp.dp)
             .fillMaxHeight()
-            .padding(horizontal = 5.dp, vertical = 7.dp)
-    ) {
-
-        if (fraction > 0.0) {
-
-            Box(
-                Modifier
-                    .fillMaxWidth(fraction.toFloat().coerceIn(0.0f, 1.0f))
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(
-                        MaterialTheme.colorScheme.primary.copy(
-                            alpha = if (emphasize) 0.20f else 0.10f
-                        )
-                    )
+            .background(
+                if (safeFraction != null) {
+                    USERS_HEAT_BLUE.copy(alpha = 0.07f + 0.29f * safeFraction)
+                } else {
+                    Color.Transparent
+                }
             )
-        }
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.CenterEnd
+    ) {
 
         Text(
             text = text,
-            style = MaterialTheme.typography.labelMedium,
+            fontSize = 11.sp,
             color = if (emphasize) {
                 MaterialTheme.colorScheme.onSurface
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
             },
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .padding(start = 4.dp, end = 4.dp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
 }
 
+/** 与进程页同一支蓝，用户页的数值热度也用它。 */
+private val USERS_HEAT_BLUE = Color(0xFF1E88E5)
+
 /**
- * 用户长按菜单：展开(P) / 连接(C) / 注销(I) / 发送消息(S) / 分隔 / 切换用户账户(W) / 管理用户账户(M)。
+ * 「发送消息」编辑框：标题默认「来自 <当前用户名> 的消息」，正文空白。
  *
- * 发送消息按用户要求"先显示但禁用"；功能先留空，后面再补。
+ * 确认后由调用方走 SystemUI 的 ALR 渠道投递到长按选中的目标用户，不在 UI 层拼 Notification。
+ */
+@Composable
+private fun UsersSendMessageDialog(
+    senderLabel: String,
+    targetUserId: Int,
+    onDismiss: () -> Unit,
+    onSend: (title: String, body: String) -> Unit
+) {
+
+    var title by remember(targetUserId) {
+        mutableStateOf(
+            AppStrings.s(
+                R.string.users_send_message_default_title,
+                senderLabel
+            )
+        )
+    }
+
+    var body by remember(targetUserId) { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(AppStrings.s(R.string.users_send_message_title))
+        },
+        text = {
+            Column {
+
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = {
+                        Text(AppStrings.s(R.string.users_send_message_title_label))
+                    },
+                    minLines = 1,
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = {
+                        Text(AppStrings.s(R.string.users_send_message_body_label))
+                    },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSend(title.trim(), body) },
+                enabled = title.isNotBlank()
+            ) {
+                Text(AppStrings.s(R.string.common_ok))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(AppStrings.s(R.string.common_cancel))
+            }
+        }
+    )
+}
+
+/**
+ * 用户长按菜单。
+ *
+ * 当前运行账户只给三项：展开(P) / 断开连接 / 管理用户账户(M)。
+ * 非当前账户才给完整功能：展开(P) / 连接(C) / 注销(I) / 发送消息(S) / 切换用户账户(W) / 管理用户账户(M)。
+ *
+ * 发送消息打开标题/正文编辑框，确认后用 SystemUI 的 ALR 渠道投递到长按选中的用户。
  * 切账户与管账户之间那条线必须保留。
  */
 @Composable
 private fun UsersActionDialog(
     onDismiss: () -> Unit,
+    isCurrentUser: Boolean,
     expanded: Boolean,
     onToggle: () -> Unit,
     onConnect: () -> Unit,
     onStop: () -> Unit,
+    onSendMessage: () -> Unit,
     onSwitch: () -> Unit,
     onManage: () -> Unit
 ) {
@@ -1879,27 +2264,37 @@ private fun UsersActionDialog(
                     onClick = onToggle
                 )
 
-                UsersMenuItem(
-                    label = AppStrings.s(R.string.users_menu_connect),
-                    onClick = onConnect
-                )
+                if (isCurrentUser) {
 
-                UsersMenuItem(
-                    label = AppStrings.s(R.string.users_menu_stop),
-                    onClick = onStop
-                )
+                    // 当前账户只保留断开连接；连接/注销/发消息/切账户都没意义
+                    UsersMenuItem(
+                        label = AppStrings.s(R.string.users_toolbar_disconnect),
+                        onClick = onStop
+                    )
 
-                // 发送消息：先显示但禁用，等后面做消息功能
-                UsersMenuItem(
-                    label = AppStrings.s(R.string.users_menu_send_message),
-                    enabled = false,
-                    onClick = {}
-                )
+                } else {
 
-                UsersMenuItem(
-                    label = AppStrings.s(R.string.users_menu_switch),
-                    onClick = onSwitch
-                )
+                    UsersMenuItem(
+                        label = AppStrings.s(R.string.users_menu_connect),
+                        onClick = onConnect
+                    )
+
+                    UsersMenuItem(
+                        label = AppStrings.s(R.string.users_menu_stop),
+                        onClick = onStop
+                    )
+
+                    // 发送消息：打开标题/正文编辑框，确认后走 SystemUI 的 ALR 渠道投递
+                    UsersMenuItem(
+                        label = AppStrings.s(R.string.users_menu_send_message),
+                        onClick = onSendMessage
+                    )
+
+                    UsersMenuItem(
+                        label = AppStrings.s(R.string.users_menu_switch),
+                        onClick = onSwitch
+                    )
+                }
 
                 HorizontalDivider(
                     modifier = Modifier.padding(vertical = 4.dp),
@@ -2099,34 +2494,7 @@ private fun UsersFailureDialog(
             )
         },
         text = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(22.dp)
-                        .height(22.dp)
-                        .background(
-                            color = MaterialTheme.colorScheme.error,
-                            shape = CircleShape
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "!",
-                        color = MaterialTheme.colorScheme.onError,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            OperationFailureBody(message)
         },
         confirmButton = {
             Button(onClick = onDismiss) {
@@ -2697,7 +3065,7 @@ private fun resourcePercentText(value: Long, base: Long): String {
 
     val percent = (value.toDouble() / base.toDouble() * 100.0).coerceIn(0.0, 100.0)
 
-    return String.format(Locale.getDefault(), "%.0f%%", percent)
+    return String.format(Locale.US, "%.1f%%", percent)
 }
 
 private fun fraction(value: Long, max: Long): Double {

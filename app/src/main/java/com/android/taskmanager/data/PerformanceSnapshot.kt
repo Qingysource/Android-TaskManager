@@ -165,9 +165,12 @@ data class PerformanceSnapshot(
      * 网卡设备列表（WLAN，一台机器可能多块网卡，也可能没有）。
      *
      * 与磁盘同一套规矩：空表 = 性能页连 WLAN 入口都不出现。
-     * 后端现在发得全的是：role / iface / name / ipv4 / ipv6 / has_data_address
+     * 后端现在发得全的是：role / node / name / ipv4 / ipv6 / has_data_address
      * 与收发速率；无线的 SSID / link_type / freq_mhz / signal_percent 有数据源，
      * 移动网络这几格还没有（页面据此整行不画）。读不到的写"不支持"，速率没有写 0。
+     *
+     * node 是接口节点（wlan0 / eth0 …），负责身份与曲线键；name 是显示名，
+     * WIFI 的高通型号规范化在 Linux 侧完成，认不出来时 name 直接回 node。
      */
     val networks: List<NetworkSnapshot> = emptyList(),
 
@@ -488,10 +491,8 @@ data class PerformanceSnapshot(
         /**
          * 从一块 NETWORK 设备的字段拼一条网卡记录。
          *
-         * 现在的后端（build_named_devices）对 NETWORK 只发 `name` 一格，
-         * 其余字段全留 null：页面按"不支持"写，不拿 0 或假字符串糊过去。
-         * 以后底层补了字段（ssid / link_type / ipv4 / ipv6 / signal_percent /
-         * send_bytes_per_sec / receive_bytes_per_sec），只改这里加映射，页面不用动。
+         * node 是身份字段（wlan0 / eth0 …），name 是 Linux 侧给的显示名。
+         * 其余字段缺就留 null：页面按"不支持"写，不拿 0 或假字符串糊过去。
          */
         private fun buildNetworkSnapshot(device: LinuxDevice): NetworkSnapshot =
 
@@ -502,11 +503,19 @@ data class PerformanceSnapshot(
                 // 接口类型：WIFI / ETHERNET / CELLULAR / OTHER，上层按它决定注册哪一类
                 role = device.fields.textValueOf("role"),
 
-                // 内核里的接口名（wlan0 / eth0 / rmnet_data0 …）
-                iface = device.fields.textValueOf("iface"),
+                // 接口节点名（wlan0 / eth0 / rmnet_data0 …）；老后端可能还叫 iface
+                node = device.fields.textValueOf("node")
+                    ?: device.fields.textValueOf("iface"),
 
-                // 网卡型号；底层读不到时发的是接口名（不再写占位符）
+                // 显示名：WIFI 的高通型号已由 Linux 侧规范化；认不出来时就是 node
                 name = device.fields.textValueOf("name"),
+
+                // 厂商 / 无线功能 / 当前是否工作：老后端不发这三格就是 null
+                vendor = device.fields.textValueOf("vendor"),
+
+                wifiFunction = device.fields.textValueOf("wifi_function"),
+
+                wifiActive = device.fields.intOf("wifi_active")?.let { it != 0 },
 
                 ssid = device.fields.textValueOf("ssid"),
 
@@ -1464,8 +1473,16 @@ private fun memoryUnitName(unitBytes: Long): String = when (unitBytes) {
 data class NetworkSnapshot(
     val id: String? = null,
     val role: String? = null,
-    val iface: String? = null,
+    /** 接口节点名（wlan0 / eth0 / rmnet_data0 …）：身份、曲线键、VPN 判定都用它。 */
+    val node: String? = null,
+    /** 显示名：WIFI 为 Linux 侧规范化后的型号，其它类型沿用旧口径。 */
     val name: String? = null,
+    /** 底层能确认时的厂商（Qualcomm / MediaTek / Broadcom / Realtek / Intel）。 */
+    val vendor: String? = null,
+    /** 无线功能：station / hotspot / direct / aware；非无线或老后端为 null。 */
+    val wifiFunction: String? = null,
+    /** 底层事实：这个无线功能当前是否真的在工作（热点开启 / STA 连上 / P2P 组建立）。 */
+    val wifiActive: Boolean? = null,
     val ssid: String? = null,
     val linkType: String? = null,
     val freqMhz: String? = null,
@@ -1497,10 +1514,51 @@ data class NetworkSnapshot(
 
         if (!value.isNullOrEmpty()) return value == NET_ROLE_WIFI
 
-        val label = (iface ?: name)?.trim()?.lowercase() ?: return false
+        val label = (node ?: name)?.trim()?.lowercase() ?: return false
 
         return label.startsWith("wlan") || label.startsWith("wifi") || label.startsWith("wl")
     }
+
+    private fun wifiFunctionKey(): String? =
+        wifiFunction?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Wi‑Fi Aware / NAN：本产品不展示。
+     *
+     * 新后端的 `wifi_function=aware` 是权威判据；老后端没有这一格时按
+     * `wifi-aware0` 这类节点名兜底，避免它混进普通 WLAN 列表。
+     */
+    fun isWifiAware(): Boolean {
+
+        if (wifiFunctionKey() == WIFI_FUNCTION_AWARE) return true
+
+        val label = (node ?: name)?.trim()?.lowercase() ?: return false
+
+        return label.startsWith("wifi-aware") || label.startsWith("aware")
+    }
+
+    /**
+     * 是不是 WLAN Direct（Wi‑Fi Direct / 热点共享）这一族。
+     *
+     * 后端把 P2P 标成 direct、把 SoftAP 标成 hotspot；这两类在 UI 上共用
+     * 「WLAN Direct」页，但仍是独立于普通 WLAN 的适配器类型。
+     * 老后端没有 `wifi_function` 时只按 p2p 前缀兜底。
+     */
+    fun isWlanDirect(): Boolean {
+
+        val key = wifiFunctionKey()
+
+        if (key == WIFI_FUNCTION_DIRECT || key == WIFI_FUNCTION_HOTSPOT) return true
+
+        if (key != null) return false
+
+        val label = (node ?: name)?.trim()?.lowercase() ?: return false
+
+        return label.startsWith("p2p")
+    }
+
+    /** 无线当前是否真的在工作：底层给了 wifi_active 就信它，老后端退回“有 SSID”。 */
+    fun isWifiActiveNow(): Boolean = wifiActive ?: !ssid.isNullOrBlank()
 
     /**
      * 底层给的角色键：去空白、转大写；没给就是 null。
@@ -1541,7 +1599,7 @@ data class NetworkSnapshot(
      */
     fun isVpnTunnel(): Boolean {
 
-        val label = (iface ?: name)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+        val label = (node ?: name)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
 
         if (!label.startsWith(TUN_IFACE_PREFIX)) return false
 
@@ -1596,8 +1654,11 @@ data class NetworkSnapshot(
 
     // ---------- 显示文案 ----------
 
-    /** 页面右上角的适配器名：型号（没有型号时底层发的是接口名），都没有才写"不支持"。 */
-    fun nameText(): String = textOrUnsupported(name ?: iface)
+    /** 页面右上角的适配器名：Linux 侧给的规范化 name，没有才回 node。 */
+    fun nameText(): String = textOrUnsupported(name ?: node)
+
+    /** 接口节点名（wlan0 / eth0 …）：左栏列表与“适配器名称”明细行只用它。 */
+    fun nodeText(): String = textOrUnsupported(node ?: name)
 
 
     fun ssidText(): String = textOrUnsupported(ssid)
@@ -1654,6 +1715,15 @@ internal const val NET_ROLE_CELLULAR = "CELLULAR"
 internal const val NET_ROLE_ETHERNET = "ETHERNET"
 
 internal const val NET_ROLE_OTHER = "OTHER"
+
+/** 无线功能键（与 C 侧 `wifi_function` 同一个字，一边改两边都得改）。 */
+internal const val WIFI_FUNCTION_STATION = "station"
+
+internal const val WIFI_FUNCTION_HOTSPOT = "hotspot"
+
+internal const val WIFI_FUNCTION_DIRECT = "direct"
+
+internal const val WIFI_FUNCTION_AWARE = "aware"
 
 /** tun 隧道接口的名字前缀：只认 tun + 纯数字（tun0 / tun1 …），见 [NetworkSnapshot.isVpnTunnel]。 */
 internal const val TUN_IFACE_PREFIX = "tun"

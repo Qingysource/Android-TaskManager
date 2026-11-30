@@ -96,6 +96,8 @@ import androidx.compose.ui.unit.dp
 import com.android.taskmanager.data.AppHistoryRow
 import com.android.taskmanager.data.AppHistoryTable
 import com.android.taskmanager.data.ProcessIconCache
+import com.android.taskmanager.manager.PageDataCache
+import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.service.AppHistoryViewStore
 import com.android.taskmanager.SettingsCatalog
@@ -167,7 +169,10 @@ fun ApphistoryScreen() {
         onDispose { appHistoryManager.clearSelection() }
     }
 
-    var table by remember { mutableStateOf<AppHistoryTable?>(null) }
+    // 首帧直接画上一帧缓存：转屏 / 浮窗 / 切页回来不再先闪 spinner。
+    var table by remember {
+        mutableStateOf(PageDataCache.get<AppHistoryTable>(PageDataKey.APP_HISTORY))
+    }
 
     val initialView = remember { loadAppHistoryView(context) }
 
@@ -242,9 +247,13 @@ fun ApphistoryScreen() {
                 // 首次进页面先取一帧；「已暂停」时仅这一帧，之后不自动更新。
                 if (!firstRefreshDone || interval > 0L) {
 
-                    table = withContext(Dispatchers.IO) {
+                    val next = withContext(Dispatchers.IO) {
                         service.appHistoryTable()
                     }
+
+                    table = next
+
+                    PageDataCache.put(PageDataKey.APP_HISTORY, next)
 
                     firstRefreshDone = true
                 }
@@ -316,6 +325,8 @@ fun ApphistoryScreen() {
             withContext(Dispatchers.IO) {
                 UIService.instanceOrNull()?.appHistoryBegin()
                 table = UIService.instanceOrNull()?.appHistoryTable() ?: table
+
+                table?.let { PageDataCache.put(PageDataKey.APP_HISTORY, it) }
             }
         }
     }
@@ -432,36 +443,16 @@ fun ApphistoryScreen() {
 
             snapshot.rows.isEmpty() -> {
 
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = AppStrings.s(R.string.app_history_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                }
+                Box(Modifier.fillMaxSize())
             }
 
             displayRows.isEmpty() -> {
 
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = AppStrings.s(R.string.search_no_match, searchQuery),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                }
+                SearchNoResultsState(
+                    hint = AppStrings.s(R.string.search_hint_app),
+                    onReset = { resetPageSearch(PageSearchKeys.APP_HISTORY) },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
 
             else -> {

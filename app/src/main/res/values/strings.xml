@@ -142,6 +142,12 @@
     <string name="details_empty">No processes in the table yet (waiting for upstream data, or the table was cleared)</string>
     <string name="details_no_match">No processes match “%1$s” (try name, package, or PID)</string>
     <string name="search_no_match">No results match “%1$s”</string>
+    <string name="search_no_results_title">No matching results</string>
+    <string name="search_reset_filters">Reset filters</string>
+    <string name="search_hint_process">Try another name, publisher, or PID to filter</string>
+    <string name="search_hint_app">Try another app name, publisher, or package name to filter</string>
+    <string name="search_hint_user">Try another process name, publisher, or PID to filter</string>
+    <string name="search_hint_service">Try another service name, publisher, or PID to filter</string>
     <string name="details_end_confirm">Do you want to end %1$s?</string>
     <string name="details_end_warning_app">If an open program is associated with this process, it will be closed and all unsaved data will be lost.</string>
     <string name="details_end_warning_system">Ending a system process may make the system unstable. Do you want to continue?</string>
@@ -285,6 +291,38 @@
     <!-- ========== 占位页 ========== -->
     <string name="stub_history">Page scaffold is ready; history data is not connected yet.</string>
     <string name="stub_processes">Page scaffold is ready; process data is not connected yet.</string>
+
+    <!-- 进程页（ProcessScreen） -->
+    <string name="process_section_apps">Apps</string>
+    <string name="process_section_background">Background processes</string>
+    <string name="process_section_android">Android processes</string>
+    <string name="process_section_linux">Linux processes</string>
+    <string name="process_col_name">Name</string>
+    <string name="process_col_type">Type</string>
+    <string name="process_col_status">Status</string>
+    <string name="process_col_publisher">Publisher</string>
+    <string name="process_col_pid">PID</string>
+    <string name="process_col_process_name">Process name</string>
+    <string name="process_col_command_line">Command line</string>
+    <string name="process_col_cpu">CPU</string>
+    <string name="process_col_memory">Memory</string>
+    <string name="process_col_disk">Disk</string>
+    <string name="process_col_network">Network</string>
+    <string name="process_col_gpu">GPU</string>
+    <string name="process_col_gpu_engine">GPU engine</string>
+    <string name="process_col_power_usage">Power usage</string>
+    <string name="process_col_power_usage_trend">Power usage trend</string>
+    <string name="process_col_isolation">Isolation</string>
+    <string name="process_toolbar_end_task">End task</string>
+    <string name="process_toolbar_efficiency">Efficiency mode</string>
+    <string name="process_toolbar_menu">Menu</string>
+    <string name="process_menu_view">View</string>
+    <string name="process_menu_group_by_type">Group by type</string>
+    <string name="process_menu_expand_all">Expand all</string>
+    <string name="process_menu_collapse_all">Collapse all</string>
+    <string name="process_empty">No process data yet.</string>
+    <string name="process_group_count">(%1$d)</string>
+    <string name="process_value_unknown">—</string>
     <string name="stub_services">Page scaffold is ready; service data is not connected yet.</string>
     <string name="stub_startup">Page scaffold is ready; startup data is not connected yet.</string>
     <string name="stub_users">Page scaffold is ready; user data is not connected yet.</string>
@@ -443,6 +481,12 @@
     <string name="users_menu_connect">Connect (C)</string>
     <string name="users_menu_stop">Sign out (I)</string>
     <string name="users_menu_send_message">Send message (S)</string>
+    <string name="users_send_message_title">Send message</string>
+    <string name="users_send_message_title_label">Message title (M):</string>
+    <string name="users_send_message_body_label">Message (S):</string>
+    <string name="users_send_message_default_title">Message from %1$s</string>
+    <string name="users_send_message_failed">Failed to send message</string>
+    <string name="users_send_message_failed_reason">Failed to send message: %1$s</string>
     <string name="users_menu_switch">Switch user account (W)</string>
     <string name="users_menu_manage">Manage user accounts (M)</string>
     <string name="users_toolbar_disconnect">Disconnect</string>
@@ -470,6 +514,10 @@
     <string name="users_action_switch_rejected">User switch was rejected by the system</string>
     <string name="users_action_stop_rejected">Sign-out failed with code %1$d</string>
     <string name="users_action_no_privileged">The app was denied and no Shell (adb) / root channel is available to perform the user action</string>
+    <string name="users_action_normal_identity">Current credential is Normal; switch to Shell (adb) or root to perform this user action</string>
+    <string name="users_action_shell_identity_missing">Current credential is Shell (adb), but Shizuku is not running as Shell, so this action cannot be executed as Shell (adb)</string>
+    <string name="users_action_shell_unavailable">Shell (adb) channel unavailable: Shizuku is not running, not authorized, or its version is unsupported</string>
+    <string name="users_action_root_unavailable">Root channel unavailable: root access was not granted or the su shell could not be started</string>
     <string name="users_action_shell_failed">Privileged command failed: %1$s</string>
     <string name="users_action_shell_timeout">Privileged command timed out; the user state may not have changed</string>
     <string name="setting_appearance">Appearance</string>
@@ -675,6 +723,8 @@
     <string name="svc_bad_argument">Invalid argument.</string>
     <string name="svc_accepted_only">The service accepted the request but did not execute it.</string>
     <string name="svc_access_denied">Access denied.</string>
+    <string name="svc_force_stop_failed">The system could not stop this app.</string>
+    <string name="process_force_stop_system_hint">If this is a system process, the package manager may not have permission to stop it; the system will reject the request or restart it automatically.</string>
     <string name="svc_out_of_memory">Out of memory (backend allocation failed).</string>
     <string name="svc_read_only_fs">Target path is not writable.</string>
     <string name="svc_errno_generic">System call failed (errno %1$d).</string>
@@ -735,6 +785,18 @@
     <string name="dbg_output_device_snapshot">Output device snapshot</string>
     <string name="dbg_restart_android_desc">Restart the Android service: relaunch it under the current identity and print the identity self-check again in the output.</string>
     <string name="dbg_restart_android">Restart Android service</string>
+    <string name="dbg_notify_test">Notification test</string>
+    <string name="dbg_notify_test_desc">Build a Notification in the app process, then hand its Parcel bytes to a root helper that calls NotificationManagerService.enqueueNotificationWithTag. Caller is root (uid 0); the source package owns the notification.</string>
+    <string name="dbg_notify_source_pkg">Source package</string>
+    <string name="dbg_notify_title">Title</string>
+    <string name="dbg_notify_content">Content</string>
+    <string name="dbg_notify_user_id">Target user ID</string>
+<string name="dbg_notify_channel">Channel ID (optional)</string>
+    <string name="dbg_notify_channel_name">Channel name</string>
+    <string name="dbg_notify_create_channel">Create channel</string>
+    <string name="dbg_notify_send">Send notification</string>
+    <string name="dbg_notify_idle">Not sent yet</string>
+    <string name="dbg_notify_invalid_user">Target user ID must be a number</string>
     <string name="dbg_details_test_data">Details page test data</string>
     <string name="dbg_details_test_data_desc">Adds 11 processes Test0 to Test10 (name TestN, every other stat = N) to observe table sorting, selection and horizontal scrolling cost.</string>
     <string name="dbg_add_test_rows">Add Test0 to Test10</string>
@@ -763,6 +825,7 @@
     <string name="dbg_inject_counts">%1$d empty disks · %2$d empty adapters · %3$d empty GPUs</string>
     <string name="perf_type_cellular">Cellular</string>
     <string name="perf_type_ethernet">Ethernet</string>
+    <string name="perf_type_wlan_direct">Wi-Fi Direct</string>
     <string name="perf_ethernet_vpn">Ethernet (VPN)</string>
     <string name="data_isolated">Isolated</string>
     <string name="data_not_isolated">Not isolated</string>

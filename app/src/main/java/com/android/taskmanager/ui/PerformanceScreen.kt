@@ -487,7 +487,7 @@ private fun networkClipboardText(
 
         appendLine()
 
-        append(AppStrings.s(R.string.copy_net_name)).appendLine(data.nameText())
+        append(AppStrings.s(R.string.copy_net_name)).appendLine(data.nodeText())
 
         // SSID / 信号强度是无线专有字段：手机网络没有这两样，整行不写
         // （判据在 NetworkSnapshot.showsSsidRow / showsSignalRow）
@@ -766,9 +766,8 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                     title = manager.networkShortTitle(networks, index),
                     // 竖屏底部横条与左栏大字同一份短名，避免窄格子截断
                     shortTitle = manager.networkShortTitle(networks, index),
-                    // 第二行是适配器名（wlan0 / rmnet_data0），与右栏右上角那个
-                    // name 字段同源；**不要**和上面那行写一样 —— 重复的信息没意义
-                    line2 = network.nameText(),
+                    // 第二行是接口节点（wlan0 / rmnet_data0）；型号名只留在右栏右上角
+                    line2 = network.nodeText(),
                     line3 = AppStrings.s(
                         R.string.perf_send_receive,
                         network.sendText(),
@@ -1721,7 +1720,7 @@ private fun networkDetailLines(network: NetworkSnapshot?): List<Pair<String, Str
 
     return buildList {
 
-        add(AppStrings.s(R.string.perf_adapter_name) to data.nameText())
+        add(AppStrings.s(R.string.perf_adapter_name) to data.nodeText())
 
         if (data.showsSsidRow) add("SSID" to data.ssidText())
 

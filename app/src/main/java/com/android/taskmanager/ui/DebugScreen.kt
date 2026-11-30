@@ -54,6 +54,7 @@ import android.widget.Toast
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -71,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 
 import com.android.taskmanager.manager.PageManagers
@@ -170,6 +172,17 @@ fun DebugScreen() {
      */
     var deviceOutput by remember {
         mutableStateOf(AppStrings.s(R.string.dbg_no_device_snapshot))
+    }
+
+    // 通知测试的四个输入 + 结果
+    var notifyPackage by remember { mutableStateOf("android") }
+    var notifyTitle by remember { mutableStateOf("测试标题") }
+    var notifyContent by remember { mutableStateOf("测试内容") }
+    var notifyUserId by remember { mutableStateOf("0") }
+    var notifyChannel by remember { mutableStateOf("DEVELOPER_IMPORTANT") }
+    var notifyChannelName by remember { mutableStateOf("开发者重要") }
+    var notifyOutput by remember {
+        mutableStateOf(AppStrings.s(R.string.dbg_notify_idle))
     }
 
     // 主线程 Handler：轮询线程不能直接改 Compose 状态，统一 post 回主线程
@@ -1093,6 +1106,230 @@ fun DebugScreen() {
             )
 
             Text(AppStrings.s(R.string.dbg_restart_android))
+        }
+
+        Spacer(
+            modifier = Modifier.height(24.dp)
+        )
+
+        HorizontalDivider()
+
+        Spacer(
+            modifier = Modifier.height(16.dp)
+        )
+
+        // ====================================================
+        // 通知测试
+        //
+        // 为什么放在调试页：这条能力要 root 直接 transact NMS，属于典型的高权限验证；
+        // 四个输入与 AOSP enqueueNotificationWithTag 的参数一一对应：
+        // 来源包名（pkg/opPkg）、标题、内容、目标 userId。
+        // 结果区显示 root helper 的原始输出，成功时应看到 ENQUEUED。
+        // ====================================================
+
+        Text(
+            text = AppStrings.s(R.string.dbg_notify_test),
+
+            style = MaterialTheme.typography.titleMedium,
+
+            fontWeight = FontWeight.Bold
+        )
+
+        Spacer(
+            modifier = Modifier.height(4.dp)
+        )
+
+        Text(
+            text = AppStrings.s(R.string.dbg_notify_test_desc),
+
+            style = MaterialTheme.typography.bodySmall,
+
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Spacer(
+            modifier = Modifier.height(8.dp)
+        )
+
+        OutlinedTextField(
+            value = notifyPackage,
+            onValueChange = { notifyPackage = it },
+            label = { Text(AppStrings.s(R.string.dbg_notify_source_pkg)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = notifyTitle,
+            onValueChange = { notifyTitle = it },
+            label = { Text(AppStrings.s(R.string.dbg_notify_title)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = notifyContent,
+            onValueChange = { notifyContent = it },
+            label = { Text(AppStrings.s(R.string.dbg_notify_content)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = notifyUserId,
+            onValueChange = { notifyUserId = it },
+            label = { Text(AppStrings.s(R.string.dbg_notify_user_id)) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = notifyChannel,
+            onValueChange = { notifyChannel = it },
+            label = { Text(AppStrings.s(R.string.dbg_notify_channel)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = notifyChannelName,
+            onValueChange = { notifyChannelName = it },
+            label = { Text(AppStrings.s(R.string.dbg_notify_channel_name)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedButton(
+            onClick = {
+
+                val targetUser = notifyUserId.trim().toIntOrNull()
+
+                if (targetUser == null) {
+                    notifyOutput = AppStrings.s(R.string.dbg_notify_invalid_user)
+                } else {
+
+                    notifyOutput = "创建中…"
+
+                    scope.launch(Dispatchers.IO) {
+
+                        val result = UIService.instanceOrNull()?.createTestNotificationChannel(
+                            sourcePackage = notifyPackage,
+                            userId = targetUser,
+                            channelId = notifyChannel,
+                            channelName = notifyChannelName
+                        )
+
+                        withContext(Dispatchers.Main) {
+
+                            notifyOutput = result?.output ?: AppStrings.s(R.string.dbg_ui_not_running)
+
+                            Toast.makeText(
+                                context,
+                                if (result?.ok == true) "渠道已创建" else "创建渠道失败",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            },
+
+            enabled = serviceReady,
+
+            modifier = Modifier.fillMaxWidth()
+        ) {
+
+            Icon(
+                imageVector = Icons.Default.Add,
+                contentDescription = null
+            )
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Text(AppStrings.s(R.string.dbg_notify_create_channel))
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedButton(
+            onClick = {
+
+                val targetUser = notifyUserId.trim().toIntOrNull()
+
+                if (targetUser == null) {
+                    notifyOutput = AppStrings.s(R.string.dbg_notify_invalid_user)
+                } else {
+
+                    notifyOutput = "发送中…"
+
+                    scope.launch(Dispatchers.IO) {
+
+                        val result = UIService.instanceOrNull()?.sendTestNotification(
+                            sourcePackage = notifyPackage,
+                            title = notifyTitle,
+                            content = notifyContent,
+                            userId = targetUser,
+                            channelId = notifyChannel
+                        )
+
+                        withContext(Dispatchers.Main) {
+
+                            notifyOutput = result?.output ?: AppStrings.s(R.string.dbg_ui_not_running)
+
+                            Toast.makeText(
+                                context,
+                                if (result?.ok == true) "通知已入队" else "通知测试失败",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            },
+
+            enabled = serviceReady
+        ) {
+
+            Icon(
+                imageVector = Icons.Default.Send,
+                contentDescription = null
+            )
+
+            Spacer(modifier = Modifier.width(8.dp))
+
+            Text(AppStrings.s(R.string.dbg_notify_send))
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+
+            color = MaterialTheme.colorScheme.surfaceVariant,
+
+            shape = MaterialTheme.shapes.medium
+        ) {
+
+            Text(
+                text = notifyOutput,
+
+                modifier = Modifier.padding(12.dp),
+
+                style = MaterialTheme.typography.bodySmall,
+
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
         Spacer(

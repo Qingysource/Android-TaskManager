@@ -17,13 +17,15 @@
  * - 长按任意一格：弹出测试对话框，并把 PID 通过 onDetailRowLongPressed(pid) 报给 UIService；
  * - 点表头任意一格：上报 sortDetailTableBy(该列)，下一次刷新时整表按该统计值由高到低重排；
  * - 长按表头任意位置：打开「选择列」对话框（43 个复选框 + 确定）；
- * - 表可能很宽很高：本页关闭了 PageShell 的整页纵向滚动，自己管"横向 + 纵向"两个滚动。
+ * - 表可能很宽很高：本页关闭了 PageShell 的整页纵向滚动，横向用共享 scrollState，
+ *   纵向交给 LazyColumn（只组合可视区附近的行，不再一次性铺整张表）。
  *
  * 性能上的两条硬约束（别改回去）：
  * 1. 手势挂在"整行/整表头"上，不是每一格挂一个：43 列 × N 格各自 pointerInput 会让每次按下
  *    都要走几百上千个手势检测器，表现就是"点一格很卡"；表头同样只在整行挂一个，
  *    点击位置按固定列宽换算成"第几列"。
- * 2. 每行用 key(row.pid) 包住，刷新时 Compose 只重画变化的行，不会整表重建。
+ * 2. 行必须走 LazyColumn + 稳定 key(row.identity())：key 只负责状态复用，不能替代懒加载；
+ *    forEach 会把所有进程行一次性组合出来。
  *
  * 行定位（与"PID"列显不显示无关）：
  * - 每行的身份是 ProcessRow.pid（独立的行标识字段），不是表格里的文字；
@@ -86,6 +88,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -94,6 +97,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.lazy.items
@@ -101,7 +105,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -124,7 +127,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -158,6 +160,8 @@ import com.android.taskmanager.data.ProcessScope
 import com.android.taskmanager.SettingsCatalog
 import com.android.taskmanager.manager.DetailsToolbarAction
 import com.android.taskmanager.manager.DetailsToolbarState
+import com.android.taskmanager.manager.PageDataCache
+import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.service.UIService
 
@@ -271,8 +275,11 @@ fun DetailsScreen(
     hostedInOverlay: Boolean = false
 ) {
 
-    // 快照：每轮刷新整体替换；内容相同（data class equals）时 Compose 不会触发无谓重组
-    var table by remember { mutableStateOf(DetailTable()) }
+    // 快照：每轮刷新整体替换；内容相同（data class equals）时 Compose 不会触发无谓重组。
+    // 首帧先读进程级缓存，转屏 / 浮窗 / 切页回来直接显示上一次的列表。
+    var table by remember {
+        mutableStateOf(PageDataCache.get<DetailTable>(PageDataKey.DETAILS) ?: DetailTable())
+    }
 
     // ---------- 长按操作菜单：一次只开一个"层" ----------
     // 菜单目标（非空 = 菜单打开）
@@ -471,6 +478,8 @@ fun DetailsScreen(
 
                 table = api.detailTable()
 
+                PageDataCache.put(PageDataKey.DETAILS, table)
+
                 // 服务侧已经记下了选中状态，本地草稿可以退场（之后以快照为准）
                 pendingSelectedIdentity = null
             }
@@ -619,11 +628,9 @@ fun DetailsScreen(
 
             rows = visibleRows,
 
-            emptyHint = if (searchQuery.isEmpty()) {
-                AppStrings.s(R.string.details_empty)
-            } else {
-                AppStrings.s(R.string.details_no_match, searchQuery)
-            },
+            searchHint = AppStrings.s(R.string.search_hint_process),
+            searchActive = searchQuery.isNotEmpty() && table.rows.isNotEmpty(),
+            onResetSearch = { resetPageSearch(PageSearchKeys.DETAILS) },
 
             selectedIdentity = selectedIdentity,
 
@@ -781,41 +788,7 @@ fun DetailsScreen(
             title = AppStrings.s(R.string.details_operation_failed),
 
             body = {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // 错误图标：红底圆形叹号（不依赖图标库，任何主题下都清楚）
-                    Box(
-                        modifier = Modifier
-                            .width(22.dp)
-                            .height(22.dp)
-                            .background(
-                                color = MaterialTheme.colorScheme.error,
-                                shape = androidx.compose.foundation.shape.CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "!",
-
-                            color = MaterialTheme.colorScheme.onError,
-
-                            style = MaterialTheme.typography.labelLarge,
-
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    // 比标题小一号：标题是结论，这句是原因
-                    Text(
-                        text = reason,
-
-                        style = MaterialTheme.typography.bodySmall,
-
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                OperationFailureBody(reason)
             },
 
             confirmText = AppStrings.s(R.string.common_ok),
@@ -1566,7 +1539,7 @@ private fun formatByteCount(bytes: Long): String = when {
  * @param body 正文；与普通界面共用同一份布局代码
  */
 @Composable
-private fun DetailActionDialog(
+internal fun DetailActionDialog(
     hostedInOverlay: Boolean,
 
     onDismissRequest: () -> Unit,
@@ -2853,8 +2826,14 @@ private fun DetailTableBody(
     /** 要画的行：已排序、且已按搜索关键字筛过（空关键字时与 table.rows 完全一致）。 */
     rows: List<ProcessRow>,
 
-    /** 一行都没有时显示的话（区分"还没数据"与"没搜到"）。 */
-    emptyHint: String,
+    /** 搜索有输入但把整张表滤空时，中心说明里的第二行。 */
+    searchHint: String,
+
+    /** true = 展示“无筛选结果 + 重置筛选器”；false = 真没数据，只画 0。 */
+    searchActive: Boolean,
+
+    /** 点「重置筛选器」时清空本页搜索。 */
+    onResetSearch: () -> Unit,
 
     selectedIdentity: String?,
 
@@ -2871,20 +2850,33 @@ private fun DetailTableBody(
 
     val horizontalState = rememberScrollState()
 
-    val verticalState = rememberScrollState()
+    // 懒加载列表：只有可视区附近的进程行才会组合 / 测量 / 绘制。
+    // 以前这里用的是 verticalScroll + rows.forEach，几百个进程 × 几十列会一次性建出
+    // 上万个格子，行数一多就会掉帧甚至像卡死。
+    val listState = rememberLazyListState()
 
     // 跨页跳转/点选后，把选中行滚进可视区：Windows 的「转到详细信息」也是这个行为。
     // 只给选中行挂 requester，避免每一行都建一个协程。
     val selectedBringIntoView = remember { BringIntoViewRequester() }
 
-    LaunchedEffect(selectedIdentity) {
+    LaunchedEffect(selectedIdentity, rows.size) {
 
         if (selectedIdentity != null) {
 
-            // 等一帧：行刚被铺进表里，布局完成后再请求滚动才有效。
-            withFrameNanos { }
+            val index = rows.indexOfFirst { it.identity() == selectedIdentity }
 
-            runCatching { selectedBringIntoView.bringIntoView() }
+            if (index >= 0) {
+
+                // 选中行不在可视区时先定位过去；已在可视区就只做最小滚动，避免点一下跳顶。
+                val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == index }
+
+                if (!visible) listState.scrollToItem(index)
+
+                // 等一帧：行刚被铺进表里，布局完成后再请求滚动才有效。
+                withFrameNanos { }
+
+                runCatching { selectedBringIntoView.bringIntoView() }
+            }
         }
     }
 
@@ -2911,6 +2903,13 @@ private fun DetailTableBody(
 
     val displayTable = remember(table, displayColumns) {
         if (displayColumns == table.columns) table else table.copy(columns = displayColumns)
+    }
+
+    // 整张表的固定宽度：表头和数据行共用，LazyColumn 不会在无界宽度里测量。
+    val tableWidth = remember(displayColumns) {
+        displayColumns.fold(DETAIL_ICON_COLUMN_WIDTH) { width, column ->
+            width + column.width.dp
+        }
     }
 
     // 没列可画（用户把所有列都取消勾选，或服务还没起来）时给一句明确的话，别画成空白，
@@ -2955,42 +2954,55 @@ private fun DetailTableBody(
         return
     }
 
-    Box(
-        modifier = modifier.horizontalScroll(horizontalState)
-    ) {
+    Box(modifier = modifier) {
 
         Box(
-            modifier = Modifier.verticalScroll(verticalState)
+            modifier = Modifier
+                .fillMaxSize()
+                .horizontalScroll(horizontalState)
         ) {
 
-            Column {
+            // 整张表固定宽度，表头与行共用同一个横向滚动状态。
+            // 纵向交给 LazyColumn：只有可视区附近的行才会被组合，不再一次性建出全表。
+            Column(
+                modifier = Modifier
+                    .width(tableWidth)
+                    .fillMaxHeight()
+            ) {
 
-                // 表头（表头也一起横向滚动，跟列始终对齐）
-                DetailHeaderRow(
-                    table = displayTable,
-                    onSortColumn = onSortColumn,
-                    onLongPressHeader = onOpenColumnPicker,
+            // 表头固定在顶部（它不在 LazyColumn 里，所以纵向滚动时不会跟着走）
+            DetailHeaderRow(
+                table = displayTable,
+                onSortColumn = onSortColumn,
+                onLongPressHeader = onOpenColumnPicker,
 
-                    // 拖动只改本地预览（跟手），松手才把最终宽度报给 UIService 落盘
-                    onColumnWidthChange = { columnId, widthDp, finished ->
+                // 拖动只改本地预览（跟手），松手才把最终宽度报给 UIService 落盘
+                onColumnWidthChange = { columnId, widthDp, finished ->
 
-                        widthOverrides = widthOverrides + (columnId to widthDp)
+                    widthOverrides = widthOverrides + (columnId to widthDp)
 
-                        if (finished) onColumnWidthCommit(columnId, widthDp)
-                    }
-                )
+                    if (finished) onColumnWidthCommit(columnId, widthDp)
+                }
+            )
 
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant
-                )
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
 
-                // 行：有多少进程就画多少行（表高 = 行数）
-                // 用 key(行身份) 让 Compose 认住"这一行是哪个进程"：刷新时只重画变化的行，
-                // 而不是整表重建（43 列 × N 行的重建代价很直观）。
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+
                 // key 用 pid + startTicks：同一 pid 换了进程时，行缓存也跟着换掉。
-                rows.forEach { row ->
+                items(
+                    items = rows,
+                    key = { row -> row.identity() }
+                ) { row ->
 
-                    key(row.identity()) {
+                    Column {
 
                         DetailDataRow(
                             table = displayTable,
@@ -3001,31 +3013,29 @@ private fun DetailTableBody(
                             onSelectRow = onSelectRow,
                             onLongPressRow = onLongPressRow
                         )
-                    }
 
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                    )
-                }
-
-                // 空表也要有个能点/能滑的区域，否则用户以为页面卡住了
-                if (rows.isEmpty()) {
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = emptyHint,
-
-                            style = MaterialTheme.typography.bodySmall,
-
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
                         )
                     }
                 }
+            }
+
+                // 空状态不放在固定宽度的表体里：整张表比屏幕宽时，
+                // 它会跑到横向滚动的中间。这里留空，由滚动容器外层统一居中。
+            }
+        }
+
+        // 空状态按可视区居中，而不是按整张表的宽度居中。
+        if (rows.isEmpty()) {
+            if (searchActive) {
+                SearchNoResultsState(
+                    hint = searchHint,
+                    onReset = onResetSearch,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(Modifier.fillMaxSize())
             }
         }
     }

@@ -663,6 +663,13 @@ static bool handle_request(TmBackend *backend, const char *line)
         return handle_extended_snapshot(seq, (int) type);
     }
 
+    // 进程页轻量快照：复用进程查询，固定一套"页面要的列"掩码。
+    // 请求里的 mask 只做校验 / 日志，实际生效的是 TM_PROCESS_OVERVIEW_MASK。
+    if ((int) type == TM_REQ_PROCESS_OVERVIEW) {
+        return handle_query_process(backend, seq, (int) type,
+                                    TM_PROCESS_OVERVIEW_MASK, NULL);
+    }
+
     // 第四个字段之后：控制类的 code，再往后是参数（参数都不含空格）。
     // KILL 用 `code pid start_ticks`；优先级 / 亲和性 / 转储再用到第三个参数。
     char *code_text = strtok_r(NULL, " \t", &save);

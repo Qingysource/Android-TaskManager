@@ -111,6 +111,19 @@ object LinuxField {
     /** 全部 43 项（bit0..bit42 全置位）。 */
     const val ALL: Long = (1L shl 43) - 1
 
+    /**
+     * 进程页专用掩码：采表格要显示的字段，不拉整份 43 列。
+     *
+     * pid / start_ticks / uid 是 P 行元数据，不进掩码；
+     * Android 的发布者 / 包名 / 应用名由 AndroidService 在本机内存里补。
+     * GPU / 隔离即使后端暂时回答 NOT_AVAILABLE，也要把它们带上，
+     * 这样以后后端补实现时页面不需要再改请求。
+     */
+    const val PROCESS_OVERVIEW_MASK: Long =
+        NAME + STATE + CPU_USAGE + RSS +
+            ANDROID_PRIORITY + IO_READ_BYTES + IO_WRITE_BYTES +
+            CMDLINE + GPU_USAGE + GPU_ENGINE + ISOLATION
+
     /** 有效位宽：掩码不能越过这一位（越过就是"另一版协议"，按参数错处理）。 */
     const val BITS = 43
 
@@ -370,8 +383,16 @@ object LinuxRequestType {
      */
     const val DEVICE_EXTENDED_SNAPSHOT = 6
 
+    /**
+     * 进程页轻量快照：固定只采 名称 / 状态 / CPU / 内存 / 读写字节 六项。
+     *
+     * 与 [QUERY_PROCESS] 的区别只在掩码：服务端复用同一套采集与发包，
+     * 客户端请求时带 [LinuxField.PROCESS_OVERVIEW_MASK]，不采 43 列完整属性。
+     */
+    const val PROCESS_OVERVIEW = 7
+
     /** 合法范围（解析时用来拒绝未知 typeCode 的脏包）。 */
-    val VALID: IntRange = QUERY_PROCESS..DEVICE_EXTENDED_SNAPSHOT
+    val VALID: IntRange = QUERY_PROCESS..PROCESS_OVERVIEW
 
     fun nameOf(typeCode: Int): String = when (typeCode) {
         QUERY_PROCESS -> "QUERY_PROCESS"
@@ -380,6 +401,7 @@ object LinuxRequestType {
         PING -> "PING"
         DEVICE_SNAPSHOT -> "DEVICE_SNAPSHOT"
         DEVICE_EXTENDED_SNAPSHOT -> "DEVICE_EXTENDED_SNAPSHOT"
+        PROCESS_OVERVIEW -> "PROCESS_OVERVIEW"
         else -> "UNKNOWN($typeCode)"
     }
 }
@@ -1190,6 +1212,16 @@ class LinuxService : Service(), ILinuxServiceApi {
     @Volatile
     private var backendPrivileged: Boolean = false
 
+    /**
+     * 后端进程自己的 PID。
+     *
+     * 来源是后端启动时打印的 `I pid=<getpid()>`，不是任何一次 kill 回执里的目标 pid。
+     * 用来区分"结束的是任务管理器主进程"和"结束的是 Linux 后端服务"：
+     * 前者失败要退出整个应用，后者失败只发 SHUTDOWN 让服务自己退出。
+     */
+    @Volatile
+    private var backendPidValue: Int = -1
+
     /** 当前后端身份的说明文案（写进输出首行，页面直接展示）。 */
     @Volatile
     private var backendIdentityText: String = AppStrings.s(R.string.svc_not_started)
@@ -1444,6 +1476,23 @@ class LinuxService : Service(), ILinuxServiceApi {
         get() = backendPrivileged && isBackendRunning
 
     /**
+     * 当前 Linux 后端进程的 PID；后端没在跑时为 -1。
+     *
+     * 只用于区分结束目标，不对外承担权限判断。
+     */
+    val backendPid: Int
+        get() = if (isBackendRunning) backendPidValue else -1
+
+    /**
+     * 目标是不是这个 Linux 后端进程自己。
+     *
+     * 进程还活着时 PID 不会复用；再加上 [isBackendRunning] 的存活判断，
+     * 不会把已经退出后复用的 PID 认成后端。
+     */
+    fun isBackendProcess(pid: Int): Boolean =
+        pid > 0 && isBackendRunning && pid == backendPidValue
+
+    /**
      * 当前后端的身份标识，只报最终 uid（"uid=0" / "uid=2000" / "uid=<应用自身>"）。
      *
      * 口径（来自用户）：服务只负责"我是谁在跑"，不对外解释权限是从 Shizuku 还是 su 借来的 ——
@@ -1681,6 +1730,7 @@ class LinuxService : Service(), ILinuxServiceApi {
         val process = backend ?: return
 
         backend = null
+        backendPidValue = -1
 
         backendReady = false
 
@@ -1980,6 +2030,35 @@ class LinuxService : Service(), ILinuxServiceApi {
     /** 服务能力自述（协议版本 / 字段数 / 支持掩码 / 自身 uid），客户端自检用。 */
     fun capabilities(timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS): LinuxPacket? =
         requestPackage(LinuxRequestType.QUERY_INFO, LinuxField.NONE, timeoutMs)
+
+    /**
+     * 取一次进程页专用轻量快照（typeCode=7）。
+     *
+     * 请求固定带 [LinuxField.PROCESS_OVERVIEW_MASK]，服务端复用进程采集但只读这六项。
+     * 不带范围参数：进程页要全机进程，前台/后台/Android/Linux 的分类在 UIService 做。
+     */
+    fun processOverview(timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS): LinuxPacket? {
+
+        if (!isBackendReady) {
+            append(AppStrings.s(R.string.lsvc_defer_request))
+
+            return null
+        }
+
+        val seq = nextSeqOf()
+
+        return exchange(
+            seq,
+            LinuxProtocol.buildQuery(
+                seq,
+                LinuxRequestType.PROCESS_OVERVIEW,
+                LinuxField.PROCESS_OVERVIEW_MASK
+            ),
+            LinuxRequestType.PROCESS_OVERVIEW,
+            LinuxField.PROCESS_OVERVIEW_MASK,
+            timeoutMs
+        )
+    }
 
     /** 通道存活探测：true = 后端回了一个 OK 心跳。 */
     fun ping(timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS): Boolean =
@@ -2317,6 +2396,24 @@ class LinuxService : Service(), ILinuxServiceApi {
             return
         }
 
+        // 后端启动时、READY 之前会打印一行 `I pid=<getpid()>`：这是后端自身的 PID。
+        // 必须只在这个窗口里收：之后的控制回执也会打印 `I pid=<目标 pid>`（那是被杀者，
+        // 不是后端自己），如果无条件覆盖，就会把“结束主进程”误判成“结束服务”。
+        if (line.startsWith("${LinuxProtocol.INFO_PREFIX} ")) {
+
+            val startupInfo = LinuxProtocol.parseInfoLine(line)
+
+            if (startupInfo != null &&
+                !backendReady &&
+                backendPidValue <= 0 &&
+                startupInfo.first == "pid"
+            ) {
+                startupInfo.second.trim().toIntOrNull()?.let { reported ->
+                    if (reported > 0) backendPidValue = reported
+                }
+            }
+        }
+
         val current = synchronized(requestLock) { activePending } ?: return
 
         // ② 进程行：`P <pid> k=v k=v ...`
@@ -2559,6 +2656,9 @@ class LinuxService : Service(), ILinuxServiceApi {
      */
     private fun startReader(process: Process) {
         backendReady = false
+
+        // 新进程必须重新等它自己的 `I pid`；上一轮后端的 PID 不能继承。
+        backendPidValue = -1
 
         synchronized(requestLock) { activePending = null }
 

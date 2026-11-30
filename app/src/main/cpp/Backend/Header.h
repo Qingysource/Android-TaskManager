@@ -25,7 +25,7 @@
  *     REQ <seq> <typeCode> <maskHex> [arg1] [arg2]
  *         seq       正整数，客户端自增；应答原样带回，用来配对请求与应答
  *         typeCode  请求类型，见第三节
- *         maskHex   0x 前缀十六进制字段掩码，只有 typeCode=1 有意义，其余写 0x0
+ *         maskHex   0x 前缀十六进制字段掩码；typeCode=1 / 7 有意义，其余写 0x0
  *         arg1/arg2 只有 typeCode=3（控制）用：控制码 + 它的参数
  *
  * 例：
@@ -35,7 +35,7 @@
  *     REQ 10 4 0x0                心跳
  *
  * ============================================================
- * 三、五种请求
+ * 三、请求类型
  * ============================================================
  * typeCode = 1  查询进程快照
  *     参数：maskHex。只输出掩码点到的字段，没点到的字段既不采集也不发送。
@@ -77,6 +77,16 @@
  *       ENABLED_GUNYAH / ENABLED_KVM / ENABLED_GENIEZONE / ENABLED_HALLA / DISABLED / UNSUPPORTED
  *     判定见 probe_virtualization_internal（只看 /dev 节点）。
  *     is_vm 恒为 0：客户端见到 1 才显示"虚拟机"，见到 0 时虚拟化与 AVF 两行才显示。
+ *
+ * typeCode = 6  设备扩展快照（逐集群 / 逐核心）
+ *     参数：无（掩码写 0x0）。应答为 D/F 行，按集群与逻辑核各发一台设备。
+ *
+ * typeCode = 7  进程页轻量快照
+ *     请求 `REQ <seq> 7 0x0`（掩码字段写 0x0 也可；服务端固定用轻量掩码）。
+ *     应答与 typeCode=1 相同：PKG 头 + P 行，但只含
+ *       name / state / cpu_usage / rss / io_read_bytes / io_write_bytes 六项
+ *     以及 P 行恒带的 pid / start_ticks / uid。进程页不需要 43 列完整属性，
+ *     这一类型避免把用不上的字段也读出来、发回来。
  *
  * 未知 typeCode → status=UNSUPPORTED + I error=unsupported request type N。
  *
@@ -256,6 +266,22 @@
  * 请求不带附加参数：`REQ <seq> 6 0x0`。
  */
 #define TM_REQ_DEVICE_EXTENDED_SNAPSHOT 6
+
+/**
+ * 进程页轻量快照：只采进程页要显示的那几列（名称 / 状态 / CPU / 内存 / 读写字节）。
+ *
+ * 为什么单开一个 typeCode：进程页不需要 43 列完整属性，走 typeCode=1 会把
+ * 大量用不上的字段也读出来、发回来。这里固定一套掩码，请求不带用户可调参数，
+ * 服务端复用 handle_query_process，只是把掩码换掉。
+ *
+ * 请求：`REQ <seq> 7 0x7...`，第四段是固定掩码（客户端也会传，方便排错）。
+ */
+#define TM_REQ_PROCESS_OVERVIEW 7
+
+/** 进程页固定掩码：名称 / 状态 / CPU / 内存 / 读字节 / 写字节。 */
+#define TM_PROCESS_OVERVIEW_MASK \
+    (TM_FIELD_NAME | TM_FIELD_STATE | TM_FIELD_CPU_USAGE | \
+     TM_FIELD_RSS | TM_FIELD_IO_READ_BYTES | TM_FIELD_IO_WRITE_BYTES)
 
 #define TM_DEVICE_CONTEXT_ARGUMENT_MAX 12
 
@@ -803,6 +829,8 @@ typedef struct {
     char ssid[64];
     char freq_mhz[16];
     char link_standard[16];
+    /** `iw dev <if> info` 报出的接口类型：managed / AP / NAN / P2P_* … */
+    char if_type[24];
     bool has_signal;
     double signal_dbm;
 } TmNetLink;

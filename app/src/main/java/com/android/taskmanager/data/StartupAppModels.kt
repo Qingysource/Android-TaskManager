@@ -5,7 +5,7 @@ package com.android.taskmanager.data
  *
  * @param packageName    包名（行身份）
  * @param label          应用显示名
- * @param publisher      安装来源包名（系统不提供统一的"发布者"字段，取不到就空串）
+ * @param publisher      签名证书 Subject 里的 O（组织）；没有 O 用 OU；再没有用 CN；都没有就是 "-"
  * @param enabled        这个包的启动接收器是否至少有一个处于启用状态
  * @param receiverCount  该包声明的 BOOT_COMPLETED / LOCKED_BOOT_COMPLETED 接收器数量
  * @param systemApp      是否系统应用

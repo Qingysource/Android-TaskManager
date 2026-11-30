@@ -48,10 +48,13 @@ import android.net.ConnectivityManager
 import android.net.TrafficStats
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.util.Base64
 import android.os.SystemClock
 import android.os.UserHandle
 import android.os.UserManager
@@ -61,6 +64,7 @@ import android.util.Log
 
 // 内存转储落盘与时间戳：路径是应用私有目录，文件名带 pid 与时间，便于反复转储不互相覆盖
 import java.io.File
+import java.io.FileOutputStream
 
 import java.text.SimpleDateFormat
 
@@ -87,6 +91,7 @@ import com.android.taskmanager.ILinuxDataApi
 import com.android.taskmanager.ISettingsChangeSink
 import com.android.taskmanager.IOverlayApi
 import com.android.taskmanager.IUIServiceApi
+import com.android.taskmanager.IPermissionAutoGrantApi
 import com.android.taskmanager.IUserCredentialApi
 import com.android.taskmanager.LinuxCommand
 import com.android.taskmanager.DetailColumn
@@ -98,8 +103,15 @@ import com.android.taskmanager.ProcessWaitChain
 import com.android.taskmanager.ProcessWaitEntry
 import com.android.taskmanager.DetailTable
 import com.android.taskmanager.MainActivity
+import com.android.taskmanager.SelfProcessIdentity
 import com.android.taskmanager.PermissionRequestResult
+import com.android.taskmanager.UserNotificationTestResult
 import com.android.taskmanager.ProcessRow
+import com.android.taskmanager.data.ProcessKind
+import com.android.taskmanager.data.ProcessOverviewGroup
+import com.android.taskmanager.data.ProcessOverviewProcess
+import com.android.taskmanager.data.ProcessOverviewTable
+import com.android.taskmanager.data.processResourcePercent
 import com.android.taskmanager.AndroidUserSummary
 import com.android.taskmanager.AndroidUsersTable
 import com.android.taskmanager.AndroidUserAction
@@ -143,7 +155,7 @@ import com.android.taskmanager.data.ProcessScope
 import com.android.taskmanager.manager.PageManagers
 
 class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, IOverlayApi,
-    IUserCredentialApi, ILinuxDataApi, IPageSearchApi {
+    IUserCredentialApi, IPermissionAutoGrantApi, ILinuxDataApi, IPageSearchApi {
 
     // ============================================================
     // ① 进程内单例
@@ -242,6 +254,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
          * 立刻重采往往又把那一行读回来，看起来像"没杀掉"（用户实测的 bug）。
          */
         private const val KILL_REFRESH_DELAY_MS = 250L
+
+        /**
+         * 主动退出自身时，关完服务到杀进程之间留的缓冲。
+         *
+         * stopService / finishAndRemoveTask 都是异步的，立刻 kill 可能让任务卡片
+         * 还没来得及移除；250ms 足够主线程把这几步跑完，又不会让用户明显看到停顿。
+         */
+        private const val SELF_EXIT_GRACE_MS = 250L
 
         /** 内存转储落到共享存储的哪个目录（`/storage/emulated/<用户 id>/Download`）。 */
         private const val DUMP_DIRECTORY_NAME = "dump"
@@ -1056,11 +1076,397 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
     // ── 页面数据区 · 进程（ProcessScreen）──────────────────────────
     //   用途：进程列表、CPU / 内存占用、结束进程
-    //   上游：AndroidService.GetDataFromAndroidF()   可见进程（无权限也能读）
-    //         LinuxService.requestPackage(QUERY_PROCESS, mask)  完整进程与线程（需 Root / Shizuku）
-    //         —— 掩码按"页面要哪几列"取并集，见 ⑨ 区
-    //   对外：TODO(预留) IPageDataApi.processes()
-    //   状态：占位，暂无字段
+    //   上游：LinuxService.processOverview()（专用 typeCode=7，按进程页列掩码采集）
+    //         AndroidService.prepareRound() 在本机内存里补包归属 / 优先级 / 发布者
+    //   对外：IPageDataApi.processOverviewTable() / refreshProcessOverviewNow()
+    //
+    //   一帧的组装全部在 [refreshProcessOverview]：快照 -> 行 -> 按包 / 框架 / 内核分类。
+    //   页面不参与分类，只按 groupsOf(kind) 画四段。
+
+    /** 进程页最近一帧；整份替换，不做增量修改。 */
+    @Volatile
+    private var processOverviewFrame: ProcessOverviewTable = ProcessOverviewTable()
+
+    /** 上一帧每个进程的累计读写字节，用来算磁盘速率。 */
+    private val processOverviewPrevDisk = HashMap<String, Long>()
+
+    /** 上一帧每个 uid 的累计网络字节，用来算网络速率。 */
+    private val processOverviewPrevNet = HashMap<Int, Long>()
+
+    /** 上一帧的采样时刻（elapsedRealtime）。 */
+    private var processOverviewPrevAtMs: Long = 0L
+
+    /** 切页时置 true，由采集线程在下一帧开始时清空速率基准（避免主线程改 HashMap）。 */
+    @Volatile
+    private var processOverviewResetBaseline: Boolean = false
+
+    /**
+     * 扩展列的显示值整理：空串、`-`、`—`、`—（暂无数据）`、`N/A` 都按"这一格没有值"处理。
+     *
+     * 后端和 AndroidService 对缺失值的写法不止一种，页面只该看到一个 null，
+     * 再由页面统一画 `—`，避免同一列出现好几种占位符。
+     */
+    private fun processOverviewText(value: String?): String? {
+
+        val text = value?.trim().orEmpty()
+
+        return text.takeIf {
+            it.isNotEmpty() &&
+                it != "-" &&
+                it != "—" &&
+                !it.startsWith("—") &&
+                !it.equals("N/A", ignoreCase = true) &&
+                !it.equals("NOT_AVAILABLE", ignoreCase = true)
+        }
+    }
+
+    override fun processOverviewTable(): ProcessOverviewTable {
+
+        val frame = processOverviewFrame
+
+        // 刷新间隔跟设置页走：0 = 已暂停，页面用空闲间隔读表即可
+        return frame.copy(refreshIntervalMs = pollingIntervalMs)
+    }
+
+    override fun refreshProcessOverviewNow(): Boolean {
+
+        val linux = LinuxService.instanceOrNull() ?: return false
+
+        // 后端还没握手完成时返回 false：页面会继续保持"首帧未采到"，
+        // 下一轮空闲轮询再试，不会把首帧机会白白用掉。
+        if (!linux.isBackendReady) return false
+
+        return launchEngineRefresh()
+    }
+
+    /**
+     * 包级结束：交给 AndroidService 以当前提权身份执行 `am force-stop`。
+     *
+     * 为什么不在进程页直接拼 `kill(pid)`：用户选中一个包时，语义是"结束这个应用"，
+     * 不是"杀掉其中一个进程"。只有 Frame 的 force-stop 能停掉同包全部进程、Service、
+     * Activity，并把包标记为 stopped；单杀 PID 会被系统立刻重新拉起。
+     */
+    override fun forceStopPackage(packageName: String, userId: Int): ProcessActionResult {
+
+        if (packageName.isBlank() || userId < 0) {
+            return ProcessActionResult(false, AppStrings.s(R.string.svc_bad_argument))
+        }
+
+        val android = AndroidService.instanceOrNull()
+            ?: return ProcessActionResult(false, AppStrings.s(R.string.svc_access_denied))
+
+        return android.forceStopPackage(packageName, userId)
+    }
+
+    /**
+     * 采一帧进程页轻量快照并组装四类分组。
+     *
+     * 调用线程：UIService 的 linuxPollExecutor（会遍历 /proc，不能占 UI 线程）。
+     */
+    private fun refreshProcessOverview() {
+
+        val linux = LinuxService.instanceOrNull() ?: return
+
+        // 切页时主线程只置一个标志；真正清基准在采集线程做，避免并发修改 HashMap。
+        if (processOverviewResetBaseline) {
+            processOverviewResetBaseline = false
+            processOverviewPrevAtMs = 0L
+            processOverviewPrevDisk.clear()
+            processOverviewPrevNet.clear()
+        }
+
+        val packet = linux.processOverview(linuxRequestTimeoutMs)
+
+        if (packet?.isOk != true) {
+            if (packet != null) {
+                Log.w(TAG, "进程页快照未采用：${packet.failureReason ?: packet.summary()}")
+            }
+            return
+        }
+
+        val rows = linuxSnapshotToRows(packet)
+        val recordByIdentity = packet.processes.associateBy { identityOfRecord(it) }
+
+        val now = SystemClock.elapsedRealtime()
+        val elapsedMs = if (processOverviewPrevAtMs > 0L) {
+            (now - processOverviewPrevAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+        // 网络：每个 uid 一个累计值，速率只能到应用组这一层，拆不到同包每个进程
+        val networkRates = HashMap<Int, Long?>()
+        val netTotals = HashMap<Int, Long>()
+
+        rows.mapNotNull { it.uid }.distinct().forEach { uid ->
+
+            val total = trafficBytesOfUid(uid)
+
+            if (total == null) {
+                networkRates[uid] = null
+                return@forEach
+            }
+
+            val previous = processOverviewPrevNet[uid]
+
+            networkRates[uid] = when {
+                previous == null || elapsedMs <= 0L -> null
+                total >= previous -> (total - previous) * 1000L / elapsedMs
+                else -> 0L
+            }
+
+            netTotals[uid] = total
+        }
+
+        // 磁盘：每进程累计读写字节差值；首帧没有基准，返回 null。
+        //
+        // 后端若是 shell 身份，/proc/<pid>/io 会被 SELinux 挡住，六个字段里唯独 IO 全空，
+        // 表现就是磁盘列整列「—」。这里只对缺 IO 的行补一次 root 批量读，不每 pid 起 su。
+        val missingIoPids = rows.mapNotNull { row ->
+            val record = recordByIdentity[row.identity()]
+            val read = record?.fieldOf(DetailColumnId.IO_READ_BYTES)?.toLongOrNull()
+            val write = record?.fieldOf(DetailColumnId.IO_WRITE_BYTES)?.toLongOrNull()
+            if (read == null || write == null) row.pid else null
+        }
+
+        val rootIo = if (missingIoPids.isNotEmpty()) {
+            AndroidService.instanceOrNull()?.processIoSnapshot(missingIoPids).orEmpty()
+        } else {
+            emptyMap()
+        }
+
+        val ioCountersOf: (ProcessRow) -> Pair<Long, Long>? = { row ->
+
+            val record = recordByIdentity[row.identity()]
+            val read = record?.fieldOf(DetailColumnId.IO_READ_BYTES)?.toLongOrNull()
+            val write = record?.fieldOf(DetailColumnId.IO_WRITE_BYTES)?.toLongOrNull()
+
+            if (read != null && write != null) read to write else rootIo[row.pid]
+        }
+
+        val diskRates = HashMap<String, Long?>()
+
+        rows.forEach { row ->
+
+            val counters = ioCountersOf(row)
+
+            if (counters == null) {
+                diskRates[row.identity()] = null
+                return@forEach
+            }
+
+            val total = counters.first + counters.second
+            val previous = processOverviewPrevDisk[row.identity()]
+
+            diskRates[row.identity()] = when {
+                previous == null || elapsedMs <= 0L -> null
+                total >= previous -> (total - previous) * 1000L / elapsedMs
+                else -> 0L
+            }
+        }
+
+        // 百分比分母：
+        // - 内存复用性能页最近一帧的「已用内存」，不额外请求设备快照；
+        // - 磁盘取本帧全部进程速率之和，这样同帧各行拼起来就是 100%；
+        // - 网络取本帧全部 UID 速率之和，同样是「占当前全部网络流量」。
+        val systemUsedMemoryBytes = latestSystemUsedMemoryBytes
+
+        val totalDiskBytesPerSecond = sumLongs(diskRates.values.toList())
+
+        val totalNetworkBytesPerSecond = sumLongs(networkRates.values.toList())
+
+        // 组装单进程显示行（网络先留空，只有应用组层面才填）
+        val processes = rows.map { row ->
+
+            val record = recordByIdentity[row.identity()]
+
+            val memoryBytes = record?.fieldOf(DetailColumnId.RSS)?.toLongOrNull()
+            val diskBytes = diskRates[row.identity()]
+
+            ProcessOverviewProcess(
+                pid = row.pid,
+                startTicks = row.startTicks,
+                name = row.name,
+                state = row.values[DetailColumnId.STATE].orEmpty(),
+                cpuPercent = record?.fieldOf(DetailColumnId.CPU_USAGE)?.toDoubleOrNull()?.toFloat(),
+                memoryBytes = memoryBytes,
+                diskBytesPerSecond = diskBytes,
+                networkBytesPerSecond = null,
+                oomScoreAdj = row.values[DetailColumnId.ANDROID_PRIORITY]?.toIntOrNull(),
+                packageName = row.packageName,
+                uid = row.uid,
+                memoryPercent = processResourcePercent(memoryBytes, systemUsedMemoryBytes),
+                diskPercent = processResourcePercent(diskBytes, totalDiskBytesPerSecond),
+                networkPercent = null,
+                publisher = processOverviewText(row.values[DetailColumnId.PUBLISHER]),
+                commandLine = processOverviewText(row.values[DetailColumnId.CMDLINE]),
+                gpuUsage = processOverviewText(row.values[DetailColumnId.GPU_USAGE]),
+                gpuEngine = processOverviewText(row.values[DetailColumnId.GPU_ENGINE]),
+                isolation = processOverviewText(row.values[DetailColumnId.ISOLATION])
+            )
+        }
+
+        val groups = ArrayList<ProcessOverviewGroup>()
+
+        // ① 应用包 / 后台包：同一个包的全部进程放一个组，前台档位决定放哪一段
+        val appRows = rows.filter {
+            it.isAndroidProcess &&
+                it.packageName != null &&
+                (it.uid ?: 0) >= 10000
+        }.groupBy { it.packageName!! }
+
+        appRows.forEach { (pkg, packageRows) ->
+
+            val packageProcesses = packageRows.map { row ->
+                processes.firstOrNull { it.pid == row.pid && it.startTicks == row.startTicks }
+                    ?: return@map null
+            }.filterNotNull()
+
+            if (packageProcesses.isEmpty()) return@forEach
+
+            val foreground = packageProcesses.any { it.oomScoreAdj != null && it.oomScoreAdj <= 200 }
+            val uid = packageRows.firstNotNullOfOrNull { it.uid }
+
+            val totalCpu = sumFloats(packageProcesses.map { it.cpuPercent })
+            val totalMemory = sumLongs(packageProcesses.map { it.memoryBytes })
+            val totalDisk = sumLongs(packageProcesses.map { it.diskBytesPerSecond })
+            val totalNetwork = uid?.let { networkRates[it] }
+
+            groups += ProcessOverviewGroup(
+                // key 不跟前台/后台状态变：同一个包从后台回前台时，展开状态仍然保留
+                key = "pkg:$pkg",
+                kind = if (foreground) ProcessKind.APPLICATION else ProcessKind.BACKGROUND,
+                title = packageRows.first().packageLabel ?: pkg,
+                packageName = pkg,
+                uid = uid,
+                processes = packageProcesses,
+                totalCpuPercent = totalCpu,
+                totalMemoryBytes = totalMemory,
+                totalDiskBytesPerSecond = totalDisk,
+                totalNetworkBytesPerSecond = totalNetwork,
+                totalMemoryPercent = processResourcePercent(totalMemory, systemUsedMemoryBytes),
+                totalDiskPercent = processResourcePercent(totalDisk, totalDiskBytesPerSecond),
+                totalNetworkPercent = processResourcePercent(totalNetwork, totalNetworkBytesPerSecond)
+            )
+        }
+
+        // ② Android 进程：Framework 托管、但不是一个普通应用包（uid < 10000 或拿不到包）
+        rows.filter {
+            it.isAndroidProcess &&
+                !(it.packageName != null && (it.uid ?: 0) >= 10000)
+        }.forEach { row ->
+
+            val process = processes.firstOrNull { it.pid == row.pid && it.startTicks == row.startTicks }
+                ?: return@forEach
+
+            groups += singleProcessGroup(
+                kind = ProcessKind.ANDROID,
+                keyPrefix = "android",
+                process = process,
+                systemUsedMemoryBytes = systemUsedMemoryBytes,
+                totalDiskBytesPerSecond = totalDiskBytesPerSecond
+            )
+        }
+
+        // ③ Linux 进程：不是 Android Framework 托管的，一律放这里（内核线程也在这）
+        rows.filter { !it.isAndroidProcess }.forEach { row ->
+
+            val process = processes.firstOrNull { it.pid == row.pid && it.startTicks == row.startTicks }
+                ?: return@forEach
+
+            groups += singleProcessGroup(
+                kind = ProcessKind.LINUX,
+                keyPrefix = "linux",
+                process = process,
+                systemUsedMemoryBytes = systemUsedMemoryBytes,
+                totalDiskBytesPerSecond = totalDiskBytesPerSecond
+            )
+        }
+
+        // 段内按 CPU 从高到低；同一段内没有 CPU 的排后面
+        val ordered = groups
+            .groupBy { it.kind }
+            .flatMap { (_, list) -> list.sortedByDescending { it.totalCpuPercent ?: -1f } }
+
+        processOverviewFrame = ProcessOverviewTable(
+            groups = ordered,
+            refreshIntervalMs = pollingIntervalMs,
+            sampledAtMs = now,
+            systemUsedMemoryBytes = systemUsedMemoryBytes,
+            totalDiskBytesPerSecond = totalDiskBytesPerSecond,
+            totalNetworkBytesPerSecond = totalNetworkBytesPerSecond
+        )
+
+        // 本帧的累计值留作下一帧基准
+        processOverviewPrevAtMs = now
+
+        if (processOverviewPrevNet.size > 4096) processOverviewPrevNet.clear()
+        processOverviewPrevNet.putAll(netTotals)
+
+        if (processOverviewPrevDisk.size > 8192) processOverviewPrevDisk.clear()
+        rows.forEach { row ->
+            ioCountersOf(row)?.let { (read, write) ->
+                processOverviewPrevDisk[row.identity()] = read + write
+            }
+        }
+    }
+
+    private fun identityOfRecord(record: com.android.taskmanager.data.LinuxProcessRecord): String {
+
+        val startTicks = record.startTicks
+
+        return if (startTicks != null && startTicks >= 0L) {
+            "${record.pid}/$startTicks"
+        } else {
+            "${record.pid}"
+        }
+    }
+
+    private fun singleProcessGroup(
+        kind: ProcessKind,
+        keyPrefix: String,
+        process: ProcessOverviewProcess,
+        systemUsedMemoryBytes: Long?,
+        totalDiskBytesPerSecond: Long?
+    ): ProcessOverviewGroup = ProcessOverviewGroup(
+        key = "$keyPrefix:${process.pid}/${process.startTicks}",
+        kind = kind,
+        title = process.name,
+        packageName = process.packageName,
+        uid = process.uid,
+        processes = listOf(process),
+        totalCpuPercent = process.cpuPercent,
+        totalMemoryBytes = process.memoryBytes,
+        totalDiskBytesPerSecond = process.diskBytesPerSecond,
+        totalNetworkBytesPerSecond = null,
+        totalMemoryPercent = processResourcePercent(process.memoryBytes, systemUsedMemoryBytes),
+        totalDiskPercent = processResourcePercent(process.diskBytesPerSecond, totalDiskBytesPerSecond),
+        totalNetworkPercent = null
+    )
+
+    private fun sumLongs(values: List<Long?>): Long? =
+        if (values.all { it == null }) null else values.filterNotNull().sum()
+
+    private fun sumFloats(values: List<Float?>): Float? =
+        if (values.all { it == null }) null else values.filterNotNull().sum()
+
+    private fun sumDoubles(values: List<Double?>): Double? =
+        if (values.all { it == null }) null else values.filterNotNull().sum()
+
+    /** UID 累计收发字节；-1 / 读不到返回 null，绝不当作 0。 */
+    private fun trafficBytesOfUid(uid: Int): Long? {
+
+        if (uid <= 0) return null
+
+        val rx = runCatching { TrafficStats.getUidRxBytes(uid) }.getOrNull() ?: return null
+        val tx = runCatching { TrafficStats.getUidTxBytes(uid) }.getOrNull() ?: return null
+
+        if (rx == TrafficStats.UNSUPPORTED.toLong() || tx == TrafficStats.UNSUPPORTED.toLong()) {
+            return null
+        }
+
+        return rx + tx
+    }
 
     // ── 页面数据区 · 性能（PerformanceScreen）──────────────────────
     //   用途：CPU 页的利用率、当前/基准频率、进程/线程/文件描述符数、开机时长、
@@ -1089,6 +1495,26 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private val performanceFrameListeners =
         java.util.concurrent.CopyOnWriteArrayList<(PerformanceSnapshot, Long) -> Unit>()
+
+    /**
+     * 性能页最近一帧里的「系统已用内存」，供进程页计算内存百分比。
+     *
+     * 只读性能页自己请求回来的数据：进程页不额外请求设备快照，也不改性能采样节拍。
+     * 只记住非空值，性能帧偶发缺字段时不会把上一帧的有效总量冲成 null；
+     * 性能统计暂停 / 还没出第一帧时仍是 null，进程页照实给出 null 百分比，
+     * 不拿 0 或估算值冒充。
+     */
+    @Volatile
+    private var latestSystemUsedMemoryBytes: Long? = null
+
+    /**
+     * 性能页最近一帧里的「设备内存上限」，也就是用户页内存占比的分母。
+     *
+     * 不用标称容量（12 GB 手机实际可用通常只有 11 GB 左右），直接取性能页
+     * `MemorySnapshot.totalBytes`；同样只认非空值。
+     */
+    @Volatile
+    private var latestSystemTotalMemoryBytes: Long? = null
 
     /** 订阅性能帧（管理器在 attach 时调用；同一引用重复订阅只会被记一次）。 */
     fun addPerformanceFrameListener(listener: (PerformanceSnapshot, Long) -> Unit) {
@@ -1865,7 +2291,15 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (next == activePageName) return
 
+        val previousPage = activePageName
+
         activePageName = next
+
+        // 进程页的磁盘 / 网络速率是"相邻两帧差值"：切走再回来时旧基准已经过了很久，
+        // 继续拿它算会把半小时的流量摊到一帧上。进出这一页都清空基准，回来第一帧显示 —。
+        if (previousPage == SettingsCatalog.PAGE_PROCESSES || next == SettingsCatalog.PAGE_PROCESSES) {
+            processOverviewResetBaseline = true
+        }
 
         // 手动模式（忽略实时更新速度）下不登记需求：这一页的采集由「刷新」按钮单独发起，
         // 进了全局并集只会让别的页刷新时顺手把它那几列也采一遍。
@@ -1983,9 +2417,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     private val engineRefreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** 把一次刷新派给采集线程；重入直接丢弃。 */
-    private fun launchEngineRefresh() {
+    private fun launchEngineRefresh(): Boolean {
 
-        if (!engineRefreshRunning.compareAndSet(false, true)) return
+        if (!engineRefreshRunning.compareAndSet(false, true)) return false
 
         linuxPollExecutor.execute {
             try {
@@ -1995,6 +2429,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 engineRefreshRunning.set(false)
             }
         }
+
+        return true
     }
 
     /**
@@ -2015,6 +2451,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         // ② 前台页的界面内容：后台/未显示时一概不碰
         if (!isUiRefreshAllowed()) return
+
+        // 进程页有自己的一条轻量通道：它不参与详细信息页的 43 列需求并集，
+        // 固定六列的 typeCode=7 快照只在这里采。
+        if (effectiveActivePage() == SettingsCatalog.PAGE_PROCESSES) {
+            refreshProcessOverview()
+            return
+        }
 
         if (effectiveActivePage() != PAGE_DETAIL) return
 
@@ -2136,6 +2579,16 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 不依赖跨进程的时钟，也不受一次往返耗时的抖动影响。
         // CPU 与内存两条曲线拿到的是同一个时刻，横轴天然对齐。
         val sampleAt = SystemClock.elapsedRealtime()
+
+        // 进程页百分比要用的「系统已用内存」直接复用这一帧；不在这里额外读 /proc/meminfo。
+        merged.memory?.usedBytes?.takeIf { it > 0L }?.let {
+            latestSystemUsedMemoryBytes = it
+        }
+
+        // 用户页内存占比的分母：设备实际内存上限，同样复用性能页这一帧。
+        merged.memory?.totalBytes?.takeIf { it > 0L }?.let {
+            latestSystemTotalMemoryBytes = it
+        }
 
         // 交给订阅者（性能页管理器）：入历史、写页面状态都是页面私有的事，
         // 本服务到此为止，不再持有任何"图表要画什么"的数据。
@@ -2316,6 +2769,136 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     override fun applyTheme(theme: String) {
         ThemeState.mode.value = normalizeThemeMode(theme)
+    }
+
+    // ---------- IPermissionAutoGrantApi：设置页特殊权限的静默授权 ----------
+    //
+    // 只做"能拿到就省一次弹窗"的便捷通道：当前凭据是 Shell(adb) / root 时才执行，
+    // 普通权限、通道不可用、命令被拒都返回 false，由设置页回到原有的系统页流程。
+    // 这里不把错误抛给界面，也不在 Shell 失败后改走 root —— 凭据选择必须被遵守。
+
+    /**
+     * 尝试静默授予悬浮窗权限。
+     *
+     * `appops set` 是 Android 自己的权限开关接口，Shell / root 都有权限改；
+     * 命令成功后必须再用 Settings.canDrawOverlays 复核，不能只信退出码。
+     */
+    override fun tryAutoGrantOverlayPermission(onResult: (Boolean) -> Unit) {
+        val userId = android.os.Process.myUid() / 100000
+
+        runAutoGrantAttempt(
+            label = "悬浮窗权限",
+            check = { Settings.canDrawOverlays(this) },
+            command = {
+                listOf(
+                    "cmd", "appops", "set",
+                    "--user", userId.toString(),
+                    packageName,
+                    "SYSTEM_ALERT_WINDOW",
+                    "allow"
+                )
+            },
+            onResult = onResult
+        )
+    }
+
+    /**
+     * 尝试静默启用本应用的无障碍服务。
+     *
+     * 不能直接覆盖 `enabled_accessibility_services`：那是全系统的服务清单，
+     * 覆盖会把用户已启用的其他无障碍服务一起关掉。脚本先读旧值、去重追加、再写回，
+     * 最后打开无障碍总开关，并以 A11yTopWindow.isEnabled 复核。
+     */
+    override fun tryAutoGrantAccessibility(onResult: (Boolean) -> Unit) {
+        val component = A11yTopWindow.componentName(this)
+        val userId = android.os.Process.myUid() / 100000
+
+        val script = """
+            component="$component"
+            current=${'$'}(settings --user $userId get secure enabled_accessibility_services)
+            if [ "${'$'}current" = "null" ]; then current=""; fi
+            case ":${'$'}current:" in
+              *":$component:"*) ;;
+              *) if [ -z "${'$'}current" ]; then current="$component"; else current="${'$'}current:$component"; fi ;;
+            esac
+            settings --user $userId put secure enabled_accessibility_services "${'$'}current"
+            settings --user $userId put secure accessibility_enabled 1
+        """.trimIndent()
+
+        runAutoGrantAttempt(
+            label = "无障碍服务",
+            check = { A11yTopWindow.isEnabled(this) },
+            command = { listOf("sh", "-c", script) },
+            onResult = onResult
+        )
+    }
+
+    /**
+     * 自动授权的公共执行器。
+     *
+     * 线程：runPrivilegedCommand 会阻塞等进程，不能放在主线程；结果统一回主线程。
+     * 校验：命令退出码为 0 也不代表系统真的放行（部分 ROM 会静默拒绝），
+     * 所以命令跑完后继续用真实权限判据复核几次，避免"看着成功、其实没权限"。
+     */
+    private fun runAutoGrantAttempt(
+        label: String,
+        check: () -> Boolean,
+        command: () -> List<String>,
+        onResult: (Boolean) -> Unit
+    ) {
+        if (credentialIdentity == SettingsCatalog.CREDENTIAL_NORMAL) {
+            Log.i(USER_ACTION_TAG, "自动授予$label：当前凭据为普通权限，直接回退原流程")
+
+            mainHandler.post { onResult(false) }
+
+            return
+        }
+
+        val worker = Thread {
+            val result = try {
+                runPrivilegedCommand(command(), 8L)
+            } catch (error: Throwable) {
+                Log.i(
+                    USER_ACTION_TAG,
+                    "自动授予${label}异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+                )
+
+                null
+            }
+
+            if (result != null && !result.ok) {
+                Log.i(
+                    USER_ACTION_TAG,
+                    "自动授予${label}命令未成功：${result.reason.take(200)}"
+                )
+            }
+
+            var granted = runCatching { check() }.getOrDefault(false)
+
+            // 只有命令确实跑成功过，才值得等系统侧生效；通道不可用 / 命令被拒就不空等。
+            val canWaitForPropagation = result?.ok == true
+            var attempt = 0
+
+            while (!granted && canWaitForPropagation && attempt < 8) {
+                try {
+                    Thread.sleep(100L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+
+                granted = runCatching { check() }.getOrDefault(false)
+
+                attempt++
+            }
+
+            Log.i(USER_ACTION_TAG, "自动授予${label}结果：$granted")
+
+            mainHandler.post { onResult(granted) }
+        }
+
+        worker.name = "tm-auto-grant-$label"
+        worker.isDaemon = true
+        worker.start()
     }
 
     // ---------- IUserCredentialApi：用户凭据（身份 + 两条提权通道） ----------
@@ -2761,7 +3344,15 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 只做转换、不写表：什么时候把快照铺进表由调用方决定（调试页按钮 / 页面刷新），
      * 免得自动覆盖掉用户手动加入的 Test0 ~ Test10 测试行。
      */
-    fun linuxSnapshotToRows(packet: LinuxPacket): List<ProcessRow> {
+    fun linuxSnapshotToRows(packet: LinuxPacket, onlyPid: Int? = null): List<ProcessRow> {
+
+        // 单行查询只处理目标进程：属性页不需要把整机几百行都做一遍 Android 侧
+        // 包名 / 优先级补充，避免为此再跑一次全量 prepareRound（其中可能触发 dumpsys）。
+        val records = if (onlyPid == null) {
+            packet.processes
+        } else {
+            packet.processes.filter { it.pid == onlyPid }
+        }
 
         // Android 侧字段：一轮一次判"哪些 pid 是 Android 框架进程"，之后只对这批进程取字段。
         // 判定与取数都在 AndroidService 里（shell 身份跑一次命令 + 内存查表），
@@ -2773,12 +3364,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val androidPids: Set<Int> = if (android != null) {
 
-            android.prepareRound(packet.processes.map { processKeyOf(it) })
+            android.prepareRound(records.map { processKeyOf(it) })
         } else {
             emptySet()
         }
 
-        return packet.processes.map { record ->
+        return records.map { record ->
 
             val values = LinkedHashMap<String, String>(detailColumns.size)
 
@@ -2796,10 +3387,21 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             // 行所属应用的包名（原始值）：Android 进程才有，给图标槽 / 搜索用
             var packageName: String? = null
 
+            // 应用名：description 格拿到的可读名字，进程页按包聚合时当标题用
+            var packageLabel: String? = null
+
+            // 这一行是不是 Android Framework 托管进程：进程页据此分四类
+            var androidProcess = false
+
             when {
                 // Android 框架进程：补齐五格
                 android != null && record.pid in androidPids -> {
+                    androidProcess = true
                     packageName = enrichWithAndroid(values, record, android)
+
+                    packageLabel = values[DetailColumnId.DESCRIPTION]
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && it != packageName && it != "—" }
                 }
 
                 // uid 取到了、包表也完整、但不在表里 = Linux 原生应用，这五格本来就没有
@@ -2820,7 +3422,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 // 启动时刻：-1 = 后端没给这个字段（不能拿 0 顶替，0 是合法值：init 的 starttime 就是 0）
                 startTicks = record.startTicks ?: -1L,
                 packageName = packageName,
-                uid = record.uid
+                uid = record.uid,
+                packageLabel = packageLabel,
+                isAndroidProcess = androidProcess
             )
         }
     }
@@ -2898,6 +3502,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
         supplement.targetSdk?.let { values[DetailColumnId.TARGET_SDK] = it.toString() }
         supplement.description?.let { values[DetailColumnId.DESCRIPTION] = it }
+        supplement.publisher?.let { values[DetailColumnId.PUBLISHER] = it }
         supplement.androidPriority?.let { values[DetailColumnId.ANDROID_PRIORITY] = it.toString() }
         // AndroidService 回的是协议码（ISOLATED / NOT_ISOLATED），落地成界面写法：
         // 只给已隔离的行写 AndroidContainer，其余留空。
@@ -2943,11 +3548,26 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val timeout = if (timeoutMs > 0L) timeoutMs else linuxRequestTimeoutMs
 
+        val targetIsLinuxBackend =
+            command == LinuxCommand.PROCESS_TERMINATE && linux.isBackendProcess(pid)
+
         val packet = when (command) {
             LinuxCommand.PROCESS_TERMINATE -> linux.killProcess(pid, startTicks, timeout)
             LinuxCommand.REINIT -> linux.reinitialize(timeout)
             LinuxCommand.DUMP_STATE -> linux.dumpState(timeout)
             LinuxCommand.SHUTDOWN -> linux.requestShutdown(timeout)
+        }
+
+        if (targetIsLinuxBackend) {
+            return handleBackendKillResult(linux, packet).ok
+        }
+
+        // 调试页也会直接下发 PROCESS_TERMINATE；同样不能漏掉“结束自己”的兜底。
+        if (command == LinuxCommand.PROCESS_TERMINATE &&
+            shouldExitSelfAfterShellKill(linux, pid, startTicks, packet)
+        ) {
+            requestSelfShutdownAfterShellKill()
+            return true
         }
 
         return packet != null && (packet.isOk || packet.isAccepted)
@@ -3759,11 +4379,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 这一页要不要显示搜索框。
      *
      * 只对真正有行、且页面自己做了过滤的列表开放：
-     * 应用历史 / 启动应用 / 用户 / 详细信息 / 服务。性能页是曲线，
-     * 进程页还没有列表，设置页与调试页不是可搜的进程数据，都不显示搜索框。
+     * 应用历史 / 启动应用 / 用户 / 详细信息 / 服务 / 进程。性能页是曲线，
+     * 设置页与调试页不是可搜的进程数据，都不显示搜索框。
      */
     override fun pageSupportsSearch(page: String): Boolean =
-        page == PageSearchKeys.APP_HISTORY ||
+        page == PageSearchKeys.PROCESSES ||
+            page == PageSearchKeys.APP_HISTORY ||
             page == PageSearchKeys.STARTUP ||
             page == PageSearchKeys.USERS ||
             page == PageSearchKeys.DETAILS ||
@@ -3786,6 +4407,135 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 重复点/连续失败时不叠加：先撤掉上一次还没跑的，再排一个新的。
      */
     private val killRefreshRunnable = Runnable { requestDetailRefreshOnce() }
+
+    /** 「结束的是自己」只允许走一次，后面再有点击也不能重复关服务 / 杀进程。 */
+    @Volatile
+    private var selfShutdownStarted = false
+
+    /**
+     * 结束目标是自己家的 Linux 后端时，不退出整个应用。
+     *
+     * 先看 kill 是否已经把后端打死；没死成就发 SHUTDOWN 控制包，让后端按协议
+     * 自己收循环退出。这样服务和主进程各归各：服务可以被单独结束，主进程不受影响。
+     */
+    private fun handleBackendKillResult(
+        linux: LinuxService,
+        killPacket: LinuxPacket?
+    ): ProcessActionResult {
+
+        // kill 已经成功：目标后端已经没了，不需要再发命令。
+        if (killPacket?.isOk == true) {
+
+            scheduleDetailRefreshAfterKill()
+
+            return ProcessActionResult(true, "", LinuxPacketStatus.OK)
+        }
+
+        val shutdownPacket = if (linux.isBackendRunning) {
+            linux.requestShutdown(linuxRequestTimeoutMs)
+        } else {
+            null
+        }
+
+        val stopped = !linux.isBackendRunning ||
+            shutdownPacket?.isOk == true ||
+            shutdownPacket?.isAccepted == true
+
+        scheduleDetailRefreshAfterKill()
+
+        return if (stopped) {
+
+            Log.i(TAG, "Linux 后端已被单独结束，主进程继续运行")
+
+            ProcessActionResult(true, "", LinuxPacketStatus.OK)
+        } else {
+
+            Log.w(TAG, "Linux 后端 kill 失败，SHUTDOWN 也没拿到有效回执")
+
+            ProcessActionResult(
+                false,
+                AppStrings.s(R.string.svc_linux_no_reply),
+                LinuxPacketStatus.INTERNAL
+            )
+        }
+    }
+
+    /**
+     * shell 权限杀自身失败后的兜底判定。
+     *
+     * 调用前已经先把「Linux 后端服务」分流出去（见 [handleBackendKillResult]）；
+     * 走到这里的自己只可能是任务管理器主进程，绝不会拿服务 PID 误触发整应用退出。
+     *
+     * 只认三件事同时成立：
+     * 1. 结束目标就是本应用主进程（PID + 启动时刻双确认）；
+     * 2. Linux 后端不是应用自身 UID（shell 2000 / root 0，才存在"没权限杀应用 UID"）；
+     * 3. shell 的 kill 没有成功（null 没回执、EPERM、ACCEPTED 都算没成功）。
+     *
+     * 为什么必须等 kill 真的失败：如果后端是 root 或应用自身 UID，kill 会直接生效，
+     * 进程在收到信号时就没了，根本走不到这里；不能提前抢着退出。
+     */
+    private fun shouldExitSelfAfterShellKill(
+        linux: LinuxService,
+        pid: Int,
+        startTicks: Long,
+        packet: LinuxPacket?
+    ): Boolean {
+
+        if (!SelfProcessIdentity.isSelf(pid, startTicks)) return false
+        if (!linux.isShellBackend) return false
+
+        return packet?.isOk != true
+    }
+
+    /**
+     * 主动退出自身：先停上游与前台服务，再结束界面任务，最后杀本进程。
+     *
+     * 为什么不在 kill 失败的当口直接 kill 自己：
+     * - Linux 后端还挂在 shell / root 进程上，先 stopBackend 才不会留下孤儿；
+     * - UIService 是 START_STICKY，先 stopSelf 明确告诉系统"不要重建"，
+     *   否则杀掉进程后系统可能把服务重新拉起来；
+     * - 界面任务用 finishAndRemoveTask 移出最近任务，避免留一张空卡片。
+     */
+    private fun requestSelfShutdownAfterShellKill() {
+
+        if (selfShutdownStarted) return
+        selfShutdownStarted = true
+
+        Log.w(
+            TAG,
+            "shell 无法结束自身 pid=${SelfProcessIdentity.pid}，" +
+                "改为关闭服务后主动退出"
+        )
+
+        mainHandler.post {
+
+            pollingIntervalMs = 0L
+
+            runCatching { stopPermissionWatchdog() }
+            runCatching { hideOverlay() }
+
+            // 先把 ELF 后端收掉，再停两个上游 Service；UIService 自己最后 stopSelf。
+            runCatching { LinuxService.instanceOrNull()?.stopBackend() }
+            runCatching { stopUpstreamServices() }
+
+            // stopUpstreamServices 有条"还没起过就跳过"的短路；退出自身时不管标志位，
+            // 再显式 stop 一次，保证不会因为状态不同步留下上游服务。
+            runCatching { stopService(Intent(this, AndroidService::class.java)) }
+            runCatching { stopService(Intent(this, LinuxService::class.java)) }
+
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
+
+            // 服务都停了再结束界面任务，最后杀进程：
+            // 顺序反了会留下一个空白任务卡片。
+            runCatching { MainActivity.finishForAppShutdown() }
+
+            mainHandler.postDelayed({
+                Log.w(TAG, "主动退出自身进程 pid=${android.os.Process.myPid()}")
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, SELF_EXIT_GRACE_MS)
+        }
+    }
 
     /** 排一次"1 秒后重采"（Runnable 复用同一个字段，避免排队堆积）。 */
     private fun scheduleDetailRefreshAfterKill() {
@@ -3823,7 +4573,23 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             return ProcessActionResult(false, AppStrings.s(R.string.svc_linux_not_ready), LinuxPacketStatus.UNSUPPORTED)
         }
 
+        // 必须在 kill 之前记下来：如果 kill 真把后端打死了，
+        // isBackendRunning 会变 false，之后再判断就认不出“刚才杀的是服务”。
+        val targetIsLinuxBackend = linux.isBackendProcess(pid)
+
         val packet = linux.killProcess(pid, startTicks, linuxRequestTimeoutMs)
+
+        // 目标是自己家的 Linux 后端：不退出应用，改发 SHUTDOWN 让它自己收循环。
+        if (targetIsLinuxBackend) {
+            return handleBackendKillResult(linux, packet)
+        }
+
+        // shell 使命中自身时会被 EPERM 拒绝：这时不再报“结束失败”，
+        // 改成关服务后主动退出自己（目标确实被结束了，只是换了个执行者）。
+        if (shouldExitSelfAfterShellKill(linux, pid, startTicks, packet)) {
+            requestSelfShutdownAfterShellKill()
+            return ProcessActionResult(true, "", LinuxPacketStatus.OK)
+        }
 
         if (packet == null) {
 
@@ -3894,8 +4660,22 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val linux = LinuxService.instanceOrNull()
             ?: return ProcessActionResult(false, AppStrings.s(R.string.svc_linux_not_ready), LinuxPacketStatus.UNSUPPORTED)
 
+        val targetIsLinuxBackend = linux.isBackendProcess(pid)
+
         val packet = linux.killProcessTree(pid, startTicks, linuxRequestTimeoutMs)
-            ?: return ProcessActionResult(false, AppStrings.s(R.string.svc_linux_no_reply), LinuxPacketStatus.INTERNAL)
+
+        if (targetIsLinuxBackend) {
+            return handleBackendKillResult(linux, packet)
+        }
+
+        if (shouldExitSelfAfterShellKill(linux, pid, startTicks, packet)) {
+            requestSelfShutdownAfterShellKill()
+            return ProcessActionResult(true, "", LinuxPacketStatus.OK)
+        }
+
+        if (packet == null) {
+            return ProcessActionResult(false, AppStrings.s(R.string.svc_linux_no_reply), LinuxPacketStatus.INTERNAL)
+        }
 
         scheduleDetailRefreshAfterKill()
 
@@ -3996,8 +4776,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 单独为一行进程查一次全字段（属性页专用）。
      *
      * 直接复用标准快照流程：掩码传 [LinuxField.ALL]，让后端把 43 列全采一遍，
-     * 再走 [linuxSnapshotToRows] 照常合成 Android 侧字段（包名 / 目标 SDK / 分档 / 隔离），
-     * 最后只从结果里挑出目标那一行 —— 不把整表铺进 UI，页面只多一次后台查询。
+     * 再走 [linuxSnapshotToRows] 只合成目标那一行（不再为整机几百行做 Android 侧
+     * 包名 / 优先级补充），最后只从结果里挑出目标那一行 —— 不把整表铺进 UI。
      *
      * 代价是这一轮会把整机 /proc 扫一遍（几百行，毫秒级），换来的是：
      * 即使用户在「选择列」里把某列关掉，属性页照样有值。
@@ -4010,7 +4790,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (!packet.isOk) return null
 
-        val rows = linuxSnapshotToRows(packet)
+        val rows = linuxSnapshotToRows(packet, onlyPid = pid)
 
         // 身份：pid + 启动时刻；启动时刻未知（< 0）时才只比 pid
         return rows.firstOrNull { row ->
@@ -4261,6 +5041,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 memoryBytes = memory,
                 diskBytesPerSecond = disk,
                 networkBytesPerSecond = if (net != null) net else null,
+                gpuPercent = sumDoubles(processes.map { it.gpuPercent }),
                 processes = processes.sortedWith(
                     compareBy<UserProcessRow> { it.name.lowercase() }
                         .thenBy { it.pid }
@@ -4293,6 +5074,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 .mapNotNull { it.networkBytesPerSecond }
                 .takeIf { it.isNotEmpty() }
                 ?.sum(),
+            totalGpuPercent = sumDoubles(groups.map { it.gpuPercent }),
+            memoryCapacityBytes = latestSystemTotalMemoryBytes,
             refreshIntervalMs = pollIntervalMs(settingsSnapshot.updateSpeed)
         )
     }
@@ -4397,6 +5180,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 memoryBytes = memory,
                 diskBytesPerSecond = disk,
                 networkBytesPerSecond = net,
+                gpuPercent = sumDoubles(groups.map { it.gpuPercent }),
                 groups = groups,
                 status = status,
                 running = true
@@ -4417,6 +5201,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 .mapNotNull { it.networkBytesPerSecond }
                 .takeIf { it.isNotEmpty() }
                 ?.sum(),
+            totalGpuPercent = sumDoubles(users.map { it.gpuPercent }),
+            memoryCapacityBytes = linux.memoryCapacityBytes,
             refreshIntervalMs = linux.refreshIntervalMs
         )
     }
@@ -4850,6 +5636,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             )
         }
 
+        // 严格遵守设置页选中的权限凭据：普通权限不去偷试 root/Shizuku。
+        if (credentialIdentity == SettingsCatalog.CREDENTIAL_NORMAL) {
+            return ProcessActionResult(
+                ok = false,
+                reason = AppStrings.s(R.string.users_action_normal_identity)
+            )
+        }
+
         // 这里**不再**反射 ActivityManager.switchUser / stopUser / startUserInBackground。
         // UIService 无论用户选了什么身份，进程本身仍是普通应用 uid（本机 10423）；
         // Binder.getCallingUid() 看到的也是它，所以直调隐藏 API 只会拿到 SecurityException。
@@ -4878,14 +5672,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /**
-     * 用 Shell(adb) / root 身份执行用户切换。
+     * 用当前权限凭据（Shell(adb) 或 root）执行用户切换，不在两者之间回退。
      *
      * 为什么必须走 `am` / `cmd activity` 而不是再反射：`switchUser` / `stopUser` /
      * `startUserInBackground` 在 ActivityManagerService 里统一检查
      * `INTERACT_ACROSS_USERS_FULL`，普通应用拿不到；而 `com.android.shell` 在本机已被授予
      * `INTERACT_ACROSS_USERS_FULL` 和 `CREATE_USERS`，所以由 shell 身份启动的命令才能过权限检查。
      *
-     * @return null = 两条提权通道都不可用；非 null = 命令已执行（可能成功或失败）
+     * @return null = 当前凭据没有可用通道（普通权限 / 通道启动失败）；非 null = 命令已执行
      */
     private fun runAndroidUserActionPrivileged(
         action: AndroidUserAction,
@@ -5007,67 +5801,50 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
     private data class PrivilegedCommandResult(
         val ok: Boolean,
-        val reason: String = ""
+        val reason: String = "",
+        val output: String = ""
     )
 
     /**
-     * 跑一条提权命令：按用户当前身份决定先试 root 还是 Shizuku(shell)，一条失败再换另一条。
+     * 跑一条提权命令，只使用设置页当前选中的权限凭据，不做任何跨通道回退。
      *
+     * 普通权限直接拒绝；Shell(adb) 只走 Shizuku shell；root 只走 RootManager 的长驻 shell。
      * root 不再用 `new ProcessBuilder("su","-c",...)` 起一次性进程：那会让 Magisk 每条命令
-     * 都当成新进程再弹一次授权框。这里改成复用 RootManager 的长驻 root shell。
+     * 都当成新进程再弹一次授权框。
      */
     private fun runPrivilegedCommand(
         command: List<String>,
         timeoutSeconds: Long
     ): PrivilegedCommandResult? {
 
-        val preferRoot = credentialIdentity == SettingsCatalog.CREDENTIAL_ROOT
+        return when (credentialIdentity) {
 
-        val channels = if (preferRoot) {
-            listOf("root", "shizuku")
-        } else {
-            listOf("shizuku", "root")
-        }
+            SettingsCatalog.CREDENTIAL_ROOT -> runRootPrivilegedCommand(command, timeoutSeconds)
 
-        var anyChannelStarted = false
-        var firstFailure: PrivilegedCommandResult? = null
+            SettingsCatalog.CREDENTIAL_SHELL -> runShizukuPrivilegedCommand(command, timeoutSeconds)
 
-        for (channel in channels) {
-
-            val result = if (channel == "root") {
-                runRootPrivilegedCommand(command, timeoutSeconds)
-            } else {
-                runShizukuPrivilegedCommand(command, timeoutSeconds)
+            else -> {
+                Log.i(USER_ACTION_TAG, "当前凭据为普通权限，拒绝提权命令：${command.joinToString(" ")}")
+                null
             }
-
-            if (result == null) {
-                Log.i(
-                    USER_ACTION_TAG,
-                    "通道 $channel 不可用，跳过：${command.joinToString(" ")}"
-                )
-                continue
-            }
-
-            anyChannelStarted = true
-
-            Log.i(
-                USER_ACTION_TAG,
-                "通道 $channel 执行 ${command.joinToString(" ")} -> ok=${result.ok} " +
-                    "reason=${result.reason}"
-            )
-
-            if (result.ok) return result
-
-            if (firstFailure == null) firstFailure = result
         }
-
-        return if (anyChannelStarted) firstFailure else null
     }
 
     private fun runShizukuPrivilegedCommand(
         command: List<String>,
         timeoutSeconds: Long
-    ): PrivilegedCommandResult? {
+    ): PrivilegedCommandResult {
+
+        // 选了 Shell(adb) 就只能是 uid 2000；Shizuku 若跑在 root 模式下不能冒充 Shell。
+        if (!ShizukuManager.isShell()) {
+
+            Log.i(USER_ACTION_TAG, "当前凭据为 Shell(adb)，但 Shizuku 不是 Shell 身份")
+
+            return PrivilegedCommandResult(
+                ok = false,
+                reason = AppStrings.s(R.string.users_action_shell_identity_missing)
+            )
+        }
 
         val process = try {
 
@@ -5080,8 +5857,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 "Shizuku 起进程异常：${error.javaClass.simpleName} ${error.message ?: ""}"
             )
 
-            null
-        } ?: return null
+            return PrivilegedCommandResult(
+                ok = false,
+                reason = "Shell(adb) 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        } ?: return PrivilegedCommandResult(
+            ok = false,
+            reason = AppStrings.s(R.string.users_action_shell_unavailable)
+        )
 
         return awaitPrivilegedCommand(process, timeoutSeconds)
     }
@@ -5089,7 +5872,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     private fun runRootPrivilegedCommand(
         command: List<String>,
         timeoutSeconds: Long
-    ): PrivilegedCommandResult? {
+    ): PrivilegedCommandResult {
 
         val result = try {
 
@@ -5102,15 +5885,22 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 "root 长驻 shell 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
             )
 
-            null
-        } ?: return null
+            return PrivilegedCommandResult(
+                ok = false,
+                reason = "root 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        } ?: return PrivilegedCommandResult(
+            ok = false,
+            reason = AppStrings.s(R.string.users_action_root_unavailable)
+        )
 
         val output = result.output
 
         if (result.exitCode != 0) {
             return PrivilegedCommandResult(
                 ok = false,
-                reason = output.ifBlank { "exit ${result.exitCode}" }
+                reason = output.ifBlank { "exit ${result.exitCode}" },
+                output = output
             )
         }
 
@@ -5120,9 +5910,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             output.contains("Permission Denial", ignoreCase = true)
 
         return if (looksLikeError) {
-            PrivilegedCommandResult(ok = false, reason = output)
+            PrivilegedCommandResult(ok = false, reason = output, output = output)
         } else {
-            PrivilegedCommandResult(ok = true)
+            PrivilegedCommandResult(ok = true, output = output)
         }
     }
 
@@ -5173,7 +5963,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         if (exit != 0) {
             return PrivilegedCommandResult(
                 ok = false,
-                reason = output.ifBlank { "exit $exit" }
+                reason = output.ifBlank { "exit $exit" },
+                output = output
             )
         }
 
@@ -5183,9 +5974,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             output.contains("Permission Denial", ignoreCase = true)
 
         return if (looksLikeError) {
-            PrivilegedCommandResult(ok = false, reason = output)
+            PrivilegedCommandResult(ok = false, reason = output, output = output)
         } else {
-            PrivilegedCommandResult(ok = true)
+            PrivilegedCommandResult(ok = true, output = output)
         }
     }
 
@@ -5532,6 +6323,442 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         return true
+    }
+
+    /**
+     * [调试页专用] 以 root 身份调用 NMS 的 enqueueNotificationWithTag。
+     *
+     * 关键点：
+     * - Notification 必须在应用进程里构造：Android 15 的构造函数 / writeToParcel
+     *   会读 DeviceConfig，而 root 的 app_process 没有 Application，直接构造会抛 RuntimeException。
+     * - 应用进程只负责生成 Notification 的 Parcel 字节；真正 transact 的是 assets 里的
+     *   notification_bridge.dex（root app_process），这样 Binder 调用者 UID 才是 0。
+     * - userId 是目标 Android 用户，不是 Binder 调用者 UID；pkg=android 时归属 UID 仍是 1000。
+     */
+    override fun sendTestNotification(
+        sourcePackage: String,
+        title: String,
+        content: String,
+        userId: Int,
+        channelId: String
+    ): UserNotificationTestResult {
+
+        val pkg = sourcePackage.trim()
+        if (pkg.isEmpty()) {
+            return UserNotificationTestResult(false, "来源包名为空")
+        }
+        if (!pkg.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*"))) {
+            return UserNotificationTestResult(false, "来源包名格式不合法：$pkg")
+        }
+        if (userId < 0) {
+            return UserNotificationTestResult(false, "目标用户 ID 无效：$userId")
+        }
+
+        // 普通权限不能冒充 SystemUI / android 向 NMS 投递通知。
+        if (credentialIdentity == SettingsCatalog.CREDENTIAL_NORMAL) {
+            return UserNotificationTestResult(
+                false,
+                "当前权限凭据为“普通权限”，无法发送系统界面通知。\n" +
+                    "请先在“设置 → 权限凭据”切换到 Shell(adb)，或切换到 root。"
+            )
+        }
+
+        val tag = "task_manager_message"
+        val notificationId = 2026
+        val channel = channelId.trim().ifEmpty {
+            // 不再假设 android 一定有 DEVELOPER_IMPORTANT：新用户（如 User 10）下
+            // android 可能一个渠道都没有，必须按“目标包 + 目标用户”实际探测。
+            resolveTargetChannel(pkg, userId)
+                ?: return UserNotificationTestResult(
+                    false,
+                    "目标包 $pkg 在 User $userId 下没有可用通知渠道。\n" +
+                        "请先点“创建渠道”，或确认该包已安装、通知权限未关闭。"
+                )
+        }
+
+        val notification = try {
+            val created = Notification()
+            // when 是 Kotlin 关键字，不能写成 created.when，按公开字段反射赋值
+            Notification::class.java
+                .getField("when")
+                .setLong(created, System.currentTimeMillis())
+            created.icon = android.R.drawable.stat_notify_chat
+            created.flags = Notification.FLAG_AUTO_CANCEL
+            created.tickerText = title
+            created.extras = Bundle().apply {
+                putCharSequence("android.title", title)
+                putCharSequence("android.text", content)
+            }
+            // setChannelId / mChannelId 在 SDK stub 里不可见，按字段反射写入
+            val channelField = Notification::class.java.getDeclaredField("mChannelId")
+            channelField.isAccessible = true
+            channelField.set(created, channel)
+            created
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "构造 Notification 失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        }
+
+        val parcelBytes = try {
+            val parcel = Parcel.obtain()
+            try {
+                notification.writeToParcel(parcel, 0)
+                parcel.marshall()
+            } finally {
+                parcel.recycle()
+            }
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "准备通知数据失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        }
+
+        // 选了 Shell(adb) 就只走 uid 2000 的 Shizuku shell，失败也如实返回，不回退 root。
+        if (credentialIdentity == SettingsCatalog.CREDENTIAL_SHELL) {
+            return sendTestNotificationViaShell(
+                pkg = pkg,
+                tag = tag,
+                notificationId = notificationId,
+                userId = userId,
+                channel = channel,
+                parcelBytes = parcelBytes
+            )
+        }
+
+        if (credentialIdentity != SettingsCatalog.CREDENTIAL_ROOT) {
+            return UserNotificationTestResult(
+                false,
+                "当前权限凭据无法发送系统界面通知，请切换到 Shell(adb) 或 root。"
+            )
+        }
+
+        // root：沿用原来的 bridge 文件拷贝方式。
+        val parcelFile = File(cacheDir, "user_notification_test.parcel")
+        val bridgeFile = File(cacheDir, "notification_bridge.dex")
+
+        try {
+            FileOutputStream(parcelFile).use { it.write(parcelBytes) }
+
+            assets.open("notification_bridge.dex").use { input ->
+                FileOutputStream(bridgeFile).use { output -> input.copyTo(output) }
+            }
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "准备通知数据失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        }
+
+        val script = buildString {
+            append("mkdir -p /data/local/tmp/tmnotify; ")
+            append("cp '${parcelFile.absolutePath}' /data/local/tmp/tmnotify/notification.parcel; ")
+            append("cp '${bridgeFile.absolutePath}' /data/local/tmp/tmnotify/classes.dex; ")
+            append("chmod 644 /data/local/tmp/tmnotify/notification.parcel /data/local/tmp/tmnotify/classes.dex; ")
+            append("CLASSPATH=/data/local/tmp/tmnotify/classes.dex ")
+            append("/system/bin/app_process /system/bin com.android.taskmanager.service.NotificationBridge ")
+            append("enqueue ")
+            append("/data/local/tmp/tmnotify/notification.parcel ")
+            append("\"$pkg\" \"android\" \"$tag\" $notificationId $userId 2>&1")
+        }
+
+        val result = try {
+            RootManager.execCommandForced(
+                listOf("/system/bin/sh", "-c", script),
+                20_000L
+            )
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "root 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        } ?: return UserNotificationTestResult(
+            false,
+            "root 通道不可用：未获得 root 授权，或 su shell 启动失败"
+        )
+
+        val output = result.output.trim().ifEmpty { "exit ${result.exitCode}" }
+        val ok = result.exitCode == 0 && output.contains("ENQUEUED")
+
+        return UserNotificationTestResult(
+            ok = ok,
+            output = buildString {
+                appendLine("pkg=$pkg caller=android userId=$userId channel=$channel")
+                appendLine("tag=$tag id=$notificationId")
+                appendLine("调用者：root（uid 0），opPkg=android")
+                appendLine(output)
+            }.trim()
+        )
+    }
+
+    /**
+     * Shell(adb) 下发送通知：应用私有 cache 对 uid 2000 不可读，所以把 parcel / dex
+     * 以 base64 嵌进 shell 脚本，由 shell 自己写到 /data/local/tmp/tmnotify_sh。
+     * 权限被 NMS 拒绝时把原始输出原样带回 UI，绝不静默改走 root。
+     */
+    private fun sendTestNotificationViaShell(
+        pkg: String,
+        tag: String,
+        notificationId: Int,
+        userId: Int,
+        channel: String,
+        parcelBytes: ByteArray
+    ): UserNotificationTestResult {
+
+        if (!ShizukuManager.isShell()) {
+            return UserNotificationTestResult(
+                false,
+                "当前权限凭据为 Shell(adb)，但 Shizuku 未以 Shell 身份运行，不能按 Shell(adb) 发送。"
+            )
+        }
+
+        val dexBytes = try {
+            assets.open("notification_bridge.dex").use { it.readBytes() }
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "读取通知桥 dex 失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        }
+
+        val dir = "/data/local/tmp/tmnotify_sh"
+        val parcelBase64 = Base64.encodeToString(parcelBytes, Base64.NO_WRAP)
+        val dexBase64 = Base64.encodeToString(dexBytes, Base64.NO_WRAP)
+
+        val script = buildString {
+            append("set -e; ")
+            append("mkdir -p $dir; ")
+            append("echo '$parcelBase64' | base64 -d > $dir/notification.parcel; ")
+            append("echo '$dexBase64' | base64 -d > $dir/classes.dex; ")
+            append("chmod 644 $dir/notification.parcel $dir/classes.dex; ")
+            append("CLASSPATH=$dir/classes.dex ")
+            append("/system/bin/app_process /system/bin com.android.taskmanager.service.NotificationBridge ")
+            append("enqueue ")
+            append("$dir/notification.parcel ")
+            append("\"$pkg\" \"android\" \"$tag\" $notificationId $userId 2>&1")
+        }
+
+        val process = try {
+            ShizukuManager.newShellProcess(listOf("/system/bin/sh", "-c", script))
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "Shell(adb) 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        } ?: return UserNotificationTestResult(
+            false,
+            "Shell(adb) 通道不可用：Shizuku 未运行、未授权，或版本不支持。"
+        )
+
+        val result = awaitPrivilegedCommand(process, 20)
+
+        val output = result.output.trim()
+            .ifEmpty { result.reason.trim().ifEmpty { "无输出" } }
+
+        val ok = result.ok && output.contains("ENQUEUED")
+
+        return UserNotificationTestResult(
+            ok = ok,
+            output = buildString {
+                appendLine("pkg=$pkg caller=android userId=$userId channel=$channel")
+                appendLine("tag=$tag id=$notificationId")
+                appendLine("调用者：Shell(adb)（uid 2000），opPkg=android")
+                appendLine(output)
+            }.trim()
+        )
+    }
+
+    /**
+     * [调试页专用] 在目标包 / 目标用户下强行创建通知渠道。
+     *
+     * 走的是 NMS 的隐藏系统入口 createNotificationChannelsForPackage(pkg, uid, channels)。
+     * 它要求调用者是 system 或 systemui；root 的 uid 0 会被 isCallerSystemOrSystemUi()
+     * 当作 system，因此能过。与 createNotificationChannels(pkg, channels) 不同，它显式接收
+     * uid，所以渠道会落在目标包 / 目标用户名下，而不是 root 自己名下。
+     *
+     * 渠道对象仍在应用进程构造，桥只负责把 ParceledListSlice 的字节拼进 Binder data。
+     */
+    override fun createTestNotificationChannel(
+        sourcePackage: String,
+        userId: Int,
+        channelId: String,
+        channelName: String
+    ): UserNotificationTestResult {
+
+        val pkg = sourcePackage.trim()
+        if (pkg.isEmpty()) {
+            return UserNotificationTestResult(false, "目标包名为空")
+        }
+        if (!pkg.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*"))) {
+            return UserNotificationTestResult(false, "目标包名格式不合法：$pkg")
+        }
+        if (userId < 0) {
+            return UserNotificationTestResult(false, "目标用户 ID 无效：$userId")
+        }
+
+        val cid = channelId.trim()
+        if (cid.isEmpty()) {
+            return UserNotificationTestResult(false, "渠道 ID 不能为空")
+        }
+        if (cid.length > 100) {
+            return UserNotificationTestResult(false, "渠道 ID 过长（最多 100 字符）")
+        }
+
+        val name = channelName.trim().ifEmpty { "任务消息" }
+        val targetUid = resolveTargetUid(pkg, userId)
+            ?: return UserNotificationTestResult(
+                false,
+                "找不到目标包 $pkg 在 User $userId 下的 UID。\n" +
+                    "请确认该包已安装到该用户。"
+            )
+
+        val bytes = try {
+            val channel = NotificationChannel(cid, name, NotificationManager.IMPORTANCE_DEFAULT)
+            val sliceClass = Class.forName("android.content.pm.ParceledListSlice")
+            val slice = sliceClass
+                .getConstructor(java.util.List::class.java)
+                .newInstance(listOf(channel))
+            val writeToParcel = sliceClass.getMethod(
+                "writeToParcel",
+                Parcel::class.java,
+                Integer.TYPE
+            )
+            val parcel = Parcel.obtain()
+            try {
+                // 对齐 Parcel.writeTypedObject(channelsList, 0)：先写 presence=1，
+                // 再写 ParceledListSlice 自身。
+                parcel.writeInt(1)
+                writeToParcel.invoke(slice, parcel, 0)
+                parcel.marshall()
+            } finally {
+                parcel.recycle()
+            }
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "构造渠道失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        }
+
+        val channelsFile = File(cacheDir, "user_notification_channels.parcel")
+        val bridgeFile = File(cacheDir, "notification_bridge.dex")
+        try {
+            FileOutputStream(channelsFile).use { it.write(bytes) }
+            assets.open("notification_bridge.dex").use { input ->
+                FileOutputStream(bridgeFile).use { output -> input.copyTo(output) }
+            }
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "准备渠道数据失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        }
+
+        val script = buildString {
+            append("mkdir -p /data/local/tmp/tmnotify; ")
+            append("cp '${channelsFile.absolutePath}' /data/local/tmp/tmnotify/channels.parcel; ")
+            append("cp '${bridgeFile.absolutePath}' /data/local/tmp/tmnotify/classes.dex; ")
+            append("chmod 644 /data/local/tmp/tmnotify/channels.parcel /data/local/tmp/tmnotify/classes.dex; ")
+            append("CLASSPATH=/data/local/tmp/tmnotify/classes.dex ")
+            append("/system/bin/app_process /system/bin com.android.taskmanager.service.NotificationBridge ")
+            append("channel /data/local/tmp/tmnotify/channels.parcel ")
+            append("\"$pkg\" $targetUid 2>&1")
+        }
+
+        val result = try {
+            RootManager.execCommandForced(
+                listOf("/system/bin/sh", "-c", script),
+                20_000L
+            )
+        } catch (error: Throwable) {
+            return UserNotificationTestResult(
+                false,
+                "root 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        } ?: return UserNotificationTestResult(false, "root 通道不可用")
+
+        val output = result.output.trim().ifEmpty { "exit ${result.exitCode}" }
+        val ok = result.exitCode == 0 && output.contains("CHANNEL_CREATED")
+
+        return UserNotificationTestResult(
+            ok = ok,
+            output = buildString {
+                appendLine("pkg=$pkg uid=$targetUid userId=$userId")
+                appendLine("channel=$cid name=$name importance=3")
+                appendLine("调用者：root（uid 0），NMS 入口=createNotificationChannelsForPackage")
+                appendLine(output)
+            }.trim()
+        )
+    }
+
+    /**
+     * 取目标包在目标用户下的 UID。
+     */
+    private fun resolveTargetUid(pkg: String, userId: Int): Int? {
+        val uidResult = RootManager.execCommandForced(
+            listOf(
+                "/system/bin/sh",
+                "-c",
+                "cmd package list packages -U --user $userId | grep '^package:$pkg uid:'"
+            ),
+            10_000L
+        ) ?: return null
+
+        return Regex("uid:(\\d+)")
+            .find(uidResult.output)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+    }
+
+    /**
+     * 在目标用户下给目标包找一个可用的通知渠道。
+     *
+     * 为什么要探测：NMS 在 fixNotification() 里必须能从目标包的 uid 下取到
+     * NotificationChannel；随便写一个 channelId 会被 "No Channel found" 拒绝。
+     * 这里只读 dumpsys，不改目标包的通知设置。
+     */
+    private fun resolveTargetChannel(pkg: String, userId: Int): String? {
+        val targetUid = resolveTargetUid(pkg, userId) ?: return null
+
+        val dump = RootManager.execCommandForced(
+            listOf("/system/bin/sh", "-c", "dumpsys notification --noredact"),
+            20_000L
+        ) ?: return null
+
+        val marker = "AppSettings: $pkg ($targetUid)"
+        var inTargetBlock = false
+        val channels = mutableListOf<Pair<String, Int>>()
+
+        for (rawLine in dump.output.lineSequence()) {
+            val line = rawLine.trimStart()
+            if (line.startsWith("AppSettings: ")) {
+                inTargetBlock = line.startsWith(marker)
+                continue
+            }
+            if (!inTargetBlock || !line.startsWith("NotificationChannel{")) continue
+
+            val id = Regex("mId='([^']+)'")
+                .find(line)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?: continue
+            if (line.contains("mDeleted=true")) continue
+
+            val importance = Regex("mImportance=(\\d+)")
+                .find(line)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+                ?: 0
+
+            channels.add(id to importance)
+        }
+
+        return channels.firstOrNull { it.second > 0 }?.first
+            ?: channels.firstOrNull()?.first
     }
 
     /**
