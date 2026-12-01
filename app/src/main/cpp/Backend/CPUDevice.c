@@ -1006,7 +1006,7 @@ static int parse_size_kb(const char *text)
  *
  * 返回状态（取值含义见 TmQueryStatus）：
  *   TM_QUERY_OK              查到了，用 out_kb；
- *   TM_QUERY_NOT_AVAILABLE   这台机器确实没有这一级（例如没有 L3），页面显示不支持；
+ *   TM_QUERY_UNSUPPORTED   这台机器确实没有这一级（例如没有 L3），页面显示不支持；
  *   TM_QUERY_UNSUPPORTED     这一版没实现，或平台不提供这项信息；
  *   TM_QUERY_READ_FAILED     去查了但失败（节点打不开、解析不出）；
  *   TM_QUERY_ACCESS_DENIED   有这项信息但当前身份没权限。
@@ -1026,7 +1026,7 @@ static TmQueryStatus query_cache_kb_external(int cpu_id, const char *device_path
     (void) level;
     (void) out_kb;
 
-    // TODO(ELF 侧)：查到了返回 TM_QUERY_OK 并把 KB 写进 *out_kb；没有这一级返回 TM_QUERY_NOT_AVAILABLE
+    // TODO(ELF 侧)：查到了返回 TM_QUERY_OK 并把 KB 写进 *out_kb；没有这一级返回 TM_QUERY_UNSUPPORTED
     return TM_QUERY_UNSUPPORTED;
 }
 
@@ -1048,7 +1048,7 @@ static TmQueryStatus query_cache_kb_external(int cpu_id, const char *device_path
  * @param out_status 长度 3，说清"为什么没扫到"，三种可能：
  *                   OK             读到了
  *                   ACCESS_DENIED  有这一级，但尺寸读不出来（没权限 / 解析失败）
- *                   NOT_AVAILABLE  内核列出来的缓存里根本没有这一级（例如没有 L3）
+ *                   UNSUPPORTED  内核列出来的缓存里根本没有这一级（例如没有 L3）
  *                   UNSUPPORTED    连 <cpu_dir>/cache 目录都没有（平台不导出缓存信息）
  */
 static void probe_cpu_cache_from_sysfs(const char *cpu_dir, int out_kb[3],
@@ -1058,9 +1058,9 @@ static void probe_cpu_cache_from_sysfs(const char *cpu_dir, int out_kb[3],
     out_kb[1] = -1;
     out_kb[2] = -1;
 
-    out_status[0] = TM_QUERY_NOT_AVAILABLE;
-    out_status[1] = TM_QUERY_NOT_AVAILABLE;
-    out_status[2] = TM_QUERY_NOT_AVAILABLE;
+    out_status[0] = TM_QUERY_UNSUPPORTED;
+    out_status[1] = TM_QUERY_UNSUPPORTED;
+    out_status[2] = TM_QUERY_UNSUPPORTED;
 
     int total[3] = { 0, 0, 0 };
 
@@ -1167,7 +1167,7 @@ static void probe_cpu_cache_from_sysfs(const char *cpu_dir, int out_kb[3],
 
         } else {
 
-            out_status[level - 1] = TM_QUERY_NOT_AVAILABLE;
+            out_status[level - 1] = TM_QUERY_UNSUPPORTED;
         }
     }
 }
@@ -1313,7 +1313,7 @@ int enumerate_cpu_devices(TmCpuDevice *out, int capacity)
  *   TM_QUERY_UNSUPPORTED     这一版没实现，或平台不提供这项信息；
  *   TM_QUERY_READ_FAILED     去查了但失败（节点打不开、内容解析不出）；
  *   TM_QUERY_ACCESS_DENIED   有这项信息但当前身份没权限；
- *   TM_QUERY_NOT_AVAILABLE   这台机器没有这项信息。
+ *   TM_QUERY_UNSUPPORTED   这台机器没有这项信息。
  *
  * 调用方约定：先自己从 /proc/cpuinfo 探一份（Hardware / model name），再调本函数；
  * 本函数返回 OK 才覆盖自己的值，不是 OK 就保留自己的值；
@@ -1970,13 +1970,13 @@ static bool format_logical_ids(const int *ids, int count, char *out, int capacit
  * @param max_index  这个数组的有效长度（见到的最大逻辑号 + 1）
  * @param ids        逻辑核号数组（与 cpu_ids 同一份，同一顺序）
  * @param count      ids 的条数
- * @return TM_QUERY_OK = 有值；NOT_AVAILABLE = 一个都没算出来；TRUNCATED = 太长装不下
+ * @return TM_QUERY_OK = 有值；UNSUPPORTED = 一个都没算出来；TRUNCATED = 太长装不下
  */
 static TmQueryValue format_logical_percents(const double *values, int max_index,
                                             const int *ids, int count)
 {
     if (values == NULL || ids == NULL || count <= 0) {
-        return query_value_none(TM_QUERY_NOT_AVAILABLE);
+        return query_value_none(TM_QUERY_UNSUPPORTED);
     }
 
     char text[TM_OUT_VALUE_MAX];
@@ -2020,7 +2020,7 @@ static TmQueryValue format_logical_percents(const double *values, int max_index,
     }
 
     if (!any) {
-        return query_value_none(TM_QUERY_NOT_AVAILABLE);
+        return query_value_none(TM_QUERY_UNSUPPORTED);
     }
 
     return query_value_text(TM_QUERY_OK, text);
@@ -2235,11 +2235,11 @@ int build_cpu_devices(TmOutDevice *out, int capacity,
 
     device_put_int(&out[0], "speed_mhz",
                    has_cur_khz ? (long long) (cur_khz / 1000.0 + 0.5) : -1,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     device_put_int(&out[0], "base_mhz",
                    has_base_khz ? (long long) (base_khz / 1000.0 + 0.5) : -1,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     // 温度：CPU 相关热区（type 含 cpu）的平均，一位小数。
     // 一个热区都没命中时按原因回状态：thermal 目录都没有 = 平台不支持；
@@ -2253,7 +2253,7 @@ int build_cpu_devices(TmOutDevice *out, int capacity,
     if (!has_cpu_temp) {
 
         cpu_temp_status = (access("/sys/class/thermal", F_OK) == 0)
-            ? TM_QUERY_NOT_AVAILABLE
+            ? TM_QUERY_UNSUPPORTED
             : TM_QUERY_UNSUPPORTED;
     }
 
@@ -2393,11 +2393,11 @@ int build_cpu_devices(TmOutDevice *out, int capacity,
 
     int logical_cpus = count_logical_cpus();
 
-    device_put_int(&out[0], "sockets", sockets, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "sockets", sockets, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "cores", cores, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "cores", cores, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "logical_cpus", logical_cpus, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "logical_cpus", logical_cpus, TM_FIELD_STATUS_UNSUPPORTED);
 
     // 缓存逐颗求再相加：两颗各 1 KB → 2 KB。某颗某级没值就不算它
     long long cache_sum[3] = { 0, 0, 0 };
@@ -2405,7 +2405,7 @@ int build_cpu_devices(TmOutDevice *out, int capacity,
     int cache_has[3] = { 0, 0, 0 };
 
     TmQueryStatus cache_status[3] = {
-        TM_QUERY_NOT_AVAILABLE, TM_QUERY_NOT_AVAILABLE, TM_QUERY_NOT_AVAILABLE
+        TM_QUERY_UNSUPPORTED, TM_QUERY_UNSUPPORTED, TM_QUERY_UNSUPPORTED
     };
 
     for (int i = 0; i < registry->cpu_count; i++) {
@@ -2466,7 +2466,7 @@ int build_cpu_devices(TmOutDevice *out, int capacity,
         if (cache_has[level - 1]) {
 
             device_put_value(&out[0], cache_keys[level - 1],
-                             query_value_int(cache_sum[level - 1], TM_QUERY_NOT_AVAILABLE));
+                             query_value_int(cache_sum[level - 1], TM_QUERY_UNSUPPORTED));
 
             continue;
         }

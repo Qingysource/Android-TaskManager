@@ -839,7 +839,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         if (cur->state_char == 'Z') {
 
             if (cur->comm[0] == '\0') {
-                *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+                *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
                 return NULL;
             }
@@ -879,7 +879,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         }
 
         if (cur->comm[0] == '\0') {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1044,7 +1044,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         char *second = (first == NULL) ? NULL : strchr(first + 1, ':');
 
         if (second == NULL || second[1] == '\0') {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1063,7 +1063,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         char raw[64];
 
         if (!find_field_value(g_status_text, "VmHWM:", raw, (int) sizeof(raw))) {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1078,7 +1078,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         strcmp(key, "shared_rss") == 0) {
 
         if (g_rollup_text[0] == '\0') {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1089,7 +1089,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         long long shared_clean = smaps_kb_of(g_rollup_text, "Shared_Clean:");
 
         if (private_dirty < 0 && private_clean < 0 && shared_dirty < 0 && shared_clean < 0) {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1142,7 +1142,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
             }
         }
 
-        *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+        *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
         return NULL;
     }
@@ -1174,7 +1174,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
 
         if (read_link_text(path, buffer, capacity) <= 0) {
             // 内核线程没有可执行文件：这是"没有这一项"，不是读取失败
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1191,7 +1191,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         int length = read_text_file(path, buffer, capacity);
 
         if (length <= 0) {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1215,7 +1215,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         }
 
         if (end == 0) {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1230,7 +1230,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         snprintf(path, sizeof(path), "/proc/%d/attr/current", cur->pid);
 
         if (read_text_file(path, buffer, capacity) <= 0) {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1252,7 +1252,7 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
         char arch[32] = {0};
 
         if (!elf_info_of(cur->pid, &bits, arch, (int) sizeof(arch))) {
-            *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+            *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
             return NULL;
         }
@@ -1326,13 +1326,13 @@ static const char *field_text_of(const TmProcStat *cur, const char *key,
     // - android_priority：框架给进程分的优先级分档（由 AndroidService 以 shell 身份取；
     //   它不是内核的 nice 值，别在这里拿 oom_score_adj 冒充）；
     // - isolation：这个进程是否由 Android Framework 托管。
-    // 一律回 NOT_AVAILABLE，由 AndroidService 查询后补进快照。
+    // 一律回 UNSUPPORTED，由 AndroidService 查询后补进快照。
 
     if (strcmp(key, "package_name") == 0 || strcmp(key, "target_sdk") == 0 ||
         strcmp(key, "description") == 0 || strcmp(key, "android_priority") == 0 ||
         strcmp(key, "isolation") == 0) {
 
-        *out_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+        *out_status = TM_FIELD_STATUS_UNSUPPORTED;
 
         return NULL;
     }

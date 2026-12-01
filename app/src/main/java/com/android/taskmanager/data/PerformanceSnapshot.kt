@@ -4,9 +4,6 @@ import com.android.taskmanager.AppStrings
 import com.android.taskmanager.R
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.floor
-import kotlin.math.log10
-import kotlin.math.pow
 import kotlin.math.round
 
 
@@ -99,7 +96,7 @@ data class PerformanceSnapshot(
 
     /**
      * L1 没读到时的原因：`ACCESS_DENIED`（有这一级但读不出来，页面写「-」）
-     * 或 `NOT_AVAILABLE` / `UNSUPPORTED`（这一级确实不存在，页面写「不支持」）。
+     * 或 `UNSUPPORTED` / `UNSUPPORTED`（这一级确实不存在，页面写「不支持」）。
      */
     val l1CacheStatus: String? = null,
 
@@ -248,7 +245,7 @@ data class PerformanceSnapshot(
      * 三级缓存共用一套文案，按后端给的状态决定，而不是按级别写死。
      *
      *   有值                        -> 正常格式化（0 也是值，不当作没有）
-     *   NOT_AVAILABLE / UNSUPPORTED -> 「不支持」（这一级确实不存在 / 平台不导出缓存信息）
+     *   UNSUPPORTED / UNSUPPORTED -> 「不支持」（这一级确实不存在 / 平台不导出缓存信息）
      *   ACCESS_DENIED 及其它        -> 「-」（有这一格、这次没读出来，换个身份可能就读得到）
      *
      * 为什么不再按级别写死：之前是 L1/L2 恒写「—」、L3 恒写「不支持」，
@@ -261,7 +258,7 @@ data class PerformanceSnapshot(
 
         return when (status) {
 
-            FIELD_STATUS_NOT_AVAILABLE, FIELD_STATUS_UNSUPPORTED -> CACHE_UNSUPPORTED_TEXT
+            null, "", FIELD_STATUS_UNSUPPORTED -> CACHE_UNSUPPORTED_TEXT
 
             else -> CACHE_UNKNOWN_TEXT
         }
@@ -535,7 +532,10 @@ data class PerformanceSnapshot(
 
                 sendBytesPerSec = device.fields.doubleOf("send_bytes_per_sec"),
 
-                receiveBytesPerSec = device.fields.doubleOf("receive_bytes_per_sec")
+                receiveBytesPerSec = device.fields.doubleOf("receive_bytes_per_sec"),
+
+                // 原样带上每个字段的状态：没权限 / 首帧缺基准写 "-"，平台没有才写「不支持」
+                statuses = device.statuses
             )
 
         /**
@@ -597,7 +597,11 @@ data class PerformanceSnapshot(
 
                 pciFunction = device.fields.intOf("pci_function"),
 
-                reservedBytes = device.fields.longOf("reserved_bytes")
+                reservedBytes = device.fields.longOf("reserved_bytes"),
+
+                // 原样带上每个字段的状态：ACCESS_DENIED / NO_BASELINE 显示 "-"，
+                // UNSUPPORTED / 整键缺失才显示「不支持」
+                statuses = device.statuses
             )
 
         /**
@@ -836,10 +840,7 @@ internal const val MEMORY_ACCESS_DENIED_TEXT = "-"
 /** 底层字段状态里的"没权限"标记，只有它要和不支持分开显示。 */
 internal const val FIELD_STATUS_ACCESS_DENIED = "ACCESS_DENIED"
 
-/** 后端说"这一格这次没给出来"（这台机器确实没有这一项）。 */
-internal const val FIELD_STATUS_NOT_AVAILABLE = "NOT_AVAILABLE"
-
-/** 后端说"平台不导出这项信息"。 */
+/** 后端说"平台不导出这项信息"，这是唯一表示“永久没有这一格”的状态。 */
 internal const val FIELD_STATUS_UNSUPPORTED = "UNSUPPORTED"
 
 /** 缓存读不到时的文案：这一级确实不存在 / 平台不导出。 */
@@ -1368,33 +1369,6 @@ internal fun diskRateText(bytesPerSec: Double?): String {
 }
 
 /**
- * 速率文案的"整齐版"：先取整到一位有效数字，再按 [diskRateText] 排版。
- *
- * 只给图上的标注用（量程的 60% 那条线）。60% 未必落在好看的数上 ——
- * 1 MB/秒 的 60% 是 614 KB/秒、2.5 MB/秒 的 60% 是 1.5 MB/秒 ——
- * 这里把尾数收到 1 / 1.5 / 2 / 2.5 / 3 / 4 / 5 / 6 / 8 这些档，
- * 于是标注永远读作 600 KB/秒、1.5 MB/秒，而不是一串小数。
- */
-internal fun diskRateTextNice(bytesPerSec: Double?): String {
-
-    if (bytesPerSec == null || bytesPerSec < 0.0) return "—"
-
-    if (bytesPerSec == 0.0) return AppStrings.s(R.string.perf_zero_kbps)
-
-    // 10 的整数次幂：量级
-    val magnitude = 10.0.pow(floor(log10(bytesPerSec)))
-
-    val mantissa = bytesPerSec / magnitude
-
-    // 人眼习惯的尾数档；10.0 是给 9.x 进位用的
-    val steps = doubleArrayOf(1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
-
-    val nearest = steps.minByOrNull { abs(it - mantissa) } ?: mantissa
-
-    return diskRateText(nearest * magnitude)
-}
-
-/**
  * 字节数 -> 人能读的长度，**按量级自动挑单位**（不是固定 GB 或固定 MB）。
  *
  * 规则与大数字的读法一致：GB 留一位小数（16.0 GB），MB / KB 取整（512 MB），
@@ -1458,10 +1432,10 @@ private fun memoryUnitName(unitBytes: Long): String = when (unitBytes) {
  * 一块网卡在这一帧里的状态。
  *
  * 字段全可空，含义统一：**null = 读不到**，不是 0。
- * 页面对 null 的处理按用户口径分两档：
- * - 明细行（SSID / 连接类型 / 地址 / 信号强度）→ 写"不支持"；
- * - 速率（发送 / 接收）→ 写 0，因为"这块网卡现在没流量"与"还没有基准"，
- *   在展示上都是 0 Kb，不必区分。
+ * 页面对 null 的处理按状态分档：
+ * - ACCESS_DENIED / NO_BASELINE（暂时拿不到，提权或再采一帧可能就有）→ 写 "-"；
+ * - UNSUPPORTED（平台确实没有这一格）→ 写「不支持」；
+ * - 有值就显示值，0 Kbps 是合法值，不能当成没有。
  *
  * [role] 是底层给的事实分型（WIFI / ETHERNET / CELLULAR / OTHER）：
  * 底层把 /sys/class/net 里的接口**全部**报上来（虚拟网卡也算 OTHER），
@@ -1497,7 +1471,13 @@ data class NetworkSnapshot(
     val hasDataAddress: Boolean? = null,
     val signalPercent: Float? = null,
     val sendBytesPerSec: Double? = null,
-    val receiveBytesPerSec: Double? = null
+    val receiveBytesPerSec: Double? = null,
+
+    /**
+     * 每个字段的原始状态（键名与 C 的 F 行一致）。
+     * 页面据此决定缺值时写 "-" 还是「不支持」，不能把所有 null 都当成 0 或「不支持」。
+     */
+    val statuses: Map<String, String> = emptyMap()
 ) {
 
     // ---------- 判定 ----------
@@ -1655,13 +1635,13 @@ data class NetworkSnapshot(
     // ---------- 显示文案 ----------
 
     /** 页面右上角的适配器名：Linux 侧给的规范化 name，没有才回 node。 */
-    fun nameText(): String = textOrUnsupported(name ?: node)
+    fun nameText(): String = textOrMissing(name ?: node, "name")
 
     /** 接口节点名（wlan0 / eth0 …）：左栏列表与“适配器名称”明细行只用它。 */
-    fun nodeText(): String = textOrUnsupported(node ?: name)
+    fun nodeText(): String = textOrMissing(node ?: name, "node")
 
 
-    fun ssidText(): String = textOrUnsupported(ssid)
+    fun ssidText(): String = textOrMissing(ssid, "ssid")
 
     /**
      * 连接类型。
@@ -1683,26 +1663,46 @@ data class NetworkSnapshot(
             !value.isNullOrEmpty() -> value
             isCellular() -> NETWORK_CELLULAR_LINK_TEXT
             isWired() -> NETWORK_WIRED_LINK_TEXT
-            else -> NETWORK_UNSUPPORTED_TEXT
+            else -> missingText("link_type")
         }
     }
 
-    fun ipv4Text(): String = textOrUnsupported(ipv4)
+    fun ipv4Text(): String = textOrMissing(ipv4, "ipv4")
 
-    fun ipv6Text(): String = textOrUnsupported(ipv6)
+    fun ipv6Text(): String = textOrMissing(ipv6, "ipv6")
 
-    /** 信号强度：没有百分比就写"不支持"；有就按整数百分比写。 */
-    fun signalText(): String = signalPercent?.let { diskPercentText(it) } ?: NETWORK_UNSUPPORTED_TEXT
+    /** 信号强度：有百分比就写；没有值时按状态决定 "-" 还是「不支持」。 */
+    fun signalText(): String =
+        signalPercent?.let { diskPercentText(it) } ?: missingText("signal_percent")
 
-    /** 发送速率：没有计数就写 0 Kb（不是破折号，与截图一致）。 */
-    fun sendText(): String = networkRateText(sendBytesPerSec)
+    /** 发送速率：有值（包括真实的 0）就写值；没有值时按状态显示 "-" / 「不支持」。 */
+    fun sendText(): String = rateText(sendBytesPerSec, "send_bytes_per_sec")
 
     /** 接收速率：同上。 */
-    fun receiveText(): String = networkRateText(receiveBytesPerSec)
+    fun receiveText(): String = rateText(receiveBytesPerSec, "receive_bytes_per_sec")
 
-    private fun textOrUnsupported(value: String?): String =
-        value?.takeIf { it.isNotBlank() }?.trim() ?: NETWORK_UNSUPPORTED_TEXT
+    private fun textOrMissing(value: String?, key: String): String =
+        value?.takeIf { it.isNotBlank() }?.trim() ?: missingText(key)
+
+    private fun rateText(bytesPerSec: Double?, key: String): String =
+        bytesPerSec?.let { networkRateText(it) } ?: missingText(key)
+
+    private fun isTemporaryMissing(key: String): Boolean = when (statuses[key]?.trim()?.uppercase()) {
+
+        LinuxFieldStatus.ACCESS_DENIED,
+        LinuxFieldStatus.NO_BASELINE,
+        LinuxFieldStatus.READ_FAILED,
+        LinuxFieldStatus.TRUNCATED -> true
+
+        else -> false
+    }
+
+    private fun missingText(key: String): String =
+        if (isTemporaryMissing(key)) NETWORK_UNKNOWN_TEXT else NETWORK_UNSUPPORTED_TEXT
 }
+
+/** 网卡页里"暂时没拿到"的占位符：没权限 / 缺基准 / 读失败都写它。 */
+internal const val NETWORK_UNKNOWN_TEXT = "-"
 
 /** 网卡页里"读不到"的统一文案。模型层与页面层共用一份，免得两处写出不同字。 */
 internal val NETWORK_UNSUPPORTED_TEXT: String get() = AppStrings.s(R.string.data_unsupported)
@@ -1754,8 +1754,8 @@ internal val NETWORK_WIRED_VPN_LINK_TEXT: String get() = AppStrings.s(R.string.p
 
 /**
  * 网卡速率文案：按量级选 Kb / Mb（抄 Windows 的口径，写"Kbps"），
- * 低于 100 的值留一位小数（`24.0 Kbps`），100 以上取整；
- * null（没有计数）与 0 都写 `0 Kbps`。
+ * 低于 100 的值留一位小数（`24.0 Kbps`），100 以上取整。
+ * 这里只负责把**有值的数**格式化；null 不代表 0，缺值文案由 NetworkSnapshot 按状态决定。
  */
 internal fun networkRateText(bytesPerSec: Double?): String {
 
@@ -1839,7 +1839,16 @@ data class GpuSnapshot(
     val pciBus: Int? = null,
     val pciDevice: Int? = null,
     val pciFunction: Int? = null,
-    val reservedBytes: Long? = null
+    val reservedBytes: Long? = null,
+
+    /**
+     * 这一帧每个字段“为什么没有值”的原始状态（键名与后端 F 行一致）。
+     *
+     * 必须保留：ACCESS_DENIED / NO_BASELINE 是“有这一格、只是现在拿不到”，页面写 "-"；
+     * UNSUPPORTED 或整键缺失才是“平台没有这一格”，页面写「不支持」。
+     * 不能把所有 null 都当成不支持，否则提权后本可读到的数据会被永久误导。
+     */
+    val statuses: Map<String, String> = emptyMap()
 ) {
 
     // ---------- 显示文案 ----------
@@ -1847,43 +1856,58 @@ data class GpuSnapshot(
     /** 适配器名：型号没有时底层发的是内核节点名，两个都没有才写「-」。 */
     fun nameText(): String = (name ?: node)?.takeIf { it.isNotBlank() }?.trim() ?: GPU_UNKNOWN_TEXT
 
-    /** 3D 利用率：读数失败写「-」，0% 是合法值。 */
+    /** 3D 利用率：0% 是合法值；没有值时按状态区分“没权限”和“不支持”。 */
     fun utilizationText(): String =
         utilizationPercent?.let { String.format(Locale.US, "%.0f%%", it.coerceIn(0f, 100f)) }
-            ?: GPU_UNKNOWN_TEXT
+            ?: missingText("gpu_usage")
 
-    /** 温度：读不到就「不支持」（Android 上很多机型不暴露 GPU 热区）。 */
-    fun temperatureText(): String = temperatureC?.let { "$it °C" } ?: GPU_NO_VALUE_TEXT
+    /** 温度：没有值时按状态区分“没权限 / 缺基准”和“平台不支持”。 */
+    fun temperatureText(): String = temperatureC?.let { "$it °C" } ?: missingText("gpu_temp_c")
 
-    /** 专用显存总量（图右侧刻度）：`4.0 GB`，读不到写「不支持」。 */
-    fun dedicatedTotalText(): String = gpuMemoryText(dedicatedTotalBytes)
+    /** 专用显存总量（图右侧刻度）：`4.0 GB`。 */
+    fun dedicatedTotalText(): String =
+        gpuMemoryTextOf(dedicatedTotalBytes, "dedicated_total_bytes")
 
     /** 专用显存"已用/总量"（统计格里的 0.0/4.0 GB）。 */
-    fun dedicatedUsageText(): String = gpuUsageOf(dedicatedUsedBytes, dedicatedTotalBytes)
+    fun dedicatedUsageText(): String =
+        gpuUsageOf(dedicatedUsedBytes, dedicatedTotalBytes,
+                   "dedicated_used_bytes", "dedicated_total_bytes")
 
     /** 共享显存总量（图右侧刻度）。 */
-    fun sharedTotalText(): String = gpuMemoryText(sharedTotalBytes)
+    fun sharedTotalText(): String =
+        gpuMemoryTextOf(sharedTotalBytes, "shared_total_bytes")
 
     /** 共享显存"已用/总量"。 */
-    fun sharedUsageText(): String = gpuUsageOf(sharedUsedBytes, sharedTotalBytes)
+    fun sharedUsageText(): String =
+        gpuUsageOf(sharedUsedBytes, sharedTotalBytes,
+                   "shared_used_bytes", "shared_total_bytes")
 
     /**
      * 「GPU 内存」那一格：专用 + 共享的合计（Windows 也是这么算的）。
      *
-     * 两类里只认有值的那几项；一格都读不到才写「不支持」。
+     * 两类里只认有值的那几项；但如果某一类是因为“没权限 / 缺基准”拿不到，
+     * 合计就不完整，这时写 "-"，不能把缺的那块当 0 报一个偏小的总量。
      */
     fun totalMemoryUsageText(): String {
 
+        val totalKeys = arrayOf("dedicated_total_bytes", "shared_total_bytes")
+
+        if (totalKeys.any { isTemporaryMissing(it) }) return GPU_UNKNOWN_TEXT
+
         val total = sumOfKnown(dedicatedTotalBytes, sharedTotalBytes) ?: return GPU_UNSUPPORTED_TEXT
+
+        val usedKeys = arrayOf("dedicated_used_bytes", "shared_used_bytes")
+
+        if (usedKeys.any { isTemporaryMissing(it) }) return GPU_UNKNOWN_TEXT
 
         val used = sumOfKnown(dedicatedUsedBytes, sharedUsedBytes) ?: return GPU_UNSUPPORTED_TEXT
 
         return "${gpuMemoryValueText(used)}/${gpuMemoryValueText(total)}"
     }
 
-    fun driverVersionText(): String = textOrUnsupported(driverVersion)
+    fun driverVersionText(): String = textOrUnsupported(driverVersion, "driver_version")
 
-    fun driverDateText(): String = textOrUnsupported(driverDate)
+    fun driverDateText(): String = textOrUnsupported(driverDate, "driver_date")
 
     /**
      * 图形 API 版本（原版 Windows 任务管理器的「DirectX 版本」那一格）。
@@ -1965,21 +1989,63 @@ data class GpuSnapshot(
         else -> GPU_UNKNOWN_TEXT
     }
 
-    /** 物理位置：由三个整数拼成本地语言文案，缺任何一段都算「不支持」。 */
-    fun locationText(): String = BackendDisplayText.pciLocationText(pciBus, pciDevice, pciFunction)
+    /** 物理位置：由三个整数拼成本地语言文案；没权限时 "-"，平台没有这一格才「不支持」。 */
+    fun locationText(): String {
 
-    /** 为硬件保留的内存：Android 上没有这一格，读不到就「不支持」。 */
-    fun reservedText(): String = reservedBytes?.let { gpuMemoryValueText(it) } ?: GPU_UNSUPPORTED_TEXT
+        val hasAny = pciBus != null || pciDevice != null || pciFunction != null
 
-    private fun textOrUnsupported(value: String?): String =
-        value?.takeIf { it.isNotBlank() }?.trim() ?: GPU_UNSUPPORTED_TEXT
+        val temporary = isTemporaryMissing("pci_bus")
+                || isTemporaryMissing("pci_device")
+                || isTemporaryMissing("pci_function")
 
-    private fun gpuUsageOf(used: Long?, total: Long?): String {
+        if (!hasAny && temporary) return GPU_UNKNOWN_TEXT
 
-        if (total == null || total <= 0L || used == null || used < 0L) return GPU_UNSUPPORTED_TEXT
+        return BackendDisplayText.pciLocationText(pciBus, pciDevice, pciFunction)
+    }
+
+    /** 为硬件保留的内存：没有值时按状态区分，不把“没权限”误写成“不支持”。 */
+    fun reservedText(): String =
+        reservedBytes?.let { gpuMemoryValueText(it) } ?: missingText("reserved_bytes")
+
+    private fun textOrUnsupported(value: String?, key: String): String =
+        value?.takeIf { it.isNotBlank() }?.trim() ?: missingText(key)
+
+    private fun gpuMemoryTextOf(bytes: Long?, key: String): String =
+        bytes?.takeIf { it >= 0L }?.let { gpuMemoryValueText(it) } ?: missingText(key)
+
+    private fun gpuUsageOf(
+        used: Long?,
+        total: Long?,
+        usedKey: String,
+        totalKey: String
+    ): String {
+
+        if (used == null) return missingText(usedKey)
+
+        if (total == null) return missingText(totalKey)
+
+        if (total <= 0L || used < 0L) return GPU_UNSUPPORTED_TEXT
 
         return "${gpuMemoryValueText(used)}/${gpuMemoryValueText(total)}"
     }
+
+    /** 这个字段的“没有值”是不是暂时性的（没权限 / 缺基准 / 读失败 / 截断）。 */
+    private fun isTemporaryMissing(key: String): Boolean = when (statuses[key]?.trim()?.uppercase()) {
+
+        LinuxFieldStatus.ACCESS_DENIED,
+        LinuxFieldStatus.NO_BASELINE,
+        LinuxFieldStatus.READ_FAILED,
+        LinuxFieldStatus.TRUNCATED -> true
+
+        else -> false
+    }
+
+    /**
+     * 缺值文案：暂时性原因（提权 / 再采一帧可能就有）写 "-"，
+     * 其余（UNSUPPORTED、状态缺失）写「不支持」——这是平台没有这一格。
+     */
+    private fun missingText(key: String): String =
+        if (isTemporaryMissing(key)) GPU_UNKNOWN_TEXT else GPU_UNSUPPORTED_TEXT
 
     private fun sumOfKnown(first: Long?, second: Long?): Long? {
 
@@ -2002,8 +2068,9 @@ internal val GPU_NO_VALUE_TEXT: String get() = AppStrings.s(R.string.perf_none_s
 /**
  * 显存数值：固定按 GB、一位小数（`4.0 GB`），和 Windows 那一页的写法一致。
  *
- * 显存这种量级不会出现几百 MB 的"总量"，固定单位比自动挑单位更好读；
- * 读不到写「不支持」。
+ * 显存这种量级不会出现几百 MB 的"总量"，固定单位比自动挑单位更好读。
+ * 这个无状态重载只给拿不到 statuses 的旧路径用，缺值按「不支持」；
+ * GPU 页面内部走 [GpuSnapshot.dedicatedTotalText] 等带状态的方法。
  */
 internal fun gpuMemoryText(bytes: Long?): String =
     bytes?.takeIf { it >= 0L }?.let { gpuMemoryValueText(it) } ?: GPU_UNSUPPORTED_TEXT

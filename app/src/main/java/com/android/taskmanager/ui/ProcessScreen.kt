@@ -9,8 +9,14 @@
  * 本页只画表、列选择与展开/收起。
  *
  * 四段：
- *   应用       前台档位（oom_score_adj <= 200）的包，按包聚合
- *   后台进程   有应用包、但没有前台档位的包，同样按包聚合
+ *   应用       当前处于前台 / 可见状态的包：普通用户应用，以及临时提升上来的
+ *              前台系统应用（设置 / 系统 UI 等）；优先由 UsageEvents 的
+ *              ACTIVITY_RESUMED / ACTIVITY_STOPPED 还原（支持分屏多前台），
+ *              拿不到使用情况访问时退回 oom_score_adj <= 200 兜底，按包聚合
+ *   后台进程   有普通用户应用包、但没有前台/可见状态的包，同样按包聚合
+ *   Android 进程 系统应用与 Framework 托管进程；能落到具体包的按包聚合，
+ *              显示应用名 / 图标，只有拿不到包的框架进程才一进程一行；
+ *              其中当前确实在前台的系统应用会临时提升到“应用”段，退到后台后仍回这里
  *   Android 进程  Framework 托管、但不是普通应用包的进程
  *   Linux 进程    非 Android 托管进程与内核线程
  *
@@ -324,7 +330,9 @@ private fun selectionOfGroup(group: ProcessOverviewGroup): ProcessSelection? {
 
     if (
         group.packageName != null &&
-        (group.kind == ProcessKind.APPLICATION || group.kind == ProcessKind.BACKGROUND)
+        (group.kind == ProcessKind.APPLICATION ||
+            group.kind == ProcessKind.BACKGROUND ||
+            group.kind == ProcessKind.ANDROID)
     ) {
         return ProcessSelection(
             key = group.key,
@@ -353,15 +361,17 @@ private fun selectionOfGroup(group: ProcessOverviewGroup): ProcessSelection? {
 /**
  * 组行对应的选择 key。
  *
- * 应用 / 后台包组用 group.key；Android / Linux 是「一组一进程」，
- * 选择项落在进程上，key 必须和 selectionOfGroup() 返回的 proc key 一致，
- * 否则组行永远不会显示选中底色。
+ * 应用 / 后台 / 能落到包的 Android 包组用 group.key；Android 无包单进程组
+ * 和 Linux 单进程组的选择项落在进程上，key 必须和 selectionOfGroup() 返回的
+ * proc key 一致，否则组行永远不会显示选中底色。
  */
 private fun selectionKeyOfGroup(group: ProcessOverviewGroup): String? {
 
     if (
         group.packageName != null &&
-        (group.kind == ProcessKind.APPLICATION || group.kind == ProcessKind.BACKGROUND)
+        (group.kind == ProcessKind.APPLICATION ||
+            group.kind == ProcessKind.BACKGROUND ||
+            group.kind == ProcessKind.ANDROID)
     ) {
         return group.key
     }
@@ -836,9 +846,10 @@ fun ProcessScreen(
     }
 
     // 长按组行：先像单击一样选中，再决定打开哪套菜单。
-    // - 多进程的包：右侧包菜单（展开/折叠 + 切换到 + 结束任务）；
+    // - 多进程的包（含 Android 里能落到包的系统应用）：右侧包菜单
+    //   （展开/折叠 + 切换到 + 结束任务）；
     // - 只有一个进程的包：借这个进程的左侧进程菜单，但结束任务仍按包 force-stop；
-    // - Android / Linux 单进程组：左侧进程菜单，结束任务 kill 这个 PID。
+    // - Android 无包 / Linux 单进程组：左侧进程菜单，结束任务 kill 这个 PID。
     val onLongPressGroup: (ProcessOverviewGroup, Boolean) -> Unit = { group, expanded ->
 
         val selection = selectionOfGroup(group)

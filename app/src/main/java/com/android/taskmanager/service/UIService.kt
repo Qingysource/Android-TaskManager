@@ -1116,7 +1116,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 it != "—" &&
                 !it.startsWith("—") &&
                 !it.equals("N/A", ignoreCase = true) &&
-                !it.equals("NOT_AVAILABLE", ignoreCase = true)
+                !it.equals("UNSUPPORTED", ignoreCase = true)
         }
     }
 
@@ -1308,53 +1308,85 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val groups = ArrayList<ProcessOverviewGroup>()
 
-        // ① 应用包 / 后台包：同一个包的全部进程放一个组，前台档位决定放哪一段
-        val appRows = rows.filter {
+        // 前台应用集合：Framework 的 UsageEvents（ACTIVITY_RESUMED / STOPPED）重建，
+        // 支持分屏等多窗口；拿不到使用情况访问时退回 oom 档位。
+        val foregroundPackages = AndroidService.instanceOrNull()?.foregroundPackages()
+
+        // ① 应用包 / 后台包：普通用户应用（uid >= 10000）整包聚合。
+        // 系统应用（设置 / 系统 UI / 电话）仍按原有规则归在“Android 进程”，
+        // 只有它当前确实处于前台/可见时，才临时提升到“应用”段，避免整类系统应用
+        // 被搬出 Android 进程；这样既能看见前台设置，也不改变其他系统应用的归属。
+        val foregroundSet = foregroundPackages
+        val regularAppRows = rows.filter {
             it.isAndroidProcess &&
                 it.packageName != null &&
                 (it.uid ?: 0) >= 10000
-        }.groupBy { it.packageName!! }
+        }
+        val foregroundSystemRows = if (foregroundSet != null) {
+            rows.filter {
+                it.isAndroidProcess &&
+                    it.packageName != null &&
+                    (it.uid ?: 0) < 10000 &&
+                    foregroundSet.contains(it.packageName)
+            }
+        } else {
+            emptyList()
+        }
+        val appRows = (regularAppRows + foregroundSystemRows).groupBy { it.packageName!! }
 
         appRows.forEach { (pkg, packageRows) ->
-
-            val packageProcesses = packageRows.map { row ->
+            val foreground = foregroundPackages?.contains(pkg) ?: packageRows.any { row ->
                 processes.firstOrNull { it.pid == row.pid && it.startTicks == row.startTicks }
-                    ?: return@map null
-            }.filterNotNull()
-
-            if (packageProcesses.isEmpty()) return@forEach
-
-            val foreground = packageProcesses.any { it.oomScoreAdj != null && it.oomScoreAdj <= 200 }
-            val uid = packageRows.firstNotNullOfOrNull { it.uid }
-
-            val totalCpu = sumFloats(packageProcesses.map { it.cpuPercent })
-            val totalMemory = sumLongs(packageProcesses.map { it.memoryBytes })
-            val totalDisk = sumLongs(packageProcesses.map { it.diskBytesPerSecond })
-            val totalNetwork = uid?.let { networkRates[it] }
-
-            groups += ProcessOverviewGroup(
-                // key 不跟前台/后台状态变：同一个包从后台回前台时，展开状态仍然保留
-                key = "pkg:$pkg",
+                    ?.oomScoreAdj?.let { it <= 200 } == true
+            }
+            groups += packageOverviewGroup(
                 kind = if (foreground) ProcessKind.APPLICATION else ProcessKind.BACKGROUND,
-                title = packageRows.first().packageLabel ?: pkg,
-                packageName = pkg,
-                uid = uid,
-                processes = packageProcesses,
-                totalCpuPercent = totalCpu,
-                totalMemoryBytes = totalMemory,
-                totalDiskBytesPerSecond = totalDisk,
-                totalNetworkBytesPerSecond = totalNetwork,
-                totalMemoryPercent = processResourcePercent(totalMemory, systemUsedMemoryBytes),
-                totalDiskPercent = processResourcePercent(totalDisk, totalDiskBytesPerSecond),
-                totalNetworkPercent = processResourcePercent(totalNetwork, totalNetworkBytesPerSecond)
-            )
+                keyPrefix = "pkg",
+                pkg = pkg,
+                packageRows = packageRows,
+                processes = processes,
+                networkRates = networkRates,
+                systemUsedMemoryBytes = systemUsedMemoryBytes,
+                totalDiskBytesPerSecond = totalDiskBytesPerSecond,
+                totalNetworkBytesPerSecond = totalNetworkBytesPerSecond
+            ) ?: return@forEach
         }
 
-        // ② Android 进程：Framework 托管、但不是一个普通应用包（uid < 10000 或拿不到包）
-        rows.filter {
-            it.isAndroidProcess &&
-                !(it.packageName != null && (it.uid ?: 0) >= 10000)
-        }.forEach { row ->
+        // ② Android 进程：Framework 托管、但不归普通应用包的系统应用 / 框架进程。
+        // 基础判定保持原样（uid < 10000 或拿不到包）；只有当前已提升到“应用”段的
+        // 前台系统应用在这里跳过，避免同一进程同时出现在两段。
+        val androidRows = rows.filter {
+            it.isAndroidProcess && !(
+                it.packageName != null && (
+                    (it.uid ?: 0) >= 10000 ||
+                        (foregroundSet != null && foregroundSet.contains(it.packageName))
+                    )
+                )
+        }
+
+        // 能落到具体包的系统进程（设置、系统 UI、电话等）按包聚合成一个组：
+        // 和“应用 / 后台进程”一样显示应用名、图标，并可在组行展开看同包全部进程。
+        // 只有确实拿不到包归属的框架进程（system_server / zygote / surfaceflinger 等）
+        // 才继续一进程一行。Linux 段不参与这套聚合。
+        val androidPackageRows = androidRows
+            .filter { it.packageName != null }
+            .groupBy { it.packageName!! }
+
+        androidPackageRows.forEach { (pkg, packageRows) ->
+            groups += packageOverviewGroup(
+                kind = ProcessKind.ANDROID,
+                keyPrefix = "android-pkg",
+                pkg = pkg,
+                packageRows = packageRows,
+                processes = processes,
+                networkRates = networkRates,
+                systemUsedMemoryBytes = systemUsedMemoryBytes,
+                totalDiskBytesPerSecond = totalDiskBytesPerSecond,
+                totalNetworkBytesPerSecond = totalNetworkBytesPerSecond
+            ) ?: return@forEach
+        }
+
+        androidRows.filter { it.packageName == null }.forEach { row ->
 
             val process = processes.firstOrNull { it.pid == row.pid && it.startTicks == row.startTicks }
                 ?: return@forEach
@@ -1420,6 +1452,56 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } else {
             "${record.pid}"
         }
+    }
+
+    /**
+     * 把同一个包的多条进程行合成一个组。
+     *
+     * “应用 / 后台进程”和“Android 进程”里能落到具体包的组都走这里，
+     * 保证标题、图标、合计 CPU / 内存 / 磁盘 / 网络的口径完全一致。
+     * [keyPrefix] 只用于区分段，避免同包在不同段产生重复 key。
+     */
+    private fun packageOverviewGroup(
+        kind: ProcessKind,
+        keyPrefix: String,
+        pkg: String,
+        packageRows: List<ProcessRow>,
+        processes: List<ProcessOverviewProcess>,
+        networkRates: Map<Int, Long?>,
+        systemUsedMemoryBytes: Long?,
+        totalDiskBytesPerSecond: Long?,
+        totalNetworkBytesPerSecond: Long?
+    ): ProcessOverviewGroup? {
+
+        val packageProcesses = packageRows.map { row ->
+            processes.firstOrNull { it.pid == row.pid && it.startTicks == row.startTicks }
+                ?: return@map null
+        }.filterNotNull()
+
+        if (packageProcesses.isEmpty()) return null
+
+        val uid = packageRows.firstNotNullOfOrNull { it.uid }
+        val totalCpu = sumFloats(packageProcesses.map { it.cpuPercent })
+        val totalMemory = sumLongs(packageProcesses.map { it.memoryBytes })
+        val totalDisk = sumLongs(packageProcesses.map { it.diskBytesPerSecond })
+        val totalNetwork = uid?.let { networkRates[it] }
+
+        return ProcessOverviewGroup(
+            // key 只跟包和段有关，不随进程增减 / 前后台变化，展开状态才能保持
+            key = "$keyPrefix:$pkg",
+            kind = kind,
+            title = packageRows.firstOrNull { !it.packageLabel.isNullOrBlank() }?.packageLabel ?: pkg,
+            packageName = pkg,
+            uid = uid,
+            processes = packageProcesses,
+            totalCpuPercent = totalCpu,
+            totalMemoryBytes = totalMemory,
+            totalDiskBytesPerSecond = totalDisk,
+            totalNetworkBytesPerSecond = totalNetwork,
+            totalMemoryPercent = processResourcePercent(totalMemory, systemUsedMemoryBytes),
+            totalDiskPercent = processResourcePercent(totalDisk, totalDiskBytesPerSecond),
+            totalNetworkPercent = processResourcePercent(totalNetwork, totalNetworkBytesPerSecond)
+        )
     }
 
     private fun singleProcessGroup(
@@ -3464,7 +3546,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 把 Android 服务才能拿到的字段并进一行。
      *
-     * 只补 Linux 侧**明确回 NOT_AVAILABLE** 的五格：
+     * 只补 Linux 侧**明确回 UNSUPPORTED** 的五格：
      * package_name / target_sdk / description / android_priority / isolation。
      * 调用方已经先用 [AndroidService.prepareRound] 判过"这一行是 Android 进程"，
      * 所以这里只有 Android 进程会进来，Linux 原生进程根本不查。

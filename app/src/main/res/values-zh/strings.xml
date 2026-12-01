@@ -733,7 +733,6 @@
     <string name="svc_service_query_no_shell">没有可用的 shell / root 通道，查不了服务记录。</string>
     <string name="health_ok">正常</string>
     <string name="health_access_denied">无权限</string>
-    <string name="health_no_data">暂无数据</string>
     <string name="health_read_failed">读取失败</string>
     <string name="health_no_baseline">缺少基准采样</string>
     <string name="health_truncated">已截断</string>

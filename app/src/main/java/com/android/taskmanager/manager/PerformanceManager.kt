@@ -15,7 +15,6 @@ import com.android.taskmanager.data.CpuUsagePoint
 import com.android.taskmanager.data.DiskSnapshot
 import com.android.taskmanager.data.GpuSnapshot
 import com.android.taskmanager.data.NetworkSnapshot
-import com.android.taskmanager.data.diskRateTextNice
 import com.android.taskmanager.data.PerformanceSnapshot
 import com.android.taskmanager.data.diskRateText
 import com.android.taskmanager.data.networkRateText
@@ -414,7 +413,7 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         network?.isWired() == true -> AppStrings.s(R.string.perf_type_ethernet)
 
-        // P2P / SoftAP 是独立的 WLAN Direct 类型，UI 仍复用 WLAN 页
+        // P2P / SoftAP 都属于 WLAN Direct 类型，UI 复用 WLAN 页
         network?.isWlanDirect() == true -> AppStrings.s(R.string.perf_type_wlan_direct)
 
         // 无线与"底层没给角色"（老后端 / 调试注入）都落到这里
@@ -739,7 +738,8 @@ class PerformanceManager internal constructor(appContext: Context) {
         // P2P / 热点共享：必须真的建立 / 开启才注册；未连上的 p2p0、没开的热点整条隐藏
         network.isWlanDirect() -> network.isWifiActiveNow() && !network.ssid.isNullOrBlank()
 
-        // 普通 WLAN：连上（底层 active=1 且有 SSID）才注册
+        // 普通 WLAN：连上（底层 active=1 且有 SSID）才注册。
+        // 无权限时无法判断是否连接，整条不显示，不做任何“无权限也保留”的豁免。
         network.isWirelessLan() -> network.isWifiActiveNow() && !network.ssid.isNullOrBlank()
 
         network.isCellular() -> network.hasAddress()
@@ -955,11 +955,16 @@ class PerformanceManager internal constructor(appContext: Context) {
 
             appendDiskRate(buffers, disk.readBytesPerSec, disk.writeBytesPerSec, atMs)
 
+            val preset = DISK_SCALE_PRESETS[buffers.scaleIndex]
+
             charts[key] = DiskChartData(
                 activity = buffers.activity.toList(),
                 read = buffers.readPoints,
                 write = buffers.writePoints,
-                rangeBytesPerSec = buffers.rangeBytesPerSec
+                rangeBytesPerSec = buffers.rangeBytesPerSec,
+                markerFraction = preset.markerBytesPerSec?.let { marker ->
+                    (marker / preset.maxBytesPerSec).toFloat()
+                }
             )
         }
 
@@ -993,6 +998,10 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         if (read == null && write == null) return
 
+        // 绘图周期开始：先处理上一帧留下的"装不下"标志，升一级刻度；
+        // 没有标志时再考虑降一级。新点不参与这次切换 —— 它等会儿才进来。
+        advanceDiskScale(buffers)
+
         // 第一帧的速率是"开机以来累计差分的第一次结算"，它代表的是整段累计量、
         // 不是这一拍的瞬时速度，直接画上去左端就会顶到天花板，与其它图（都从 0 起）
         // 对不上。所以队列为空时垫一对 0 样本，并**丢掉这一帧的真实值**，
@@ -1018,8 +1027,9 @@ class PerformanceManager internal constructor(appContext: Context) {
             buffers.writeSamples.removeFirst()
         }
 
-        // 先定量程，再归一化：这一步做完，下面拿到的每个点都已经是"新量程下的比例"
-        buffers.rangeBytesPerSec = resolveDiskRange(buffers, atMs)
+        // 本帧刻度已经定好：超限的新点按当前上限截断在 100% 画，
+        // 同时把"下一帧开头要升一级"的标志置上。切换和重算留给下一帧。
+        buffers.needsUpscale = diskVisiblePeak(buffers) > buffers.rangeBytesPerSec
 
         val range = buffers.rangeBytesPerSec
 
@@ -1051,32 +1061,88 @@ class PerformanceManager internal constructor(appContext: Context) {
     }
 
     /**
-     * 量程（图顶端那条线代表多少字节/秒）。
+     * 绘图周期开始时的刻度切换：一帧最多动一级。
      *
-     * 升档：这一帧的最大速率超过当前量程的 50% 就抬到下一档，
-     *       抬到"当前速率不超过新量程一半"为止，留足头部空间；
-     * 降档：最近 5 秒的速率都低于当前量程的 10%，就降到
-     *       "这 5 秒的峰值不超过它一半"的最大一档，避免图表一直贴底。
+     * 规则：
+     * - 上一帧留下 [DiskBuffers.needsUpscale] 时，先升到下一组预设刻度；
+     *   升完用新上限重算缓存内的点，若还有旧点超过 100%，标志继续保留，
+     *   下一帧开头再升一级；
+     * - 没有升档标志时，才考虑降档；同样一次只降一级。只有当下一级的上限
+     *   能把最近一段曲线的峰值装在一半以下时才降，避免刚降下去又顶满。
      *
-     * 量程只影响纵轴标尺：历史点存的是绝对速率，换量程后每个点按新标尺重算，
-     * 形状不变、高度等比变化 —— 不会出现"旧点还按旧量程画"的错位。
+     * 新点本身超限时不会在这里升档：它先用当前上限截断在 100% 画出来，
+     * 由 [appendDiskRate] 在末尾把 [DiskBuffers.needsUpscale] 置上。
      */
-    private fun resolveDiskRange(buffers: DiskBuffers, atMs: Long): Double =
+    private fun advanceDiskScale(buffers: DiskBuffers) {
 
-        resolveRateRange(
-            current = buffers.rangeBytesPerSec,
-            first = buffers.readSamples,
-            second = buffers.writeSamples,
-            atMs = atMs
-        )
+        if (buffers.needsUpscale) {
+
+            if (buffers.scaleIndex < DISK_SCALE_PRESETS.lastIndex) {
+
+                buffers.scaleIndex++
+
+                applyDiskPreset(buffers)
+
+                buffers.needsUpscale = diskVisiblePeak(buffers) >
+                    buffers.rangeBytesPerSec
+
+            } else {
+
+                // 已经到最大一组，装不下也只能截断；清掉标志，免得每帧空转。
+                buffers.needsUpscale = false
+            }
+
+            return
+        }
+
+        if (buffers.scaleIndex <= 0) return
+
+        val nextLower = DISK_SCALE_PRESETS[buffers.scaleIndex - 1]
+
+        if (diskVisiblePeak(buffers) <= nextLower.maxBytesPerSec * 0.5) {
+
+            buffers.scaleIndex--
+
+            applyDiskPreset(buffers)
+
+            buffers.needsUpscale = diskVisiblePeak(buffers) >
+                buffers.rangeBytesPerSec
+        }
+    }
+
+    /** 把 [DiskBuffers.scaleIndex] 对应的上限写回缓存。 */
+    private fun applyDiskPreset(buffers: DiskBuffers) {
+
+        buffers.rangeBytesPerSec =
+            DISK_SCALE_PRESETS[buffers.scaleIndex].maxBytesPerSec
+    }
 
     /**
-     * 两条速率序列共用一套量程算法（磁盘读写、网卡收发都是这个形状）。
+     * 当前图表实际会显示的那一段曲线的峰值。
      *
-     * 升档：这一帧的峰值超过当前量程的 50% 就抬到阶梯上的下一档，
-     *       抬到"峰值不超过新量程一半"为止，留足头部空间；
-     * 降档：最近 5 秒的速率都低于当前量程的 10% 才降，
-     *       降到"这 5 秒的峰值不超过它一半"的最大一档，避免图表一直贴底。
+     * 曲线缓存有 512 点，页面只画最近 60 点；降档和"还有没有旧点超限"都只
+     * 看这 60 点，避免一根早已滚出画面的尖峰把量程长期钉在高位。
+     */
+    private fun diskVisiblePeak(buffers: DiskBuffers): Double {
+
+        val reads = buffers.readSamples.takeLast(RATE_VISIBLE_POINTS)
+
+        val writes = buffers.writeSamples.takeLast(RATE_VISIBLE_POINTS)
+
+        return maxOf(
+            reads.maxOfOrNull { it.bytesPerSec } ?: 0.0,
+            writes.maxOfOrNull { it.bytesPerSec } ?: 0.0
+        )
+    }
+
+    /**
+     * 网卡收发速率的量程算法。
+     *
+     * 升档：最新值或"图上仍显示的历史最大值"超过当前量程的 50% 就抬到阶梯上的
+     *       下一档，抬到峰值不超过新量程一半为止，留足头部空间；
+     * 降档：最近 5 秒的速率都低于当前量程的 10% 才降，并且新量程必须仍能装下
+     *       图上缓存里的历史最大值（同样留一半头部），不能为了贴底把旧点顶出图。
+     *       历史最大值滚出绘制窗口后，才允许继续往下降。
      * 量程只影响纵轴标尺：曲线里存的是绝对速率，换量程后按新标尺重算，
      * 形状不变、高度等比变化。
      */
@@ -1092,10 +1158,16 @@ class PerformanceManager internal constructor(appContext: Context) {
             second.lastOrNull()?.bytesPerSec ?: 0.0
         )
 
-        // 升档
-        if (latest > current * PROMOTE_FRACTION) {
+        // 图上真正还会画出来的那一段历史；旧点滚出窗口后不再参与约束。
+        val historyPeak = maxOf(
+            first.takeLast(RATE_VISIBLE_POINTS).maxOfOrNull { it.bytesPerSec } ?: 0.0,
+            second.takeLast(RATE_VISIBLE_POINTS).maxOfOrNull { it.bytesPerSec } ?: 0.0
+        )
 
-            val needed = latest / HEADROOM_FRACTION
+        // 升档：新值冲过中线，或者缓存里还有旧点装不下，都要抬量程。
+        if (latest > current * PROMOTE_FRACTION || historyPeak > current) {
+
+            val needed = maxOf(latest, historyPeak) / HEADROOM_FRACTION
 
             // 阶梯一直生成到 1 TB/秒，正常设备顶不到头；真顶到了就停在最后一档，
             // 不再按"当前 × 2 / 需求值"临时造量程 —— 那样上限会冒出 123.3 MB/秒 这类数
@@ -1118,8 +1190,13 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         if (current <= MIN_DISK_RANGE_BYTES_PER_SEC) return current
 
-        return DISK_RANGE_LADDER.lastOrNull { it < current && it >= peak / HEADROOM_FRACTION }
-            ?: MIN_DISK_RANGE_BYTES_PER_SEC
+        // 新量程既要装下最近 5 秒的峰值，也要装下图里还没滚出去的历史最大值。
+        val needed = maxOf(peak, historyPeak) / HEADROOM_FRACTION
+
+        // 找不到"比当前小、又装得下旧点"的档位就保持当前量程。
+        // 这里绝不能兜底到最小档，否则缓存里的 1 Mbps 会被 819 Kbps 的上限顶出图外。
+        return DISK_RANGE_LADDER.lastOrNull { it < current && it >= needed }
+            ?: current
     }
 
     /** 绝对速率 -> 占当前量程的百分比（0..100）。 */
@@ -1253,8 +1330,9 @@ class PerformanceManager internal constructor(appContext: Context) {
     }
 
     /**
-     * 收发速率入队：两个值都缺失就整帧丢弃（那是"这一轮没采到"）；
+     * 收发速率入队：两个值都缺失就整帧丢弃（那是"这一轮没采到"，图表保持暂停）；
      * 队列为空时垫一对 0 起点并丢掉首帧真实值，与磁盘速率图同一套规矩。
+     * 单方向缺失（很少见）才按 0 画，不影响另一条线的连续性。
      */
     private fun appendNetworkRate(
         buffers: NetworkBuffers,
@@ -1362,6 +1440,17 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         var rangeBytesPerSec: Double = MIN_DISK_RANGE_BYTES_PER_SEC
 
+        /** 当前处在 [DISK_SCALE_PRESETS] 的哪一组刻度。 */
+        var scaleIndex: Int = 0
+
+        /**
+         * 上一帧有数据点超过当前上限，下一帧绘制前要先升一级。
+         *
+         * 这个标志只记"还有旧点没装下"；新点自己超限时也会把它置上，
+         * 但本帧仍然按旧上限截断在 100% 画。
+         */
+        var needsUpscale: Boolean = false
+
         /** 已归一化的读 / 写曲线，供页面直接画。 */
         var readPoints: List<CpuUsagePoint> = emptyList()
 
@@ -1370,7 +1459,7 @@ class PerformanceManager internal constructor(appContext: Context) {
         /**
          * 清空这段历史，回到"刚插上一块新盘"的状态。
          *
-         * 量程也一并回到最小档：新盘的速率与旧盘无关，接着旧盘的大档会把
+         * 量程也一并回到最前一组：新盘的速率与旧盘无关，接着旧盘的大刻度会把
          * 纵轴压得看不见起伏。清空后第一帧照常垫 0 起点（见 appendDiskRate）。
          */
         fun reset() {
@@ -1378,6 +1467,8 @@ class PerformanceManager internal constructor(appContext: Context) {
             readSamples.clear()
             writeSamples.clear()
             rangeBytesPerSec = MIN_DISK_RANGE_BYTES_PER_SEC
+            scaleIndex = 0
+            needsUpscale = false
             readPoints = emptyList()
             writePoints = emptyList()
         }
@@ -1457,6 +1548,56 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         /** 降档观察窗口：5 秒。 */
         const val DEMOTE_WINDOW_MS = 5_000L
+
+        /** 速率图实际绘制的点数；升降档的"历史最大值"都只看这一段。 */
+        const val RATE_VISIBLE_POINTS = 60
+
+        /**
+         * 磁盘速率图的固定刻度组：上限 + 中线。
+         *
+         * 中线为 null 时这一档不画中线（初始 100 KB/秒 就是这一种）。
+         * 顺序必须从低到高，升档/降档每次只移动一格。
+         */
+        private data class DiskScalePreset(
+            val maxBytesPerSec: Double,
+            val markerBytesPerSec: Double?
+        )
+
+        private val DISK_SCALE_PRESETS: List<DiskScalePreset> = listOf(
+
+            // 初始：最高 100 KB/秒，无中线
+            DiskScalePreset(100.0 * 1024.0, null),
+
+            // 最高 500 KB/秒，中线 450 KB/秒
+            DiskScalePreset(500.0 * 1024.0, 450.0 * 1024.0),
+
+            // 最高 1 MB/秒，中线 800 KB/秒
+            DiskScalePreset(1.0 * 1024.0 * 1024.0, 800.0 * 1024.0),
+
+            // 最高 10 MB/秒，中线 7 MB/秒
+            DiskScalePreset(10.0 * 1024.0 * 1024.0, 7.0 * 1024.0 * 1024.0),
+
+            // 最高 100 MB/秒，中线 60 MB/秒
+            DiskScalePreset(100.0 * 1024.0 * 1024.0, 60.0 * 1024.0 * 1024.0),
+
+            // 最高 200 MB/秒，中线 125 MB/秒
+            DiskScalePreset(200.0 * 1024.0 * 1024.0, 125.0 * 1024.0 * 1024.0),
+
+            // 最高 500 MB/秒，中线 200 MB/秒
+            DiskScalePreset(500.0 * 1024.0 * 1024.0, 200.0 * 1024.0 * 1024.0),
+
+            // 最高 1 GB/秒，中线 300 MB/秒
+            DiskScalePreset(
+                1.0 * 1024.0 * 1024.0 * 1024.0,
+                300.0 * 1024.0 * 1024.0
+            ),
+
+            // 最高 10 GB/秒，中线 2 GB/秒
+            DiskScalePreset(
+                10.0 * 1024.0 * 1024.0 * 1024.0,
+                2.0 * 1024.0 * 1024.0 * 1024.0
+            )
+        )
 
         /**
          * 量程阶梯：1 / 2.5 / 5 × 10^n 个 100 KB，也就是
@@ -1616,33 +1757,38 @@ internal object ChartViewStore {
  * @param read            读取速率曲线（percent；kernelPercent 里带同一时刻的写入比例）
  * @param write           写入速率曲线（percent）
  * @param rangeBytesPerSec 当前量程（图顶端那条线 = 多少字节/秒）
+ * @param markerFraction  中线在量程里的比例；null = 这一档没有中线
  */
 data class DiskChartData(
     val activity: List<CpuUsagePoint>,
     val read: List<CpuUsagePoint>,
     val write: List<CpuUsagePoint>,
-    val rangeBytesPerSec: Double
+    val rangeBytesPerSec: Double,
+    val markerFraction: Float? = null
 ) {
 
     /** 图右上角的量程文案，例 `100 KB/秒`。 */
     fun rangeText(): String = diskRateText(rangeBytesPerSec)
 
     /**
-     * 60% 那条线旁边的文案：量程的 60%，收成整齐的数（例 `600 KB/秒`、`1.5 MB/秒`）。
+     * 中线旁边的文案：就是这一档预设的中线值本身。
      *
-     * 线的位置仍按精确的 60% 画，只是文字取整到一位有效数字，
-     * 免得 1 MB 的量程标出一条 `614 KB/秒` 这种读起来别扭的数。
+     * 不做"取整到好看数"的二次处理：预设值已经是 450 KB、60 MB 这种整数，
+     * 再取整会把 60 MB 变成 60,000,000 字节，按 1024 进制显示又变成 57.2 MB。
      */
-    fun sixtyPercentText(): String = diskRateTextNice(rangeBytesPerSec * 0.6)
+    fun markerText(): String? = markerFraction?.let { fraction ->
+        diskRateText(rangeBytesPerSec * fraction.toDouble())
+    }
 
     companion object {
 
-        /** 还没有采样时的空壳（量程用默认 100 KB/秒，页面据此先画出标尺）。 */
+        /** 还没有采样时的空壳（量程用默认 100 KB/秒，无中线）。 */
         val EMPTY: DiskChartData = DiskChartData(
             activity = emptyList(),
             read = emptyList(),
             write = emptyList(),
-            rangeBytesPerSec = 100.0 * 1024.0
+            rangeBytesPerSec = 100.0 * 1024.0,
+            markerFraction = null
         )
     }
 }
@@ -1652,6 +1798,7 @@ data class DiskChartData(
  *
  * 与 [DiskChartData] 同一个契约：曲线已经是"当前量程下的百分比"，
  * 页面按 0..100 画；量程与 60% 标注直接取这里的文案。
+ * 网卡中线保持固定 60%，不参与磁盘那套预设刻度组。
  *
  * @param send            发送速率曲线（percent，粉色那条）
  * @param receive         接收速率曲线（percent，紫色那条）

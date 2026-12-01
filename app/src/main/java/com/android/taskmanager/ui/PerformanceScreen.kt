@@ -84,7 +84,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 
-import androidx.compose.material.icons.Icons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -115,6 +114,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -1710,7 +1710,7 @@ private fun gpuClipboardText(gpu: GpuSnapshot?): String {
  * 手机网络与以太网四行（去掉 SSID 与信号强度）。
  *
  * 顺序与截图一致；取值一律走 [NetworkSnapshot] 的文案方法 ——
- * 底层现在只发适配器名，其余读不到就写"不支持"，接了字段以后这边不用改。
+ * 有值就显示；没权限 / 缺基准写 "-"，平台确实没有才写「不支持」。
  * AppStrings.s(R.string.perf_connection_type)由模型层按类型兜底：手机网络写「手机网络」、以太网写「以太网」，
  * 底层真给了值（制式 / 网口标准）就显示那个值。
  */
@@ -2354,8 +2354,8 @@ private fun HardwareDetail(
                 modifier = Modifier.height(4.dp)
             )
 
-            // 读取 = 总利用率那条线的样式；写入 = 内核时间那条线的样式；
-            // 60% 处一条横线，旁边标注"量程的 60% 是多少"。
+            // 读取 = 实线 + 淡填充；写入 = 短虚线、无填充；
+            // 中线按当前刻度组画，初始 100 KB/秒 档没有中线。
             DiskRateChart(
                 charts = diskData?.charts ?: DiskChartData.EMPTY,
 
@@ -2495,7 +2495,13 @@ private fun HardwareDetail(
                 }
 
                 CpuDetailList(
-                    lines = detailLines
+                    lines = detailLines,
+
+                    signalPercent = if (kind == HardwareKind.NETWORK) {
+                        network?.signalPercent
+                    } else {
+                        null
+                    }
                 )
 
                 // 空白预留区：只在宽屏留，靠 weight 吃掉剩余宽度，位置随前两块自动变化
@@ -2538,7 +2544,13 @@ private fun HardwareDetail(
                 DataPanel {
 
                     CpuDetailList(
-                        lines = detailLines
+                        lines = detailLines,
+
+                        signalPercent = if (kind == HardwareKind.NETWORK) {
+                            network?.signalPercent
+                        } else {
+                            null
+                        }
                     )
                 }
             }
@@ -2835,6 +2847,25 @@ private fun CpuStatCell(
 }
 
 /**
+ * 信号强度图标：直接用 Android 原生的 0～4 格 WiFi 扇面。
+ *
+ * 0～19% 空扇面，20～39% 一格，40～59% 两格，60～79% 三格，80% 以上满格。
+ * 只在有真实百分比时显示；缺值时保持原来的 "-" / 「不支持」，不画一个假 0 格图标。
+ */
+private fun wifiSignalIcon(percent: Float): Int {
+
+    val value = percent.coerceIn(0f, 100f)
+
+    return when {
+        value < 20f -> R.drawable.ic_wifi_signal_0
+        value < 40f -> R.drawable.ic_wifi_signal_1
+        value < 60f -> R.drawable.ic_wifi_signal_2
+        value < 80f -> R.drawable.ic_wifi_signal_3
+        else -> R.drawable.ic_wifi_signal_4
+    }
+}
+
+/**
  * 统计区中间块：竖排的「内容: 数据」，全部小字。
  *
  * 标签用弱化色、数据用正常色，靠颜色分层就够读，不需要再加分隔线。
@@ -2845,6 +2876,7 @@ private fun CpuStatCell(
 @Composable
 private fun CpuDetailList(
     lines: List<Pair<String, String>>,
+    signalPercent: Float? = null,
     modifier: Modifier = Modifier
 ) {
 
@@ -2871,6 +2903,27 @@ private fun CpuDetailList(
                 Spacer(
                     modifier = Modifier.width(4.dp)
                 )
+
+                // 信号强度这一行在数值前加一档 WiFi 扇面；其它行没有图标。
+                if (
+                    signalPercent != null &&
+                    label == AppStrings.s(R.string.perf_signal_strength)
+                ) {
+
+                    Icon(
+                        painter = painterResource(wifiSignalIcon(signalPercent)),
+
+                        contentDescription = null,
+
+                        tint = MaterialTheme.colorScheme.onSurface,
+
+                        modifier = Modifier.size(14.dp)
+                    )
+
+                    Spacer(
+                        modifier = Modifier.width(3.dp)
+                    )
+                }
 
                 Text(
                     text = value,
@@ -3061,14 +3114,15 @@ private fun ChartCornerRow(left: String) {
  * 磁盘传输速率图（主图的 1/4 高）。
  *
  * 两条曲线两种样式，和 CPU 那张大图的语言一致：
- * - 读取 = 总利用率那条线（主色实线 + 淡色填充）；
- * - 写入 = 内核时间那条线（更暗的线 + 更暗的填充，画在下层）。
+ * - 读取 = 主色实线 + 淡色填充；
+ * - 写入 = 更暗的虚线，不铺填充，画在下层。
  *
- * 纵轴不是固定 100%：量程由管理器按"超过一半就升档、5 秒都低于 10% 就降档"维护，
+ * 纵轴是预置刻度组：100 KB、500 KB、1 MB、10 MB、100 MB、200 MB、500 MB、1 GB、10 GB。
+ * 超限的点先按当前上限截断在 100%，下一帧开头才升一级并重算所有历史点；
+ * 中线位置由当前刻度组决定，100 KB 这一档没有中线。
  * 传进来的点已经按当前量程归一化，所以这里只管按 0..100 画。
  *
- * 60% 处画一条横线并标注"量程的 60% 是多少"——这条线是升档的预警线：
- * 曲线顶到它，下一帧量程就会抬一档。
+ * 中线旁边标注"当前中线代表多少字节/秒"；线位置由 [DiskChartData.markerFraction] 决定。
  */
 @Composable
 private fun DiskRateChart(
@@ -3161,25 +3215,37 @@ private fun DiskRateChart(
                 return@Canvas
             }
 
-            // 写入先画（下层色带），读取后画（上层曲线）
+            // 写入只画短虚线，不铺曲线下方的色带；读取是实线 + 淡填充。
             if (writeVisible.size >= 2) {
 
-                drawKernelBand(
-                    percents = writeVisible.map { it.percent },
+                val path = Path()
 
-                    startSlot = startSlot,
+                writeVisible.forEachIndexed { index, point ->
 
-                    slotWidth = slotWidth,
+                    val x = (startSlot + index) * slotWidth
 
-                    left = 0f,
+                    val y = yOf(point.percent)
 
-                    bottom = size.height - inset,
+                    if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
 
-                    yOf = yOf,
+                drawPath(
+                    path = path,
 
-                    fill = writeColor.copy(alpha = 0.28f),
+                    color = writeColor,
 
-                    stroke = writeColor
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(
+                        width = 1.5.dp.toPx(),
+
+                        cap = StrokeCap.Round,
+
+                        join = androidx.compose.ui.graphics.StrokeJoin.Round,
+
+                        // 写入用短虚线，与读取的实线区分开
+                        pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                            floatArrayOf(4.dp.toPx(), 3.dp.toPx())
+                        )
+                    )
                 )
             }
 
@@ -3228,47 +3294,53 @@ private fun DiskRateChart(
             }
         }
 
-        // 60% 预警线：0.4 的顶部空白 = 60% 处（0 在底、100 在顶）
-        Column(
-            modifier = Modifier.fillMaxSize()
-        ) {
+        // 中线只在当前刻度组给出中线时画；初始 100 KB/秒 这一档没有中线。
+        // 顶部空白 = 1 - markerFraction，底部空白 = markerFraction（0 在底、100 在顶）。
+        charts.markerFraction?.let { fraction ->
 
-            Spacer(
-                modifier = Modifier.weight(0.4f)
-            )
+            val marker = fraction.coerceIn(0.01f, 0.99f)
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier.fillMaxSize()
             ) {
 
-                HorizontalDivider(
-                    modifier = Modifier.weight(1f),
-
-                    thickness = 1.dp,
-
-                    color = markerColor.copy(alpha = 0.45f)
+                Spacer(
+                    modifier = Modifier.weight(1f - marker)
                 )
 
-                Text(
-                    text = charts.sixtyPercentText(),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
 
-                    style = MaterialTheme.typography.bodySmall,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
 
-                    fontSize = 9.sp,
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
 
-                    color = markerColor,
+                        thickness = 1.dp,
 
-                    maxLines = 1,
+                        color = markerColor.copy(alpha = 0.45f)
+                    )
 
-                    modifier = Modifier.padding(start = 4.dp, end = 2.dp)
+                    Text(
+                        text = charts.markerText() ?: "",
+
+                        style = MaterialTheme.typography.bodySmall,
+
+                        fontSize = 9.sp,
+
+                        color = markerColor,
+
+                        maxLines = 1,
+
+                        modifier = Modifier.padding(start = 4.dp, end = 2.dp)
+                    )
+                }
+
+                Spacer(
+                    modifier = Modifier.weight(marker)
                 )
             }
-
-            Spacer(
-                modifier = Modifier.weight(0.6f)
-            )
         }
     }
 }
@@ -3277,7 +3349,7 @@ private fun DiskRateChart(
  * 磁盘页的统计块：两行四格。
  *
  * 第一行是"忙不忙"（活动时间 / 平均响应时间）；第二行是吞吐（读取 / 写入速度），
- * 两格左边各有一条竖线，颜色直接借用两张曲线的颜色：读取 = 主色，写入 = 内核线的暗色。
+ * 两格左边各有一条竖线示范：读取 = 实线，写入 = 虚线，颜色与图上曲线一致。
  * 竖线让"这格数值对应图上哪条线"一眼就能对上，不用再去看图例。
  */
 @Composable
@@ -3315,7 +3387,13 @@ private fun DiskSummaryBlock(
 
             DiskStatCell(AppStrings.s(R.string.perf_read_speed), data.readSpeedText(), wide, readColor)
 
-            DiskStatCell(AppStrings.s(R.string.perf_write_speed), data.writeSpeedText(), wide, writeColor)
+            DiskStatCell(
+                AppStrings.s(R.string.perf_write_speed),
+                data.writeSpeedText(),
+                wide,
+                writeColor,
+                dashedBar = true
+            )
         }
     }
 }
@@ -3326,7 +3404,8 @@ private fun DiskStatCell(
     label: String,
     value: String,
     wide: Boolean,
-    barColor: Color? = null
+    barColor: Color? = null,
+    dashedBar: Boolean = false
 ) {
 
     Row(
@@ -3335,13 +3414,35 @@ private fun DiskStatCell(
 
         if (barColor != null) {
 
-            // 竖线横跨"标题 + 正文"高度，看得见但不抢字
-            Box(
+            // 这格对应图上哪条曲线。读取画实线，写入画虚线，和速率图一致。
+            Canvas(
                 modifier = Modifier
-                    .width(2.dp)
+                    .width(3.dp)
                     .height(26.dp)
-                    .background(barColor, RoundedCornerShape(1.dp))
-            )
+            ) {
+
+                val strokeWidth = 2.dp.toPx()
+
+                drawLine(
+                    color = barColor,
+
+                    start = Offset(size.width / 2f, 0f),
+
+                    end = Offset(size.width / 2f, size.height),
+
+                    strokeWidth = strokeWidth,
+
+                    cap = StrokeCap.Round,
+
+                    pathEffect = if (dashedBar) {
+                        androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                            floatArrayOf(3.dp.toPx(), 2.dp.toPx())
+                        )
+                    } else {
+                        null
+                    }
+                )
+            }
 
             Spacer(
                 modifier = Modifier.width(6.dp)
@@ -3379,7 +3480,7 @@ private fun DiskStatCell(
  * WLAN 页的统计块：发送 / 接收两格竖排，每格左边一条竖色线（颜色对应后续图里的两条曲线）。
  *
  * 版式照截图：小字标签在上、大字号数值在下；取值走 [NetworkSnapshot] 的 sendText / receiveText ——
- * 当前底层没有计数，两者都是 `0 Kbps`，接了计数以后这边不用改。
+ * 有值写值，没权限 / 缺基准写 "-"，平台不支持写「不支持」，不会拿 0 顶替。
  * 竖线让"这格数对应图里哪条线"一眼能对上，和磁盘统计块同一套语言。
  */
 @Composable

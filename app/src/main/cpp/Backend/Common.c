@@ -146,7 +146,7 @@ int count_directory_entries(const char *path)
 // 与 virtualization（虚拟化方案）。现在回 UNSUPPORTED，客户端按没值处理。
 //
 // 采集全是只读文件：提权身份能读得更全；cpufreq / cache 节点在部分机型上对应用身份不可读，
-// 那就回 !NOT_AVAILABLE，不拿 0 顶替。
+// 那就回 !UNSUPPORTED，不拿 0 顶替。
 // ============================================================
 
 /** 单调毫秒（算两次 CPU 采样隔了多久）。 */

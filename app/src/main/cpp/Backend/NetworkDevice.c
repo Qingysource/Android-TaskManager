@@ -915,18 +915,29 @@ static void net_standard_from_rate_text(const char *text, char *out, int capacit
 }
 
 
-static void net_read_iw_link(const char *iface, TmNetLink *out)
+static bool net_text_denied(const char *text)
+{
+    return strstr(text, "Permission denied") != NULL
+        || strstr(text, "Operation not permitted") != NULL
+        || strstr(text, "inaccessible or not found") != NULL
+        || strstr(text, "not found") != NULL;
+}
+
+
+static bool net_read_iw_link(const char *iface, TmNetLink *out)
 {
     memset(out, 0, sizeof(*out));
 
     char command[128];
 
-    snprintf(command, sizeof(command), "iw dev %s link 2>/dev/null", iface);
+    // 保留 stderr：普通应用 / shell 身份常常连 iw 都执行不了，
+    // 这不是“没有 SSID”，而是“有这项数据、当前身份拿不到”。
+    snprintf(command, sizeof(command), "iw dev %s link 2>&1", iface);
 
     FILE *file = popen(command, "r");
 
     if (file == NULL) {
-        return;
+        return true;
     }
 
     char text[2048];
@@ -947,6 +958,8 @@ static void net_read_iw_link(const char *iface, TmNetLink *out)
     text[total] = '\0';
 
     pclose(file);
+
+    bool denied = net_text_denied(text);
 
     // 没连上时输出是 "Not connected."，三个字段自然都取不到
     net_find_value(text, "SSID:", out->ssid, (int) sizeof(out->ssid));
@@ -979,6 +992,8 @@ static void net_read_iw_link(const char *iface, TmNetLink *out)
         net_standard_from_rate_text(tx, out->link_standard,
                                     (int) sizeof(out->link_standard));
     }
+
+    return denied;
 }
 
 
@@ -989,16 +1004,16 @@ static void net_read_iw_link(const char *iface, TmNetLink *out)
  * 但 `info` 里仍有 `type AP` 和热点 SSID；只看 link 会把热点整条漏掉。
  * 这里只补 link 没给到的字段，不覆盖已经拿到的链路 SSID。
  */
-static void net_read_iw_info(const char *iface, TmNetLink *out)
+static bool net_read_iw_info(const char *iface, TmNetLink *out)
 {
     char command[128];
 
-    snprintf(command, sizeof(command), "iw dev %s info 2>/dev/null", iface);
+    snprintf(command, sizeof(command), "iw dev %s info 2>&1", iface);
 
     FILE *file = popen(command, "r");
 
     if (file == NULL) {
-        return;
+        return true;
     }
 
     char text[2048];
@@ -1020,6 +1035,8 @@ static void net_read_iw_info(const char *iface, TmNetLink *out)
 
     pclose(file);
 
+    bool denied = net_text_denied(text);
+
     char value[64];
 
     if (net_find_value(text, "type", value, (int) sizeof(value))) {
@@ -1030,6 +1047,8 @@ static void net_read_iw_info(const char *iface, TmNetLink *out)
         && net_find_value(text, "ssid", value, (int) sizeof(value))) {
         snprintf(out->ssid, sizeof(out->ssid), "%s", value);
     }
+
+    return denied;
 }
 
 
@@ -1505,30 +1524,82 @@ static TmNetSample *net_sample_slot(const char *iface)
 
 
 /**
+ * 读一个网卡累计计数，并把“为什么没读到”单独带出来。
+ *
+ * `statistics/rx_bytes` 这类文件在普通应用身份下经常被 SELinux 拒掉；
+ * 这与“首帧还没有基准”是两回事：前者提权后就能读，后者再采一帧就有。
+ */
+static bool net_read_counter(const char *path, double *out, const char **missing)
+{
+    *missing = NULL;
+
+    FILE *file = fopen(path, "r");
+
+    if (file == NULL) {
+
+        if (errno == EACCES || errno == EPERM) {
+            *missing = TM_FIELD_STATUS_ACCESS_DENIED;
+        } else if (errno == ENOENT || errno == ENOTDIR || errno == ENODEV) {
+            *missing = TM_FIELD_STATUS_UNSUPPORTED;
+        } else {
+            *missing = TM_FIELD_STATUS_READ_FAILED;
+        }
+
+        return false;
+    }
+
+    double value = 0.0;
+
+    int matched = fscanf(file, "%lf", &value);
+
+    bool bad = (matched != 1 || value < 0.0);
+
+    fclose(file);
+
+    if (bad) {
+        *missing = TM_FIELD_STATUS_READ_FAILED;
+        return false;
+    }
+
+    *out = value;
+
+    return true;
+}
+
+
+/**
  * 收发速率：读统计计数，与上一轮相除得到字节/秒。
  *
- * 与磁盘的 measure_disk_io 同一个口径：首帧没有基准 → has=false（不发 0，发 NO_BASELINE）；
- * 计数器倒退（接口重建）→ 当轮作废并重记基准。
- * 两次请求的间隔就是窗口（UI 更新档位 0.5 / 1 / 4 秒），所以窗口抖动不影响速率本身。
+ * 与磁盘的 measure_disk_io 同一个口径：
+ *   - 首帧没有基准 → 该方向 rate 保持 -1，状态 NO_BASELINE；
+ *   - 计数器倒退（接口重建）→ 当轮作废并重记基准；
+ *   - 计数器打不开（权限 / 节点消失）→ 保留具体状态，不能一律当“缺基准”。
+ * 两次请求的间隔就是窗口（UI 更新档位 0.5 / 1 / 4 秒），窗口抖动不影响速率本身。
  */
-static bool net_measure_rate(const char *iface_path, const char *iface,
-                             double *rx_rate, double *tx_rate)
+static void net_measure_rate(const char *iface_path, const char *iface,
+                             double *rx_rate, double *tx_rate,
+                             const char **rx_status, const char **tx_status)
 {
     char path[TM_PATH_MAX];
+
+    *rx_rate = -1.0;
+    *tx_rate = -1.0;
+    *rx_status = NULL;
+    *tx_status = NULL;
 
     double rx = 0.0;
     double tx = 0.0;
 
     snprintf(path, sizeof(path), "%s/statistics/rx_bytes", iface_path);
 
-    bool has_rx = read_first_number(path, &rx);
+    bool has_rx = net_read_counter(path, &rx, rx_status);
 
     snprintf(path, sizeof(path), "%s/statistics/tx_bytes", iface_path);
 
-    bool has_tx = read_first_number(path, &tx);
+    bool has_tx = net_read_counter(path, &tx, tx_status);
 
     if (!has_rx && !has_tx) {
-        return false;
+        return;
     }
 
     long long now = net_now_ms();
@@ -1559,17 +1630,24 @@ static bool net_measure_rate(const char *iface_path, const char *iface,
             slot->at_ms = now;
             slot->valid = true;
 
-            return true;
+            return;
         }
     }
 
-    // 首帧 / 计数倒退 / 两次采样贴得太近：只重记基准，本轮不给速率
+    // 首帧 / 计数倒退 / 两次采样贴得太近：只重记基准，本轮不给速率。
+    // 这里只给“读成功”的方向盖 NO_BASELINE；读失败的方向保留权限 / 读失败状态。
+    if (has_rx) {
+        *rx_status = TM_FIELD_STATUS_NO_BASELINE;
+    }
+
+    if (has_tx) {
+        *tx_status = TM_FIELD_STATUS_NO_BASELINE;
+    }
+
     slot->rx_bytes = (unsigned long long) rx;
     slot->tx_bytes = (unsigned long long) tx;
     slot->at_ms = now;
     slot->valid = true;
-
-    return false;
 }
 
 /**
@@ -1709,10 +1787,21 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
         if (ipv4[0] != '\0') {
             device_put(&out[i], "ipv4", ipv4);
+        } else {
+            // 地址是“现在还没分到”而不是平台没有：DHCP / 重连后会出现，UI 写 "-"
+            device_put_value(&out[i], "ipv4",
+                             query_value_none(has_data_address < 0
+                                              ? TM_QUERY_READ_FAILED
+                                              : TM_QUERY_NO_BASELINE));
         }
 
         if (ipv6[0] != '\0') {
             device_put(&out[i], "ipv6", ipv6);
+        } else {
+            device_put_value(&out[i], "ipv6",
+                             query_value_none(has_data_address < 0
+                                              ? TM_QUERY_READ_FAILED
+                                              : TM_QUERY_NO_BASELINE));
         }
 
         // "这条链路是不是真在用"：手机网络有一大串已 up 的 rmnetXX 只挂着 fe80::，
@@ -1720,7 +1809,7 @@ int build_network_devices(TmOutDevice *out, int capacity,
         if (has_data_address >= 0) {
 
             device_put_value(&out[i], "has_data_address",
-                             query_value_int(has_data_address ? 1 : 0, TM_QUERY_NOT_AVAILABLE));
+                             query_value_int(has_data_address ? 1 : 0, TM_QUERY_UNSUPPORTED));
         }
 
         // 无线三项：只有无线接口才有意义（有线 / 移动网络不去跑 iw）
@@ -1732,10 +1821,10 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
         if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
 
-            net_read_iw_link(devices[i].name, &link);
+            bool iw_denied = net_read_iw_link(devices[i].name, &link);
 
             // 热点接口的 link 输出是 "Not connected"，SSID / type 只在 info 里
-            net_read_iw_info(devices[i].name, &link);
+            iw_denied = net_read_iw_info(devices[i].name, &link) || iw_denied;
 
             net_wifi_function_of(devices[i].name, &link,
                                  wifi_function, (int) sizeof(wifi_function),
@@ -1746,10 +1835,17 @@ int build_network_devices(TmOutDevice *out, int capacity,
             }
 
             device_put_value(&out[i], "wifi_active",
-                             query_value_int(wifi_active ? 1 : 0, TM_QUERY_NOT_AVAILABLE));
+                             query_value_int(wifi_active ? 1 : 0, TM_QUERY_UNSUPPORTED));
 
             if (link.ssid[0] != '\0') {
                 device_put(&out[i], "ssid", link.ssid);
+            } else {
+                // iw 都执行不了（普通应用 / shell）→ 权限不足，提权后可读；
+                // iw 能跑但没连上 → 只是当前没有链路，属于暂时的“缺基准”。
+                device_put_value(&out[i], "ssid",
+                                 query_value_none(iw_denied
+                                                  ? TM_QUERY_ACCESS_DENIED
+                                                  : TM_QUERY_NO_BASELINE));
             }
 
             // 热点 / P2P GO 的 link 没有 tx bitrate：热点读 hostapd 配置，
@@ -1770,6 +1866,13 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
             if (link.link_standard[0] != '\0') {
                 device_put(&out[i], "link_type", link.link_standard);
+            } else {
+                // 802.11 代际也来自 `iw link` 的 tx bitrate：普通身份跑不了 iw 时
+                // 是“有这项、没权限”，不是平台没有 802.11 标准。
+                device_put_value(&out[i], "link_type",
+                                 query_value_none(iw_denied
+                                                  ? TM_QUERY_ACCESS_DENIED
+                                                  : TM_QUERY_NO_BASELINE));
             }
 
             if (link.freq_mhz[0] != '\0') {
@@ -1793,21 +1896,32 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
             if (has_signal) {
                 device_put_value(&out[i], "signal_percent",
-                                 query_value_float(true, signal, 0, TM_QUERY_NOT_AVAILABLE));
+                                 query_value_float(true, signal, 0, TM_QUERY_UNSUPPORTED));
+            } else {
+                device_put_value(&out[i], "signal_percent",
+                                 query_value_none(iw_denied
+                                                  ? TM_QUERY_ACCESS_DENIED
+                                                  : TM_QUERY_NO_BASELINE));
             }
         }
 
         // 收发速率
-        double rx_rate = 0.0;
-        double tx_rate = 0.0;
+        double rx_rate = -1.0;
+        double tx_rate = -1.0;
 
-        bool has_rate = net_measure_rate(devices[i].path, devices[i].name, &rx_rate, &tx_rate);
+        const char *rx_status = NULL;
+        const char *tx_status = NULL;
+
+        net_measure_rate(devices[i].path, devices[i].name,
+                         &rx_rate, &tx_rate, &rx_status, &tx_status);
 
         device_put_int(&out[i], "receive_bytes_per_sec",
-                       has_rate ? (long long) rx_rate : -1, TM_FIELD_STATUS_NO_BASELINE);
+                       (long long) rx_rate,
+                       rx_status != NULL ? rx_status : TM_FIELD_STATUS_NO_BASELINE);
 
         device_put_int(&out[i], "send_bytes_per_sec",
-                       has_rate ? (long long) tx_rate : -1, TM_FIELD_STATUS_NO_BASELINE);
+                       (long long) tx_rate,
+                       tx_status != NULL ? tx_status : TM_FIELD_STATUS_NO_BASELINE);
     }
 
     return limit;

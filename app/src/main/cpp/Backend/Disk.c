@@ -1536,12 +1536,12 @@ int build_disk_devices(TmOutDevice *out, int capacity,
             capacity_bytes = (long long) (sectors * (double) TM_DISK_SECTOR_BYTES);
         }
 
-        device_put_int(device, "capacity_bytes", capacity_bytes, TM_FIELD_STATUS_NOT_AVAILABLE);
+        device_put_int(device, "capacity_bytes", capacity_bytes, TM_FIELD_STATUS_UNSUPPORTED);
 
         // 已格式化容量：没有挂载命中就是没有值，不拿 0 顶替
         device_put_int(device, "formatted_bytes",
                        formatted_known[i] ? formatted[i] : -1,
-                       TM_FIELD_STATUS_NOT_AVAILABLE);
+                       TM_FIELD_STATUS_UNSUPPORTED);
 
         // 系统盘：整机认不出来就整格不发（页面显示破折号，而不是"否"）
         if (system_disk >= 0) {

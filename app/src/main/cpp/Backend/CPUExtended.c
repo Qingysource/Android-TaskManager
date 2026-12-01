@@ -497,12 +497,12 @@ static void build_one_cluster(TmOutDevice *device, const TmExtCluster *cluster, 
 
     device_begin(device, id, TM_DEV_TYPE_CPU_CLUSTER);
 
-    device_put_int(device, "cluster", cluster->index, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(device, "cluster", cluster->index, TM_FIELD_STATUS_UNSUPPORTED);
 
     // policy 号是"这个簇归哪个调频域管"，拓扑分组出来的簇没有 policy
-    device_put_int(device, "policy", cluster->policy, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(device, "policy", cluster->policy, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(device, "core_count", cluster->cpu_count, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(device, "core_count", cluster->cpu_count, TM_FIELD_STATUS_UNSUPPORTED);
 
     char members[TM_OUT_VALUE_MAX];
 
@@ -529,11 +529,11 @@ static void build_one_core(TmOutDevice *device, int cpu, int cluster_index, int 
 
     device_begin(device, id, TM_DEV_TYPE_CPU_CORE);
 
-    device_put_int(device, "cluster", cluster_index, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(device, "cluster", cluster_index, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(device, "core", cpu, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(device, "core", cpu, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(device, "policy", policy, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(device, "policy", policy, TM_FIELD_STATUS_UNSUPPORTED);
 
     double percent = -1.0;
 
@@ -555,7 +555,7 @@ static void build_one_core(TmOutDevice *device, int cpu, int cluster_index, int 
 
     device_put_int(device, "cur_mhz",
                    has_cur ? (long long) (khz / 1000.0 + 0.5) : -1,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     khz = 0.0;
 
@@ -563,7 +563,7 @@ static void build_one_core(TmOutDevice *device, int cpu, int cluster_index, int 
 
     device_put_int(device, "max_mhz",
                    has_max ? (long long) (khz / 1000.0 + 0.5) : -1,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     khz = 0.0;
 
@@ -571,7 +571,7 @@ static void build_one_core(TmOutDevice *device, int cpu, int cluster_index, int 
 
     device_put_int(device, "min_mhz",
                    has_min ? (long long) (khz / 1000.0 + 0.5) : -1,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     khz = 0.0;
 
@@ -579,7 +579,7 @@ static void build_one_core(TmOutDevice *device, int cpu, int cluster_index, int 
 
     device_put_int(device, "scaling_max_mhz",
                    has_scaling_max ? (long long) (khz / 1000.0 + 0.5) : -1,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 }
 
 int build_cpu_extended_devices(TmOutDevice *out, int capacity)

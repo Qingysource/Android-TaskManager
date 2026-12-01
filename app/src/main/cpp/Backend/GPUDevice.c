@@ -915,13 +915,82 @@ int enumerate_gpu_devices(TmDeviceRef *out, int capacity)
 // 读不到的格子一律不发：页面按"不支持 / -"渲染，不拿 0 顶替。
 // ============================================================
 
-/** 读文件里的第一个整数（允许前导空白与后缀单位，如 "12 %"）。 */
-static bool gpu_read_first_int(const char *path, long long *value)
+/**
+ * 一次文件读取的结果。GPU 的每一格都必须能回答“为什么没有值”：
+ *   权限不足 -> ACCESS_DENIED，界面写 "-"（提权后可能读到）；
+ *   文件不存在 / 内容为空 -> UNSUPPORTED，界面写「不支持」；
+ *   读到了但解析不出 -> READ_FAILED，界面写 "-"（这是临时故障，不是平台没有）。
+ */
+typedef enum {
+    GPU_READ_OK = 0,
+    GPU_READ_EMPTY,
+    GPU_READ_NOT_FOUND,
+    GPU_READ_ACCESS_DENIED,
+    GPU_READ_FAILED
+} GpuReadState;
+
+/** 读一个文本文件，并把 errno 收成上面五种状态。 */
+static GpuReadState gpu_read_text_state(const char *path, char *buffer, int capacity)
+{
+    if (buffer == NULL || capacity <= 0) {
+        return GPU_READ_FAILED;
+    }
+
+    buffer[0] = '\0';
+
+    FILE *file = fopen(path, "r");
+
+    if (file == NULL) {
+        if (errno == EACCES || errno == EPERM) {
+            return GPU_READ_ACCESS_DENIED;
+        }
+
+        if (errno == ENOENT || errno == ENOTDIR || errno == ENODEV) {
+            return GPU_READ_NOT_FOUND;
+        }
+
+        return GPU_READ_FAILED;
+    }
+
+    int total = 0;
+
+    while (total < capacity - 1) {
+
+        size_t got = fread(buffer + total, 1, (size_t) (capacity - 1 - total), file);
+
+        if (got == 0) {
+            break;
+        }
+
+        total += (int) got;
+    }
+
+    GpuReadState state = GPU_READ_OK;
+
+    if (ferror(file)) {
+        state = (errno == EACCES || errno == EPERM) ? GPU_READ_ACCESS_DENIED : GPU_READ_FAILED;
+    }
+
+    fclose(file);
+
+    buffer[total] = '\0';
+
+    if (state == GPU_READ_OK && total == 0) {
+        return GPU_READ_EMPTY;
+    }
+
+    return state;
+}
+
+/** 读文件里的第一个整数，并保留读取失败的具体原因。 */
+static GpuReadState gpu_read_first_int_state(const char *path, long long *value)
 {
     char text[64];
 
-    if (read_text_file(path, text, (int) sizeof(text)) <= 0) {
-        return false;
+    GpuReadState state = gpu_read_text_state(path, text, (int) sizeof(text));
+
+    if (state != GPU_READ_OK) {
+        return state;
     }
 
     const char *cursor = text;
@@ -931,7 +1000,7 @@ static bool gpu_read_first_int(const char *path, long long *value)
     }
 
     if (*cursor == '\0') {
-        return false;
+        return GPU_READ_FAILED;
     }
 
     char digits[32];
@@ -952,7 +1021,56 @@ static bool gpu_read_first_int(const char *path, long long *value)
         *value = strtoll(digits, NULL, 10);
     }
 
-    return true;
+    return GPU_READ_OK;
+}
+
+/** 把读取状态翻成协议字段状态。 */
+static const char *gpu_state_status(GpuReadState state)
+{
+    switch (state) {
+
+        case GPU_READ_OK:
+            return NULL;
+
+        case GPU_READ_ACCESS_DENIED:
+            return TM_FIELD_STATUS_ACCESS_DENIED;
+
+        case GPU_READ_FAILED:
+            return TM_FIELD_STATUS_READ_FAILED;
+
+        case GPU_READ_EMPTY:
+        case GPU_READ_NOT_FOUND:
+        default:
+            return TM_FIELD_STATUS_UNSUPPORTED;
+    }
+}
+
+/** 合并两个“没有值”的原因：权限 > 读失败 > 空/不存在；OK 只在确实有值时使用。 */
+static GpuReadState gpu_state_merge(GpuReadState first, GpuReadState second)
+{
+    if (first == GPU_READ_ACCESS_DENIED || second == GPU_READ_ACCESS_DENIED) {
+        return GPU_READ_ACCESS_DENIED;
+    }
+
+    if (first == GPU_READ_FAILED || second == GPU_READ_FAILED) {
+        return GPU_READ_FAILED;
+    }
+
+    if (first == GPU_READ_OK || second == GPU_READ_OK) {
+        return GPU_READ_OK;
+    }
+
+    if (first == GPU_READ_EMPTY || second == GPU_READ_EMPTY) {
+        return GPU_READ_EMPTY;
+    }
+
+    return GPU_READ_NOT_FOUND;
+}
+
+/** 读文件里的第一个整数（允许前导空白与后缀单位，如 "12 %"）。 */
+static bool gpu_read_first_int(const char *path, long long *value)
+{
+    return gpu_read_first_int_state(path, value) == GPU_READ_OK;
 }
 
 /** 读一个百分比（夹到 0..100）。读不到返回 false。 */
@@ -1271,31 +1389,39 @@ static GpuField gpu_field_missing(const char *status)
 }
 
 /**
- * 节点"在不在"：stat 成功说明路径存在（只要求父目录的 search 权限，不读文件内容）。
+ * 节点“在不在、能不能读”：
+ *   stat 失败且是 EACCES/EPERM          -> 路径被权限挡住，报 ACCESS_DENIED（"-"）；
+ *   路径存在但 access(R_OK) 被拒绝      -> 有这一格、只是没权限，报 ACCESS_DENIED；
+ *   路径存在且可读、但值仍为空/解析失败 -> 这一格这次给不出数据，报 UNSUPPORTED；
+ *   路径根本不存在                      -> 平台没有导出这一格，报 UNSUPPORTED。
  *
- * 用途是区分两种"什么都没读到"：
- *   - 路径存在、值读不出来  -> 权限问题，报 ACCESS_DENIED（界面显示 "-"）
- *   - 路径根本不存在        -> 这个平台没导出这一格，报 NOT_AVAILABLE（"不支持"）
- * 绝不能在"目录枚举失败"这一步就把整块判死。
+ * 绝不能在“目录枚举失败”这一步就把整块判死；也不能把空文件误报成没权限。
  */
-static bool gpu_node_exists(const char *path)
-{
-    struct stat info;
-
-    return stat(path, &info) == 0;
-}
-
-/** 候选路径里只要有一个存在却读不出来，就按权限问题报。 */
 static GpuField gpu_missing_from_paths(const char *const *paths, size_t path_count)
 {
     for (size_t i = 0; i < path_count; i++) {
 
-        if (paths[i] != NULL && gpu_node_exists(paths[i])) {
+        if (paths[i] == NULL) {
+            continue;
+        }
+
+        struct stat info;
+
+        if (stat(paths[i], &info) != 0) {
+
+            if (errno == EACCES || errno == EPERM) {
+                return gpu_field_missing(TM_FIELD_STATUS_ACCESS_DENIED);
+            }
+
+            continue;
+        }
+
+        if (access(paths[i], R_OK) != 0 && (errno == EACCES || errno == EPERM)) {
             return gpu_field_missing(TM_FIELD_STATUS_ACCESS_DENIED);
         }
     }
 
-    return gpu_field_missing(TM_FIELD_STATUS_NOT_AVAILABLE);
+    return gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
 }
 
 /** 一次性读两个整数（gpubusy 那种"忙碌 总计"的格式）。 */
@@ -1495,13 +1621,17 @@ static GpuField gpu_drm_usage(const char *base)
         return gpu_field_value(percent);
     }
 
-    snprintf(path, sizeof(path), "%s/gpu_busy_percent", base);
+    char device_path[TM_PATH_MAX];
 
-    if (gpu_read_percent(path, &percent)) {
+    snprintf(device_path, sizeof(device_path), "%s/gpu_busy_percent", base);
+
+    if (gpu_read_percent(device_path, &percent)) {
         return gpu_field_value(percent);
     }
 
-    return gpu_field_missing(TM_FIELD_STATUS_NOT_AVAILABLE);
+    const char *const candidates[] = { path, device_path };
+
+    return gpu_missing_from_paths(candidates, sizeof(candidates) / sizeof(candidates[0]));
 }
 
 /**
@@ -1514,6 +1644,8 @@ static GpuField gpu_field_usage(const TmDeviceRef *device)
 {
     GpuField field;
 
+    GpuField vendor_missing = gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
+
     switch (device->vendor) {
 
         case TM_GPU_VENDOR_QUALCOMM:
@@ -1524,6 +1656,8 @@ static GpuField gpu_field_usage(const TmDeviceRef *device)
                 return field;
             }
 
+            vendor_missing = field;
+
             break;
 
         case TM_GPU_VENDOR_MEDIATEK:
@@ -1533,6 +1667,8 @@ static GpuField gpu_field_usage(const TmDeviceRef *device)
             if (field.has) {
                 return field;
             }
+
+            vendor_missing = field;
 
             break;
 
@@ -1551,7 +1687,19 @@ static GpuField gpu_field_usage(const TmDeviceRef *device)
         return gpu_field_value(percent);
     }
 
-    return gpu_drm_usage(device->path);
+    GpuField fallback = gpu_drm_usage(device->path);
+
+    if (fallback.has) {
+        return fallback;
+    }
+
+    // 厂商接口被权限挡住时，不能因为通用兜底也没读到就降级成“不支持”。
+    if (vendor_missing.status != NULL
+        && strcmp(vendor_missing.status, TM_FIELD_STATUS_ACCESS_DENIED) == 0) {
+        return vendor_missing;
+    }
+
+    return fallback;
 }
 
 /**
@@ -1586,6 +1734,8 @@ static GpuField gpu_qualcomm_temperature(const char *base)
 /** 填写函数：GPU 温度（厂商专用 -> hwmon -> 热区 -> 状态）。 */
 static GpuField gpu_field_temperature(const TmDeviceRef *device)
 {
+    GpuField vendor_missing = gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
+
     if (device->vendor == TM_GPU_VENDOR_QUALCOMM) {
 
         GpuField field = gpu_qualcomm_temperature(device->path);
@@ -1593,6 +1743,8 @@ static GpuField gpu_field_temperature(const TmDeviceRef *device)
         if (field.has) {
             return field;
         }
+
+        vendor_missing = field;
     }
 
     long long celsius = 0;
@@ -1601,7 +1753,12 @@ static GpuField gpu_field_temperature(const TmDeviceRef *device)
         return gpu_field_value(celsius);
     }
 
-    return gpu_field_missing(TM_FIELD_STATUS_NOT_AVAILABLE);
+    if (vendor_missing.status != NULL
+        && strcmp(vendor_missing.status, TM_FIELD_STATUS_ACCESS_DENIED) == 0) {
+        return vendor_missing;
+    }
+
+    return gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
 }
 
 /** 填写函数：专用显存总量 / 已用（amdgpu 这类有真 VRAM 的卡才有）。 */
@@ -1614,13 +1771,15 @@ static GpuField gpu_field_dedicated(const TmDeviceRef *device, bool used)
 
     long long bytes = 0;
 
-    if (gpu_read_first_int(path, &bytes) && bytes >= 0) {
+    GpuReadState state = gpu_read_first_int_state(path, &bytes);
+
+    if (state == GPU_READ_OK && bytes >= 0) {
         return gpu_field_value(bytes);
     }
 
     // 手机上的集成 GPU（Adreno / Mali）没有独立显存，这一格就该空着，
-    // 不能拿系统内存或 KGSL 的 vmalloc 冒充
-    return gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
+    // 不能拿系统内存或 KGSL 的 vmalloc 冒充；只有权限/读失败才报临时状态。
+    return gpu_field_missing(gpu_state_status(state));
 }
 
 /** 这个 dma-buf 是不是 GPU 自己申请的：exporter 名里带 mali / ged / mediatek / mtk。 */
@@ -1644,11 +1803,11 @@ static bool gpu_dmabuf_is_gpu_exporter(const char *name)
  *
  * @return true = 确实扫到了 GPU exporter 的条目（值可能是 0）；false = 没有这个接口
  */
-static bool gpu_dmabuf_gpu_bytes(long long *bytes)
+static GpuReadState gpu_dmabuf_gpu_bytes(long long *bytes)
 {
     static bool cached = false;
 
-    static bool cached_ok = false;
+    static GpuReadState cached_state = GPU_READ_NOT_FOUND;
 
     static long long cached_bytes = 0;
 
@@ -1660,14 +1819,14 @@ static bool gpu_dmabuf_gpu_bytes(long long *bytes)
 
         *bytes = cached_bytes;
 
-        return cached_ok;
+        return cached_state;
     }
 
     cached = true;
 
     cached_at = now;
 
-    cached_ok = false;
+    cached_state = GPU_READ_NOT_FOUND;
 
     cached_bytes = 0;
 
@@ -1676,15 +1835,30 @@ static bool gpu_dmabuf_gpu_bytes(long long *bytes)
         "/sys/kernel/dma_buf/buffers",
     };
 
-    for (int root_index = 0; root_index < 2 && !cached_ok; root_index++) {
+    bool saw_root = false;
+    bool saw_denied = false;
+    bool saw_failed = false;
+
+    for (int root_index = 0; root_index < 2; root_index++) {
 
         DIR *dir = opendir(roots[root_index]);
 
         if (dir == NULL) {
+
+            if (errno == EACCES || errno == EPERM) {
+                saw_denied = true;
+            } else if (errno != ENOENT && errno != ENOTDIR && errno != ENODEV) {
+                saw_failed = true;
+            }
+
             continue;
         }
 
+        saw_root = true;
+
         bool matched = false;
+        bool root_denied = false;
+        bool root_failed = false;
 
         struct dirent *entry;
 
@@ -1701,7 +1875,16 @@ static bool gpu_dmabuf_gpu_bytes(long long *bytes)
 
             char exporter[64];
 
-            if (read_text_file(path, exporter, (int) sizeof(exporter)) <= 0) {
+            GpuReadState exporter_state =
+                gpu_read_text_state(path, exporter, (int) sizeof(exporter));
+
+            if (exporter_state == GPU_READ_ACCESS_DENIED) {
+                root_denied = true;
+                continue;
+            }
+
+            if (exporter_state != GPU_READ_OK) {
+                root_failed = true;
                 continue;
             }
 
@@ -1715,22 +1898,56 @@ static bool gpu_dmabuf_gpu_bytes(long long *bytes)
 
             long long size = 0;
 
-            if (gpu_read_first_int(path, &size) && size > 0) {
+            GpuReadState size_state = gpu_read_first_int_state(path, &size);
+
+            if (size_state == GPU_READ_OK && size > 0) {
 
                 cached_bytes += size;
 
                 matched = true;
+
+            } else if (size_state == GPU_READ_ACCESS_DENIED) {
+
+                root_denied = true;
+
+            } else if (size_state == GPU_READ_FAILED) {
+
+                root_failed = true;
             }
         }
 
         closedir(dir);
 
-        cached_ok = matched;
+        if (matched) {
+            cached_state = GPU_READ_OK;
+            break;
+        }
+
+        if (root_denied) {
+            saw_denied = true;
+        }
+
+        if (root_failed) {
+            saw_failed = true;
+        }
+    }
+
+    if (cached_state != GPU_READ_OK) {
+
+        if (saw_denied) {
+            cached_state = GPU_READ_ACCESS_DENIED;
+        } else if (saw_failed) {
+            cached_state = GPU_READ_FAILED;
+        } else if (saw_root) {
+            cached_state = GPU_READ_EMPTY;
+        } else {
+            cached_state = GPU_READ_NOT_FOUND;
+        }
     }
 
     *bytes = cached_bytes;
 
-    return cached_ok;
+    return cached_state;
 }
 
 /**
@@ -1755,58 +1972,103 @@ static GpuField gpu_field_shared(const TmDeviceRef *device, bool used)
     snprintf(path, sizeof(path), "%s/device/mem_info_gtt_%s", device->path,
              used ? "used" : "total");
 
-    long long bytes = 0;
+    long long value = 0;
 
-    if (gpu_read_first_int(path, &bytes) && bytes >= 0) {
-        return gpu_field_value(bytes);
+    GpuReadState reason = gpu_read_first_int_state(path, &value);
+
+    bool found = (reason == GPU_READ_OK && value >= 0);
+
+    if (reason == GPU_READ_OK && value < 0) {
+        reason = GPU_READ_EMPTY;
     }
 
-    long long mapped = 0;
+    // 高通：KGSL 的 mapped = GPU 当前映射住的内存。不同内核版本落点不完全一样，
+    // 逐个试；全都读不到时，原因按权限/空/不存在分开保留，不能一律当“不支持”。
+    if (!found) {
 
-    bool has_mapped = gpu_read_first_int("/sys/class/kgsl/kgsl/mapped", &mapped) && mapped >= 0;
-
-    // 高通之外（Mali / 联发科 / 三星 / Google）没有 kgsl：退到通用 dma-buf 汇总
-    if (!has_mapped) {
-        has_mapped = gpu_dmabuf_gpu_bytes(&mapped);
-    }
-
-    if (!has_mapped) {
-
-        // 全都没读出来时再看节点在不在：kgsl 的 mapped、GTT 的 used/total、
-        // dma-buf 的 buffers 目录，任何一处存在都说明"这平台有这一格、只是没读到"，
-        // 按权限报（界面显示 "-"）；全都找不到才是真不支持。
-        char gtt_used_path[TM_PATH_MAX];
-        char gtt_total_path[TM_PATH_MAX];
-
-        snprintf(gtt_used_path, sizeof(gtt_used_path), "%s/device/mem_info_gtt_used", device->path);
-        snprintf(gtt_total_path, sizeof(gtt_total_path), "%s/device/mem_info_gtt_total", device->path);
-
-        const char *const shared_candidates[] = {
-            gtt_used_path,
-            gtt_total_path,
+        const char *const mapped_paths[] = {
             "/sys/class/kgsl/kgsl/mapped",
-            "/sys/kernel/dmabuf/buffers",
-            "/sys/kernel/dma_buf/buffers",
+            "/sys/class/kgsl/kgsl-3d0/mapped",
+            "/sys/class/kgsl/kgsl-3d0/gpu_mapped",
+            "/sys/class/kgsl/kgsl-3d0/gpu_mem",
+            "/sys/class/kgsl/kgsl-3d0/gpu_mem_used",
         };
 
-        GpuField missing = gpu_missing_from_paths(shared_candidates,
-                                                  sizeof(shared_candidates) / sizeof(shared_candidates[0]));
+        for (size_t i = 0; i < sizeof(mapped_paths) / sizeof(mapped_paths[0]); i++) {
 
-        if (missing.status != NULL && strcmp(missing.status, TM_FIELD_STATUS_NOT_AVAILABLE) == 0) {
-            return gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
+            long long mapped = 0;
+
+            GpuReadState mapped_state = gpu_read_first_int_state(mapped_paths[i], &mapped);
+
+            if (mapped_state == GPU_READ_OK && mapped >= 0) {
+
+                value = mapped;
+                found = true;
+                reason = GPU_READ_OK;
+                break;
+            }
+
+            if (mapped_state == GPU_READ_OK) {
+                mapped_state = GPU_READ_EMPTY;
+            }
+
+            reason = gpu_state_merge(reason, mapped_state);
         }
+    }
 
-        return missing;
+    // 其它厂商（Mali / 联发科 / 三星 / Google）没有 KGSL：退到通用 dma-buf 汇总。
+    if (!found) {
+
+        long long mapped = 0;
+
+        GpuReadState dma_state = gpu_dmabuf_gpu_bytes(&mapped);
+
+        if (dma_state == GPU_READ_OK) {
+
+            value = mapped;
+            found = true;
+            reason = GPU_READ_OK;
+
+        } else {
+
+            reason = gpu_state_merge(reason, dma_state);
+        }
+    }
+
+    // KGSL 目录本身在、但连列目录都不允许：这说明“有这一格、只是没权限”，
+    // 而不是平台没有 mapped。空值/不存在仍然归 UNSUPPORTED。
+    if (!found && strstr(device->path, "kgsl") != NULL) {
+
+        struct stat info;
+
+        if (stat(device->path, &info) == 0) {
+
+            if (access(device->path, R_OK | X_OK) != 0
+                && (errno == EACCES || errno == EPERM)) {
+                reason = gpu_state_merge(reason, GPU_READ_ACCESS_DENIED);
+            }
+
+        } else if (errno == EACCES || errno == EPERM) {
+
+            reason = gpu_state_merge(reason, GPU_READ_ACCESS_DENIED);
+        }
+    }
+
+    if (!found) {
+        return gpu_field_missing(gpu_state_status(reason));
     }
 
     if (used) {
-        return gpu_field_value(mapped);
+        return gpu_field_value(value);
     }
 
+    // 总量：厂商都不给单独的上限，按“GPU 能映射的内存池”取 MemTotal。
     static char meminfo[4096];
 
-    if (read_text_file("/proc/meminfo", meminfo, (int) sizeof(meminfo)) <= 0) {
-        return gpu_field_missing(TM_FIELD_STATUS_NOT_AVAILABLE);
+    GpuReadState mem_state = gpu_read_text_state("/proc/meminfo", meminfo, (int) sizeof(meminfo));
+
+    if (mem_state != GPU_READ_OK) {
+        return gpu_field_missing(gpu_state_status(mem_state));
     }
 
     long long total = meminfo_bytes(meminfo, "MemTotal");
@@ -1815,7 +2077,7 @@ static GpuField gpu_field_shared(const TmDeviceRef *device, bool used)
         return gpu_field_value(total);
     }
 
-    return gpu_field_missing(TM_FIELD_STATUS_NOT_AVAILABLE);
+    return gpu_field_missing(TM_FIELD_STATUS_UNSUPPORTED);
 }
 
 /**
@@ -1826,10 +2088,14 @@ static GpuField gpu_field_shared(const TmDeviceRef *device, bool used)
  * 两者分开报：驱动名有、版本没有，是常见情况。
  */
 static void gpu_field_driver(const TmDeviceRef *device, char *name, int name_size,
-                             char *version, int version_size)
+                             char *version, int version_size, GpuReadState *version_state)
 {
     name[0] = '\0';
     version[0] = '\0';
+
+    if (version_state != NULL) {
+        *version_state = GPU_READ_NOT_FOUND;
+    }
 
     char link[TM_PATH_MAX];
 
@@ -1845,16 +2111,24 @@ static void gpu_field_driver(const TmDeviceRef *device, char *name, int name_siz
 
     snprintf(path, sizeof(path), "/sys/module/%s/version", name);
 
-    read_text_file(path, version, version_size);
+    GpuReadState state = gpu_read_text_state(path, version, version_size);
 
     trim_disk_text(version);
+
+    if (state == GPU_READ_OK && version[0] == '\0') {
+        state = GPU_READ_EMPTY;
+    }
+
+    if (version_state != NULL) {
+        *version_state = state;
+    }
 }
 
 /** 整数字段落地：有值写数值，没值写状态。 */
 static void gpu_put_int_field(TmOutDevice *device, const char *key, GpuField field)
 {
     if (field.has) {
-        device_put_int(device, key, field.number, TM_FIELD_STATUS_NOT_AVAILABLE);
+        device_put_int(device, key, field.number, TM_FIELD_STATUS_UNSUPPORTED);
     } else {
         device_put_value(device, key, query_value_none(query_status_of(field.status)));
     }
@@ -1943,11 +2217,13 @@ int build_gpu_devices(TmOutDevice *out, int capacity,
 
         char driver_version[64];
 
+        GpuReadState driver_version_state = GPU_READ_NOT_FOUND;
+
         gpu_field_driver(&devices[i], driver_name, (int) sizeof(driver_name),
-                         driver_version, (int) sizeof(driver_version));
+                         driver_version, (int) sizeof(driver_version), &driver_version_state);
 
         gpu_put_text_field(&out[i], "driver_version", driver_version,
-                           TM_FIELD_STATUS_NOT_AVAILABLE);
+                           gpu_state_status(driver_version_state));
 
         // 驱动日期：Linux / Android 没有可靠的发布日期来源，
         // 文件 mtime 只是 OTA 复制时间、内核版本日期也不是驱动日期，
@@ -1963,12 +2239,12 @@ int build_gpu_devices(TmOutDevice *out, int capacity,
 
         if (gpu_pci_location(devices[i].path, &pci_bus, &pci_device, &pci_function)) {
 
-            device_put_int(&out[i], "pci_bus", (int) pci_bus, TM_FIELD_STATUS_NOT_AVAILABLE);
+            device_put_int(&out[i], "pci_bus", (int) pci_bus, TM_FIELD_STATUS_UNSUPPORTED);
 
-            device_put_int(&out[i], "pci_device", (int) pci_device, TM_FIELD_STATUS_NOT_AVAILABLE);
+            device_put_int(&out[i], "pci_device", (int) pci_device, TM_FIELD_STATUS_UNSUPPORTED);
 
             device_put_int(&out[i], "pci_function", (int) pci_function,
-                           TM_FIELD_STATUS_NOT_AVAILABLE);
+                           TM_FIELD_STATUS_UNSUPPORTED);
         }
 
         // 图形 API：两路各报各的，页面上谁有就摆谁。

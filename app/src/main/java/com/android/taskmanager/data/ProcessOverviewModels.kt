@@ -9,13 +9,13 @@ package com.android.taskmanager.data
 
 /** 进程页的四个分组。 */
 enum class ProcessKind {
-    /** 前台应用：至少有一个进程处于前台 / 可见 / 前台服务档位。 */
+    /** 前台应用：普通用户应用 + 当前在前的系统应用；有 Activity RESUMED 且未 STOPPED。 */
     APPLICATION,
 
-    /** 后台应用：有应用包归属，但没有前台档位的进程。 */
+    /** 后台应用：有普通用户应用包归属，但当前没有前台 / 可见 Activity。 */
     BACKGROUND,
 
-    /** Android Framework 托管的系统进程（system_server / zygote / surfaceflinger 等）。 */
+    /** Android Framework 托管的系统应用与框架进程；前台的系统应用临时提升到应用段。 */
     ANDROID,
 
     /** Linux 原生进程与内核线程。 */
@@ -78,8 +78,9 @@ data class ProcessOverviewProcess(
 /**
  * 进程页的一组。
  *
- * 应用 / 后台进程按**包**聚合，[processes] 是同包全部进程；点组行展开的就是这份列表。
- * Android / Linux 分组不聚合，一个组就是一个进程（[processes].size == 1）。
+ * 应用 / 后台进程 / Android 进程里能落到具体包的组都按**包**聚合，
+ * [processes] 是同包全部进程；点组行展开的就是这份列表。
+ * Android 里拿不到包归属的框架进程仍是一进程一组；Linux 始终不聚合。
  */
 data class ProcessOverviewGroup(
     val key: String,

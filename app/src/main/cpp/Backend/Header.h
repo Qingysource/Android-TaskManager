@@ -70,7 +70,7 @@
  *       virtualization / is_vm / process_count / thread_count / fd_count /
  *       uptime_seconds / sockets / cores / logical_cpus /
  *       l1_cache_kb / l2_cache_kb / l3_cache_kb
- *     没值的项发 `I key=!状态`（UNSUPPORTED / NOT_AVAILABLE / NO_BASELINE），
+ *     没值的项发 `I key=!状态`（UNSUPPORTED / UNSUPPORTED / NO_BASELINE），
  *     客户端按"这一格没数据"处理，绝不当作 0。
  *     cpu_name（处理器商品名）由 ELF 这一侧后续补实现，现在固定回 UNSUPPORTED。
  *     virtualization 一律发英文状态码（协议不放本地语言，显示文案由客户端映射）：
@@ -125,7 +125,7 @@
  *       % 记 %25、= 记 %3D、! 记 %21；客户端解析后解码。
  *       不编码会把 `cmdline=/x/y 参数` 拆成两半，客户端只拿到半个字段；
  *     - 没有值的字段输出 `键=!状态`：UNSUPPORTED / ACCESS_DENIED /
- *       NOT_AVAILABLE / READ_FAILED / NO_BASELINE / TRUNCATED；
+ *       UNSUPPORTED / READ_FAILED / NO_BASELINE / TRUNCATED；
  *     - 绝不拿 0 顶替："GPU 0%" 与"读不到 GPU"是两件事；
  *     - 首轮没有基准时，cpu_usage / rss_delta / page_faults_delta 回 NO_BASELINE。
  *
@@ -184,7 +184,7 @@
  *           vss / page_faults / page_faults_delta / nice / fd_count / thread_count /
  *           io_read_count / io_write_count / io_read_bytes / io_write_bytes /
  *           exe_path / cmdline / selinux / platform / arch / is_admin / nx_protect
- *   - 归 Android 服务填（回 NOT_AVAILABLE）：package_name / target_sdk /
+ *   - 归 Android 服务填（回 UNSUPPORTED）：package_name / target_sdk /
  *     description / android_priority / isolation —— 这五格是 Android Framework
  *     的事实（包名、目标 SDK、应用名、框架优先级、是否框架管的进程），内核不知道，
  *     由 AndroidService 以 shell / root 身份查询后补进快照，本后端不再冒充
@@ -328,8 +328,6 @@
 
 #define TM_FIELD_STATUS_ACCESS_DENIED "ACCESS_DENIED"
 
-#define TM_FIELD_STATUS_NOT_AVAILABLE "NOT_AVAILABLE"
-
 #define TM_FIELD_STATUS_READ_FAILED "READ_FAILED"
 
 #define TM_FIELD_STATUS_NO_BASELINE "NO_BASELINE"
@@ -354,8 +352,6 @@ typedef enum {
     TM_QUERY_READ_FAILED,
     /** 有这项信息，但当前身份没有权限读（SELinux 或权限不足） */
     TM_QUERY_ACCESS_DENIED,
-    /** 这台机器没有这项硬件信息（例如没有 L3 缓存） */
-    TM_QUERY_NOT_AVAILABLE,
     /** 需要两轮采样的指标这一轮还没有基准（例如首帧利用率） */
     TM_QUERY_NO_BASELINE,
     /** 值超出缓冲长度，尾部被截断 */

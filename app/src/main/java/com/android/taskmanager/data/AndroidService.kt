@@ -31,6 +31,8 @@ package com.android.taskmanager.data
 import com.android.taskmanager.AppStrings
 import com.android.taskmanager.ProcessActionResult
 import com.android.taskmanager.R
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.app.Service
 import android.content.ComponentName
 import android.content.Intent
@@ -1279,6 +1281,149 @@ class AndroidService : Service() {
     private var usageStatsOpIdentity: String? = null
 
     private var usageStatsOpGranted: Boolean? = null
+
+    // ---------- 前台应用（Activity 栈） ----------
+
+    private val foregroundLock = Any()
+
+    /**
+     * 当前处于 RESUMED 的 Activity，按 `包名/类名` 记。
+     *
+     * 为什么不按包名记：同一个包可能有多个 Activity 同时处于多窗口 RESUMED，
+     * 只按包名会在其中一个 pause 时把整包误删。按组件记，最后再折叠成包名。
+     */
+    private val foregroundComponents = HashSet<String>()
+
+    /** 上次事件查询覆盖到的时间点（epoch ms）；0 = 还没建基准。 */
+    private var foregroundEventEndMs = 0L
+
+    private var foregroundQueryAtMs = 0L
+
+    private var foregroundCheckedIdentity: String? = null
+
+    /** null = 还没探过；false = 当前身份拿不到使用情况访问。 */
+    private var foregroundUsable: Boolean? = null
+
+    private val FOREGROUND_REFRESH_MS = 1_500L
+
+    private val FOREGROUND_BOOTSTRAP_MS = 24L * 60L * 60L * 1000L
+
+    /**
+     * 当前所有前台应用包名；null = 当前身份读不到（调用方退回旧的 oom 判定）。
+     *
+     * 为什么不读 `/proc/<pid>/oom_score_adj` 就完事：Android 10+ 的 /proc 做了
+     * hidepid / SELinux 收紧，普通应用和 shell 往往只能读到自己的 oom，
+     * 结果就是“前台应用”永远只剩任务管理器自己。
+     *
+     * 这里改成读 Framework 自己记录的 UsageEvents：
+     *   ACTIVITY_RESUMED  -> 该 Activity 进入前台；
+     *   ACTIVITY_STOPPED  -> 该 Activity 真正不可见，离开前台。
+     * PAUSED 不用于移除：分屏、画中画和被对话框覆盖的 Activity 仍是可见前台。
+     * 多窗口 / 分屏会有多个 Activity 同时 RESUMED，因此按组件维护集合，再折叠成包名，
+     * 能同时得到“所有前台应用”，而不是只看 `topResumedActivity` 那一个。
+     *
+     * 前提是 `PACKAGE_USAGE_STATS` 的 appop 已 allow（[ensureUsageStatsAppOp] 用
+     * root / shell 通道授予）。拿不到就返回 null，让调用方保留旧的 oom 兜底。
+     *
+     * 阻塞（可能一次 shell 授权 + 一次 UsageEvents 查询），调用方必须在后台线程。
+     */
+    fun foregroundPackages(): Set<String>? {
+
+        val identity = identityMode
+        val nowRealtime = SystemClock.elapsedRealtime()
+
+        synchronized(foregroundLock) {
+
+            if (foregroundCheckedIdentity != identity) {
+                foregroundCheckedIdentity = identity
+                foregroundComponents.clear()
+                foregroundEventEndMs = 0L
+                foregroundQueryAtMs = 0L
+                foregroundUsable = null
+            }
+
+            if (foregroundUsable == false) return null
+
+            if (foregroundUsable == true && nowRealtime - foregroundQueryAtMs < FOREGROUND_REFRESH_MS) {
+                return foregroundComponents.mapTo(HashSet()) { it.substringBefore('/') }
+            }
+        }
+
+        if (!ensureUsageStatsAppOp()) {
+            synchronized(foregroundLock) { foregroundUsable = false }
+            return null
+        }
+
+        val manager = getSystemService(UsageStatsManager::class.java)
+
+        if (manager == null) {
+            synchronized(foregroundLock) { foregroundUsable = false }
+            return null
+        }
+
+        synchronized(foregroundLock) {
+
+            val now = System.currentTimeMillis()
+
+            // 第一次从 24 小时前回放：只有 RESUMED / PAUSED 事件，才能重建“现在谁在前台”。
+            // 之后只查增量，避免每 1.5 秒把一天的事件全扫一遍。
+            val begin = if (foregroundEventEndMs <= 0L) {
+                now - FOREGROUND_BOOTSTRAP_MS
+            } else {
+                maxOf(foregroundEventEndMs - 5_000L, now - 60_000L)
+            }
+
+            if (begin >= now) {
+                foregroundQueryAtMs = nowRealtime
+                return foregroundComponents.mapTo(HashSet()) { it.substringBefore('/') }
+            }
+
+            val events = try {
+                manager.queryEvents(begin, now)
+            } catch (e: Throwable) {
+                Log.w(TAG, "queryEvents 失败：${e.message}")
+                null
+            }
+
+            if (events == null) {
+                foregroundUsable = false
+                return null
+            }
+
+            while (events.hasNextEvent()) {
+
+                val event = UsageEvents.Event()
+
+                if (!events.getNextEvent(event)) break
+
+                val pkg = event.packageName?.trim().orEmpty()
+
+                if (pkg.isEmpty()) continue
+
+                val cls = event.className?.trim().orEmpty()
+                val key = if (cls.isEmpty()) pkg else "$pkg/$cls"
+
+                when (event.eventType) {
+                    UsageEvents.Event.ACTIVITY_RESUMED -> foregroundComponents.add(key)
+                    // PAUSED 不等于不可见：分屏另一侧、画中画、被对话框盖住的 Activity
+                    // 都可能仍是可见前台。真正离开前台以 STOPPED 为准。
+                    UsageEvents.Event.ACTIVITY_STOPPED -> {
+                        // className 缺失时 key 就是包名；同时把该包所有组件一起清掉，
+                        // 否则旧版本 ROM 上会出现“stop 了却还在前台”。
+                        foregroundComponents.remove(key)
+                        if (cls.isEmpty()) {
+                            foregroundComponents.removeAll { it == pkg || it.startsWith("$pkg/") }
+                        }
+                    }
+                }
+            }
+
+            foregroundEventEndMs = now
+            foregroundQueryAtMs = nowRealtime
+
+            return foregroundComponents.mapTo(HashSet()) { it.substringBefore('/') }
+        }
+    }
 
     /**
      * 按 uid 反查包名候选（uidIndex 里登记的全部包，含共享 uid 的多个包）。
@@ -3016,7 +3161,7 @@ data class ProcessKey(
 )
 
 /**
- * Android 侧补出来的六格（Linux 那侧回的都是 NOT_AVAILABLE）。
+ * Android 侧补出来的六格（Linux 那侧回的都是 UNSUPPORTED）。
  *
  * 取值来源都是 Android Framework 的事实：包的归属、目标 SDK、应用名、签名发布者、
  * 框架给的分档优先级；具体怎么查（shell / 本地 PackageManager）由本服务决定，

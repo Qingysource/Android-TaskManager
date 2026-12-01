@@ -20,9 +20,6 @@ static const char *query_status_text(TmQueryStatus status)
         case TM_QUERY_ACCESS_DENIED:
             return TM_FIELD_STATUS_ACCESS_DENIED;
 
-        case TM_QUERY_NOT_AVAILABLE:
-            return TM_FIELD_STATUS_NOT_AVAILABLE;
-
         case TM_QUERY_NO_BASELINE:
             return TM_FIELD_STATUS_NO_BASELINE;
 
@@ -30,7 +27,7 @@ static const char *query_status_text(TmQueryStatus status)
             return TM_FIELD_STATUS_TRUNCATED;
     }
 
-    return TM_FIELD_STATUS_NOT_AVAILABLE;
+    return TM_FIELD_STATUS_UNSUPPORTED;
 }
 
 /** 状态串转回枚举：老调用点按状态串传参，内部统一成枚举再落地。 */
@@ -46,10 +43,6 @@ TmQueryStatus query_status_of(const char *status)
 
     if (strcmp(status, TM_FIELD_STATUS_ACCESS_DENIED) == 0) {
         return TM_QUERY_ACCESS_DENIED;
-    }
-
-    if (strcmp(status, TM_FIELD_STATUS_NOT_AVAILABLE) == 0) {
-        return TM_QUERY_NOT_AVAILABLE;
     }
 
     if (strcmp(status, TM_FIELD_STATUS_NO_BASELINE) == 0) {
@@ -232,7 +225,7 @@ void device_put_value(TmOutDevice *device, const char *key, TmQueryValue value)
         const char *status = query_status_text(value.status);
 
         snprintf(field->value, sizeof(field->value), "!%s",
-                 status != NULL ? status : TM_FIELD_STATUS_NOT_AVAILABLE);
+                 status != NULL ? status : TM_FIELD_STATUS_UNSUPPORTED);
 
         return;
     }

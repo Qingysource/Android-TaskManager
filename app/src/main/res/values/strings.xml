@@ -732,7 +732,6 @@
     <string name="svc_service_query_no_shell">No shell / root channel available, cannot query service records.</string>
     <string name="health_ok">OK</string>
     <string name="health_access_denied">No permission</string>
-    <string name="health_no_data">No data</string>
     <string name="health_read_failed">Read failed</string>
     <string name="health_no_baseline">No baseline sample</string>
     <string name="health_truncated">Truncated</string>

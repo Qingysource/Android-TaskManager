@@ -2059,23 +2059,23 @@ int build_memory_devices(TmOutDevice *out, int capacity,
         modified = (dirty >= 0 ? dirty : 0) + (writeback >= 0 ? writeback : 0);
     }
 
-    device_put_int(&out[0], "total_bytes", total, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "total_bytes", total, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "available_bytes", available, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "available_bytes", available, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "used_bytes", used, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "used_bytes", used, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "cached_bytes", cached, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "cached_bytes", cached, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "committed_bytes", committed, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "committed_bytes", committed, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "commit_limit_bytes", commit_limit, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "commit_limit_bytes", commit_limit, TM_FIELD_STATUS_UNSUPPORTED);
 
     device_put_int(&out[0], "reclaimable_kernel_bytes", sreclaimable,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     device_put_int(&out[0], "nonreclaimable_kernel_bytes", sunreclaim,
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     // 压缩内存在 zram 里，meminfo 的 SwapTotal 只是它的上限，不能用。
     // 下面每个数都来自 mm_stat 的实测列，没有任何一项是折算出来的。
@@ -2083,7 +2083,7 @@ int build_memory_devices(TmOutDevice *out, int capacity,
 
     read_zram_info(&zram);
 
-    const char *zram_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+    const char *zram_status = TM_FIELD_STATUS_UNSUPPORTED;
 
     if (zram.state == TM_ZRAM_UNREADABLE || zram.state == TM_ZRAM_UNKNOWN) {
         // 设备在但读不到 / 连目录都列不了：都是"也许能拿到"，不是"没有"
@@ -2119,7 +2119,7 @@ int build_memory_devices(TmOutDevice *out, int capacity,
     // 设备容量：disksize 是上限，和用量分开报，谁也不顶替谁
     device_put_int(&out[0], "zram_disksize_bytes",
                    zram.disksize_known ? zram.disksize_bytes : -1,
-                   zram.disksize_known ? TM_FIELD_STATUS_NOT_AVAILABLE
+                   zram.disksize_known ? TM_FIELD_STATUS_UNSUPPORTED
                                        : (zram.state == TM_ZRAM_NONE
                                           ? TM_FIELD_STATUS_UNSUPPORTED : zram_status));
 
@@ -2134,29 +2134,29 @@ int build_memory_devices(TmOutDevice *out, int capacity,
         swap_used = -1;
     }
 
-    device_put_int(&out[0], "swap_total_bytes", swap_total, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "swap_total_bytes", swap_total, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "swap_used_bytes", swap_used, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "swap_used_bytes", swap_used, TM_FIELD_STATUS_UNSUPPORTED);
 
     // zram 的交换用量单独一格（压缩前口径），与上面的全表交换量分开报。
     // /proc/swaps 读不到时，只有确认机器上有 zram（state != NONE）才用 meminfo 兜底。
     device_put_int(&out[0], "zram_swap_used_bytes",
                    read_zram_swap_used_bytes(zram.state != TM_ZRAM_NONE),
-                   TM_FIELD_STATUS_NOT_AVAILABLE);
+                   TM_FIELD_STATUS_UNSUPPORTED);
 
     // 分条图另外三段
-    device_put_int(&out[0], "modified_bytes", modified, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "modified_bytes", modified, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "standby_bytes", inactive_file, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "standby_bytes", inactive_file, TM_FIELD_STATUS_UNSUPPORTED);
 
-    device_put_int(&out[0], "free_bytes", free_memory, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "free_bytes", free_memory, TM_FIELD_STATUS_UNSUPPORTED);
 
     // 标称容量：高通走 Device Tree 的 ddr_size；联发科在 dt 没有这项时，
     // 退到 dramc / dram_info 文本与 ro.boot.* 属性。两边都读不到才整项不发，
     // 名称行那边会用 MemTotal 兜容量、少写规格，不会空着。
     long long nominal = read_dram_size_bytes();
 
-    device_put_int(&out[0], "nominal_bytes", nominal, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "nominal_bytes", nominal, TM_FIELD_STATUS_UNSUPPORTED);
 
     // 为硬件保留的内存：标称容量与 MemTotal 的差额 —— 内核没有接管的那一截。
     //
@@ -2167,7 +2167,7 @@ int build_memory_devices(TmOutDevice *out, int capacity,
     //
     // 数据互相矛盾（标称不超过 MemTotal）时不硬算，报"没有基准"，让上层显示不支持。
     long long hardware_reserved = -1;
-    const char *hardware_reserved_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+    const char *hardware_reserved_status = TM_FIELD_STATUS_UNSUPPORTED;
 
     if (nominal <= 0) {
 
@@ -2200,14 +2200,14 @@ int build_memory_devices(TmOutDevice *out, int capacity,
 
     long long system_ram = (ram_count > 0) ? mem_union_size(ram_ranges, ram_count) : -1;
 
-    device_put_int(&out[0], "system_ram_bytes", system_ram, TM_FIELD_STATUS_NOT_AVAILABLE);
+    device_put_int(&out[0], "system_ram_bytes", system_ram, TM_FIELD_STATUS_UNSUPPORTED);
 
     long long dt_reserved = -1;
     const char *dt_reserved_status = TM_FIELD_STATUS_UNSUPPORTED;
 
     if (ram_count > 0) {
 
-        dt_reserved_status = TM_FIELD_STATUS_NOT_AVAILABLE;
+        dt_reserved_status = TM_FIELD_STATUS_UNSUPPORTED;
 
         if (mem_dt_reserved_bytes(ram_ranges, ram_count, &dt_reserved) == -1) {
             dt_reserved = -1;

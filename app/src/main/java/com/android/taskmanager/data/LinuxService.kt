@@ -116,7 +116,7 @@ object LinuxField {
      *
      * pid / start_ticks / uid 是 P 行元数据，不进掩码；
      * Android 的发布者 / 包名 / 应用名由 AndroidService 在本机内存里补。
-     * GPU / 隔离即使后端暂时回答 NOT_AVAILABLE，也要把它们带上，
+     * GPU / 隔离即使后端暂时回答 UNSUPPORTED，也要把它们带上，
      * 这样以后后端补实现时页面不需要再改请求。
      */
     const val PROCESS_OVERVIEW_MASK: Long =
@@ -277,8 +277,6 @@ object LinuxFieldStatus {
     /** 有指标但读不了（SELinux 拦截、非本 uid 的 /proc/[pid]/io 等）。 */
     const val ACCESS_DENIED = "ACCESS_DENIED"
 
-    /** 这一刻没有数据（进程刚退出、/proc 项被清掉）。 */
-    const val NOT_AVAILABLE = "NOT_AVAILABLE"
 
     /** 读失败（解析不了、文件截断）。 */
     const val READ_FAILED = "READ_FAILED"
@@ -294,7 +292,6 @@ object LinuxFieldStatus {
         SUCCESS -> AppStrings.s(R.string.health_ok)
         UNSUPPORTED -> AppStrings.s(R.string.data_unsupported)
         ACCESS_DENIED -> AppStrings.s(R.string.health_access_denied)
-        NOT_AVAILABLE -> AppStrings.s(R.string.health_no_data)
         READ_FAILED -> AppStrings.s(R.string.health_read_failed)
         NO_BASELINE -> AppStrings.s(R.string.health_no_baseline)
         TRUNCATED -> AppStrings.s(R.string.health_truncated)
