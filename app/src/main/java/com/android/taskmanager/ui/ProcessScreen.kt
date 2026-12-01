@@ -682,29 +682,14 @@ fun ProcessScreen(
         }
     }
 
-    // 表头汇总：CPU 取所有组之和；内存按本帧系统已用内存做分母；
+    // 表头汇总：CPU 取所有组之和；内存用整机使用率（性能页同一帧的已用 / 总量）；
     // 磁盘 / 网络直接用后端算好的全表分母，和行内百分比同一口径。
     val headerCpuPercent = table.groups
         .mapNotNull { it.totalCpuPercent }
         .takeIf { it.isNotEmpty() }
         ?.sum()
 
-    val headerMemoryBytes = table.groups
-        .mapNotNull { it.totalMemoryBytes }
-        .takeIf { it.isNotEmpty() }
-        ?.sum()
-
-    val headerMemoryPercent = table.systemUsedMemoryBytes
-        ?.takeIf { it > 0L }
-        ?.let { used ->
-            if (headerMemoryBytes == null) {
-                null
-            } else {
-                (headerMemoryBytes.toDouble() * 100.0 / used.toDouble())
-                    .coerceIn(0.0, 100.0)
-                    .toFloat()
-            }
-        }
+    val headerMemoryPercent = table.systemMemoryPercent
 
     LaunchedEffect(Unit) {
 

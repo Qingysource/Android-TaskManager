@@ -711,6 +711,9 @@
     <string name="svc_notif_bg_title">任务管理器后台运行中</string>
     <string name="svc_notif_overlay_text">正在其他应用上方显示监控面板</string>
     <string name="svc_notif_bg_text">正在采集进程数据，关闭界面后仍会继续</string>
+    <string name="svc_notif_stats">CPU: %1$s 内存: %2$s 磁盘: %3$s GPU: %4$s</string>
+    <string name="svc_notif_action_close">关闭(C)</string>
+    <string name="svc_notif_action_top">置于顶层(A)</string>
     <string name="svc_rows_from_upstream">共 %1$d 个进程（由上游填入）</string>
     <string name="svc_rows_empty_waiting">表内没有进程（等待上游填入）</string>
     <string name="svc_rows_count">共 %1$d 个进程</string>

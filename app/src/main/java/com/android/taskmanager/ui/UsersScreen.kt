@@ -688,7 +688,7 @@ fun UsersScreen(
                 columns = columns,
                 widths = widths,
                 cpuPercent = table.totalCpuPercent,
-                memoryPercent = memoryPercent(table.totalMemoryBytes, totalMemoryBytes),
+                memoryPercent = table.systemMemoryPercent?.toDouble(),
                 diskRate = table.totalDiskBytesPerSecond,
                 networkRate = table.totalNetworkBytesPerSecond,
                 gpuPercent = table.totalGpuPercent,
@@ -1292,7 +1292,7 @@ private fun UsersHeader(
     columns: List<UsersColumn>,
     widths: Map<UsersColumn, Int>,
     cpuPercent: Double,
-    memoryPercent: Double,
+    memoryPercent: Double?,
     diskRate: Long,
     networkRate: Long?,
     gpuPercent: Double?,
@@ -1451,7 +1451,9 @@ private fun UsersHeader(
                     )
 
                     UsersColumn.MEMORY -> UsersHeaderValueSummary(
-                        value = String.format(Locale.US, "%.1f%%", memoryPercent),
+                        value = memoryPercent?.let {
+                            String.format(Locale.US, "%.1f%%", it)
+                        } ?: AppStrings.s(R.string.users_no_value),
                         widthDp = widthDp
                     )
 
@@ -3073,13 +3075,6 @@ private fun fraction(value: Long, max: Long): Double {
     if (max <= 0L) return 0.0
 
     return (value.toDouble() / max.toDouble()).coerceIn(0.0, 1.0)
-}
-
-private fun memoryPercent(bytes: Long, total: Long): Double {
-
-    if (total <= 0L) return 0.0
-
-    return (bytes.toDouble() / total.toDouble() * 100.0).coerceIn(0.0, 100.0)
 }
 
 private fun formatMemory(bytes: Long): String {

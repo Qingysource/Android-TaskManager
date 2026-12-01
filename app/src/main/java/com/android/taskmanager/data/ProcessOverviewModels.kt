@@ -108,7 +108,9 @@ data class ProcessOverviewGroup(
  *
  * @param refreshIntervalMs UIService 建议的刷新间隔（0 = 设置里"已暂停"）
  * @param sampledAtMs 本帧采集时刻（elapsedRealtime），仅用于排查，不参与排序
- * @param systemUsedMemoryBytes 本帧采用的系统已用内存，百分比分母；null = 性能帧还没到
+ * @param systemUsedMemoryBytes 本帧采用的系统已用内存，单行 / 组行百分比的分母；null = 性能帧还没到
+ * @param systemMemoryPercent 整机内存使用率（已用 / 总量，0..100），与性能页内存小图同一帧、同一口径；
+ *        null = 性能帧缺已用或总量。表头“内存”汇总显示它，不再拿所有进程 RSS 相加。
  * @param totalDiskBytesPerSecond 本帧全部进程磁盘速率之和，磁盘百分比分母
  * @param totalNetworkBytesPerSecond 本帧全部 UID 网络速率之和，网络百分比分母
  */
@@ -118,6 +120,7 @@ data class ProcessOverviewTable(
     val sampledAtMs: Long = 0L,
     val note: String = "",
     val systemUsedMemoryBytes: Long? = null,
+    val systemMemoryPercent: Float? = null,
     val totalDiskBytesPerSecond: Long? = null,
     val totalNetworkBytesPerSecond: Long? = null
 ) {

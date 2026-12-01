@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ import com.android.taskmanager.R
 import com.android.taskmanager.SettingsCatalog
 import com.android.taskmanager.ApphistoryScreen
 import com.android.taskmanager.DebugScreen
+import com.android.taskmanager.rememberDebugEntryAvailable
 import com.android.taskmanager.DetailsScreen
 import com.android.taskmanager.PerformanceScreen
 import com.android.taskmanager.ProcessScreen
@@ -107,6 +109,23 @@ internal fun OverlayPageFrame(
     actions: OverlayHost.Actions,
     onPageSelected: (String) -> Unit
 ) {
+    // 调试页入口与应用主体共用同一条规则：`files/Debug` 存在才出现。
+    // 浮窗的页签也是一条入口，不能只把主界面的抽屉藏起来。
+    val debugEntryAvailable = rememberDebugEntryAvailable()
+
+    val visiblePages = if (debugEntryAvailable) {
+        OVERLAY_PAGES
+    } else {
+        OVERLAY_PAGES.filterNot { it == SettingsCatalog.PAGE_DEBUG }
+    }
+
+    LaunchedEffect(debugEntryAvailable, pageName) {
+
+        if (!debugEntryAvailable && pageName == SettingsCatalog.PAGE_DEBUG) {
+            onPageSelected(SettingsCatalog.PAGE_PROCESSES)
+        }
+    }
+
     // 浮窗与应用主体共用同一套主题（ThemeState 是进程级状态），
     // 所以在设置页里切"应用主题"，浮窗会当场跟着变色，不需要重开窗口。
     TaskManagerTheme {
@@ -177,7 +196,7 @@ internal fun OverlayPageFrame(
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OVERLAY_PAGES.forEach { name ->
+                            visiblePages.forEach { name ->
                                 val selected = name == pageName
 
                                 TextButton(

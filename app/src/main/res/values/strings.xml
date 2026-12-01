@@ -710,6 +710,9 @@
     <string name="svc_notif_bg_title">Task Manager running in background</string>
     <string name="svc_notif_overlay_text">Showing the monitor panel above other apps</string>
     <string name="svc_notif_bg_text">Collecting process data; it continues after the UI is closed</string>
+    <string name="svc_notif_stats">CPU: %1$s Memory: %2$s Disk: %3$s GPU: %4$s</string>
+    <string name="svc_notif_action_close">Close (C)</string>
+    <string name="svc_notif_action_top">Keep on top (A)</string>
     <string name="svc_rows_from_upstream">%1$d processes (filled in by upstream)</string>
     <string name="svc_rows_empty_waiting">No processes in the table (waiting for upstream)</string>
     <string name="svc_rows_count">%1$d processes</string>

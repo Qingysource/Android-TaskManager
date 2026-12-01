@@ -150,6 +150,10 @@ import com.android.taskmanager.data.CpuUsagePoint
 import com.android.taskmanager.data.CpuExtendedSnapshot
 import com.android.taskmanager.data.LinuxRequestType
 import com.android.taskmanager.data.PerformanceSnapshot
+import com.android.taskmanager.data.MemorySnapshot
+import com.android.taskmanager.data.DiskSnapshot
+import com.android.taskmanager.data.GpuSnapshot
+import com.android.taskmanager.data.FIELD_STATUS_UNSUPPORTED
 import com.android.taskmanager.data.ProcessScope
 
 import com.android.taskmanager.manager.PageManagers
@@ -178,6 +182,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         /** [OVERLAY-v1] 软重启：收掉浮窗 + 以新任务重建界面（"置顶"改完生效用）。 */
         const val ACTION_RESTART = "com.android.taskmanager.action.RESTART_RUNTIME"
+
+        /** 通知「关闭(C)」按钮：关闭服务、上游与界面任务后退出应用。 */
+        const val ACTION_SHUTDOWN = "com.android.taskmanager.action.NOTIFICATION_SHUTDOWN"
+
+        /** 通知「置于顶层(A)」按钮：复用设置页的置顶能力，直接建立顶层窗口。 */
+        const val ACTION_ENABLE_OVERLAY = "com.android.taskmanager.action.NOTIFICATION_ENABLE_OVERLAY"
 
         /** [OVERLAY-v1] 浮窗日志标签：adb logcat -s TMOverlay 即可只看浮窗相关。 */
         private const val TAG = "TMOverlay"
@@ -471,13 +481,20 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         ensureForeground()
 
         // [OVERLAY-v1] 浮窗模式：MainActivity 只发一个带 action 的启动请求，界面交给这里画
-        if (intent?.action == ACTION_SHOW_OVERLAY) {
-            showOverlay(intent.getStringExtra(EXTRA_OVERLAY_PAGE) ?: settingsSnapshot.defaultStartPage)
-        }
+        when (intent?.action) {
 
-        // [OVERLAY-v1] 软重启请求：界面层只管发，收窗与重建在这里统一做
-        if (intent?.action == ACTION_RESTART) {
-            restartRuntime()
+            ACTION_SHOW_OVERLAY -> showOverlay(
+                intent.getStringExtra(EXTRA_OVERLAY_PAGE) ?: settingsSnapshot.defaultStartPage
+            )
+
+            // [OVERLAY-v1] 软重启请求：界面层只管发，收窗与重建在这里统一做
+            ACTION_RESTART -> restartRuntime()
+
+            // 通知「置于顶层(A)」：不再绕一圈 Activity，直接按设置页同一套权限判断建窗。
+            ACTION_ENABLE_OVERLAY -> enableTopWindowFromNotification()
+
+            // 通知「关闭(C)」：走已有的主动退出通道（停上游、停前台、结束界面任务、杀进程）。
+            ACTION_SHUTDOWN -> requestSelfShutdown("通知栏「关闭(C)」")
         }
 
         // 粘性启动：本服务是"整个应用的数据中枢"，被系统回收后应尽量自动重建
@@ -1425,6 +1442,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             refreshIntervalMs = pollingIntervalMs,
             sampledAtMs = now,
             systemUsedMemoryBytes = systemUsedMemoryBytes,
+            systemMemoryPercent = latestSystemMemoryPercent,
             totalDiskBytesPerSecond = totalDiskBytesPerSecond,
             totalNetworkBytesPerSecond = totalNetworkBytesPerSecond
         )
@@ -1597,6 +1615,19 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     @Volatile
     private var latestSystemTotalMemoryBytes: Long? = null
+
+    /**
+     * 性能页最近一帧的整机内存使用率（已用 / 总量，0..100）。
+     *
+     * 进程页 / 用户页表头的「内存」汇总直接用它，和性能页内存小图的
+     * `usedBytes / totalBytes` 完全同一帧、同一算式；
+     * 不再把各进程 / 各用户的 RSS 相加当整机用量（RSS 共享页会被重复计入，必然超过 100%）。
+     *
+     * 只有这一帧的已用和总量都齐了才更新；缺任一格就置 null，界面写「—」，
+     * 不沿用旧百分比伪装成当前帧。
+     */
+    @Volatile
+    private var latestSystemMemoryPercent: Float? = null
 
     /** 订阅性能帧（管理器在 attach 时调用；同一引用重复订阅只会被记一次）。 */
     fun addPerformanceFrameListener(listener: (PerformanceSnapshot, Long) -> Unit) {
@@ -1983,16 +2014,41 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
     }
 
-    /** 常驻前台通知的渠道 id / 通知 id（整个应用只有这一条，浮窗只是换文案）。 */
+    /** 常驻前台通知的渠道 id / 通知 id（整个应用只有这一条）。 */
     private val serviceChannelId = "tm_service_v1"
     private val serviceNotificationId = 1001
 
     /**
+     * 常驻通知正文里的四个指标，全部来自性能页最近一帧的设备快照。
+     *
+     * null 一律表示"这一帧算不出来"：设备/字段刚消失、或该设备不支持这项指标。
+     * 通知写 `-`，不沿用上一帧的旧值——用户要的是当前这一帧，不是猜。
+     * 用 @Volatile：采集线程写、通知构建/刷新可能从主线程读。
+     */
+    @Volatile
+    private var notificationCpuPercent: Float? = null
+
+    @Volatile
+    private var notificationMemoryPercent: Float? = null
+
+    @Volatile
+    private var notificationDiskPercent: Float? = null
+
+    @Volatile
+    private var notificationGpuPercent: Float? = null
+
+    /** 上一次真正 notify 出去的正文；正文没变就不重复 notify（约 0.5 秒一帧）。 */
+    @Volatile
+    private var lastServiceNotificationStats: String? = null
+
+    /**
      * 是否已经成功进入前台。
      *
-     * 记住它是为了：① 重复 startForeground 会抛异常；② 更新文案时区分
+     * 记住它是为了：① 重复 startForeground 会抛异常；② 更新正文时区分
      * "已经在跑 -> notify 换文字" 与 "还没进前台 -> 直接 startForeground"。
+     * 采集线程也会调用通知刷新，所以用 @Volatile。
      */
+    @Volatile
     private var foregroundStarted = false
 
     /**
@@ -2033,6 +2089,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             Log.w(TAG, "进入前台失败（${it.javaClass.simpleName}）：降级为普通后台服务", it)
         }.isSuccess
 
+        if (foregroundStarted) {
+            lastServiceNotificationStats = serviceNotificationStatsText()
+        }
+
         if (!foregroundStarted) {
             // 没能进前台，说明这次是"后台启动前台服务被系统拒绝"。
             // 主动收掉自己，避免 5 秒后被系统判 ANR；下次用户打开应用会重新拉起。
@@ -2042,16 +2102,42 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
     }
 
-    /** 只改通知文案（浮窗开/关、需要让用户看到最新状态时调用）。 */
+    /**
+     * 只改通知正文（性能帧更新指标、浮窗开/关等需要让通知跟上当前状态时调用）。
+     *
+     * 正文没变就跳过 notify：性能帧约 0.5 秒一帧，整数百分比经常连续好几帧一样；
+     * 每帧无条件 notify 只会让系统反复重绘通知栏，没有信息增量。
+     */
     private fun refreshServiceNotification() {
         // 还没进前台就不必提醒：首次进前台由 ensureForeground 负责，
         // 这里返回而不是回调 ensureForeground，避免两者互相递归。
         if (!foregroundStarted) return
 
+        val stats = serviceNotificationStatsText()
+
+        if (stats == lastServiceNotificationStats) return
+
         runCatching {
             getSystemService(NotificationManager::class.java)
                 ?.notify(serviceNotificationId, buildServiceNotification())
+
+            lastServiceNotificationStats = stats
+        }.onFailure {
+            Log.w(TAG, "刷新常驻通知失败：${it.message}")
         }
+    }
+
+    /**
+     * 通知权限刚被授予时调用：强制按当前指标重发一次。
+     *
+     * 启动时通知对象已经建好，但没权限时系统不展示；授权回调里如果正文恰好没变，
+     * 普通 [refreshServiceNotification] 会因"正文相同"跳过。这里清掉上次正文记录再刷。
+     */
+    internal fun refreshServiceNotificationAfterPermissionChange() {
+
+        lastServiceNotificationStats = null
+
+        refreshServiceNotification()
     }
 
     /** 建常驻通知渠道（Android 8 起通知必须归属渠道；IMPORTANCE_LOW = 不出声、不弹横幅）。 */
@@ -2077,8 +2163,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 常驻通知（点它回到正常界面）。
      *
-     * 文案分两种：浮窗期间说明"正在其他应用上方显示"，普通期间说明"后台采集数据"。
-     * 同一条通知、同一个 id，只换文字，避免通知栏里堆两条。
+     * 标题固定为应用名「任务管理器」，正文只放当前这一帧的四个指标：
+     * `CPU: X% 内存: X% 磁盘: X% GPU: X%`；算不出来写 `-`。
+     * 同一条通知、同一个 id，指标变了才 notify，避免通知栏里堆两条或每帧重绘。
      */
     private fun buildServiceNotification(): Notification {
         val contentIntent = PendingIntent.getActivity(
@@ -2089,6 +2176,36 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        // 两个动作都发回本服务：服务此刻一定在跑（否则通知不在了），
+        // 不需要再起 Activity 或额外的中转 Service。
+        val closeIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, UIService::class.java).setAction(ACTION_SHUTDOWN),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val topIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, UIService::class.java).setAction(ACTION_ENABLE_OVERLAY),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        @Suppress("DEPRECATION")
+        val closeAction = Notification.Action.Builder(
+            0,
+            AppStrings.s(R.string.svc_notif_action_close),
+            closeIntent
+        ).build()
+
+        @Suppress("DEPRECATION")
+        val topAction = Notification.Action.Builder(
+            0,
+            AppStrings.s(R.string.svc_notif_action_top),
+            topIntent
+        ).build()
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, serviceChannelId)
         } else {
@@ -2096,24 +2213,97 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             Notification.Builder(this)
         }
 
-        val showingOverlay = overlayVisible
+        val stats = serviceNotificationStatsText()
 
-        return builder
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(
-                if (showingOverlay) AppStrings.s(R.string.svc_notif_overlay_title) else AppStrings.s(R.string.svc_notif_bg_title)
-            )
-            .setContentText(
-                if (showingOverlay) {
-                    AppStrings.s(R.string.svc_notif_overlay_text)
-                } else {
-                    AppStrings.s(R.string.svc_notif_bg_text)
-                }
-            )
+        builder
+            // 状态栏保留单色剪影；通知右侧的完整彩色应用图标已按用户要求去掉。
+            .setSmallIcon(R.drawable.ic_stat_taskmanager)
+            .setContentTitle(AppStrings.s(R.string.app_name))
+            .setContentText(stats)
+            .setStyle(Notification.BigTextStyle().bigText(stats))
+            .setCategory(Notification.CATEGORY_SERVICE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentIntent)
-            .build()
+            // 顺序固定：先「关闭(C)」，再「置于顶层(A)」。
+            .addAction(closeAction)
+            .addAction(topAction)
+
+        // Android 12 起前台服务通知默认会延迟约 10 秒展示；这里要求立即展示，
+        // 用户点开应用就能看到保活通知和当前指标。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+
+        return builder.build()
+    }
+
+    /** 通知正文：四个指标一律 `整数%`，缺值（含不支持）一律 `-`。 */
+    private fun serviceNotificationStatsText(): String = AppStrings.s(
+        R.string.svc_notif_stats,
+        notificationPercentText(notificationCpuPercent),
+        notificationPercentText(notificationMemoryPercent),
+        notificationPercentText(notificationDiskPercent),
+        notificationPercentText(notificationGpuPercent)
+    )
+
+    private fun notificationPercentText(value: Float?): String {
+
+        val safe = value?.takeIf { it.isFinite() } ?: return "-"
+
+        return String.format(Locale.US, "%.0f%%", safe.coerceIn(0f, 100f))
+    }
+
+    /**
+     * 所有系统磁盘的「活动时间百分比」求和再平均。
+     *
+     * 任意一块盘没有值就整体算不出来（返回 null -> 通知写 `-`）：
+     * 只平均一部分盘会把"某块盘完全没采样"伪装成一个更低的平均值。
+     */
+    private fun averageDiskActivity(disks: List<DiskSnapshot>): Float? {
+
+        if (disks.isEmpty()) return null
+
+        var sum = 0.0
+
+        for (disk in disks) {
+            val value = disk.activityPercent?.takeIf { it.isFinite() } ?: return null
+
+            sum += value.coerceIn(0f, 100f)
+        }
+
+        return (sum / disks.size).coerceIn(0.0, 100.0).toFloat()
+    }
+
+    /**
+     * 所有支持使用率的 GPU 求和再平均。
+     *
+     * - `UNSUPPORTED` 的 GPU 明确不纳入（用户规则）；
+     * - 卡本身支持、但这一帧暂时没值（ACCESS_DENIED / NO_BASELINE 等）时整体算不出来，
+     *   返回 null -> `-`，等它恢复再显示；不拿别的卡的值凑数。
+     */
+    private fun averageGpuUtilization(gpus: List<GpuSnapshot>): Float? {
+
+        val supported = gpus.filter { gpu ->
+
+            if (gpu.utilizationPercent != null) return@filter true
+
+            val usageStatus = gpu.statuses["gpu_usage"]
+
+            usageStatus != null && usageStatus != FIELD_STATUS_UNSUPPORTED
+        }
+
+        if (supported.isEmpty()) return null
+
+        var sum = 0.0
+
+        for (gpu in supported) {
+            val value = gpu.utilizationPercent?.takeIf { it.isFinite() } ?: return null
+
+            sum += value.coerceIn(0f, 100f)
+        }
+
+        return (sum / supported.size).coerceIn(0.0, 100.0).toFloat()
     }
 
     /**
@@ -2662,13 +2852,43 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // CPU 与内存两条曲线拿到的是同一个时刻，横轴天然对齐。
         val sampleAt = SystemClock.elapsedRealtime()
 
-        // 进程页百分比要用的「系统已用内存」直接复用这一帧；不在这里额外读 /proc/meminfo。
-        merged.memory?.usedBytes?.takeIf { it > 0L }?.let {
+        // 进程页 / 用户页表头要的「整机内存使用率」直接复用这一帧：
+        // usedBytes / totalBytes，与性能页内存小图同一口径。
+        // 两个值必须来自同一个 MemorySnapshot，不能拿上一帧的已用配这一帧的总量。
+        val memory = merged.memory
+
+        val memoryUsed = memory?.usedBytes?.takeIf { it > 0L }
+
+        val memoryTotal = memory?.totalBytes?.takeIf { it > 0L }
+
+        latestSystemMemoryPercent = if (memoryUsed != null && memoryTotal != null) {
+            (memoryUsed.toDouble() / memoryTotal.toDouble() * 100.0)
+                .coerceIn(0.0, 100.0)
+                .toFloat()
+        } else {
+            null
+        }
+
+        // 常驻通知的四个指标就挂在这一帧后面，不另开采样、不另设节拍：
+        // CPU 直接用这一帧；内存复用刚算出的整机百分比；
+        // 磁盘 / GPU 在各自的设备列表里求平均（缺值 -> null -> 通知写 "-"）。
+        notificationCpuPercent = merged.cpuUsagePercent
+            ?.takeIf { it.isFinite() }
+            ?.coerceIn(0f, 100f)
+
+        notificationMemoryPercent = latestSystemMemoryPercent
+        notificationDiskPercent = averageDiskActivity(merged.disks)
+        notificationGpuPercent = averageGpuUtilization(merged.gpus)
+
+        refreshServiceNotification()
+
+        // 进程页行内百分比仍以「已用内存」为分母；保留非空值的缓存语义。
+        memoryUsed?.let {
             latestSystemUsedMemoryBytes = it
         }
 
-        // 用户页内存占比的分母：设备实际内存上限，同样复用性能页这一帧。
-        merged.memory?.totalBytes?.takeIf { it > 0L }?.let {
+        // 用户页行内百分比的分母：设备实际内存上限，同样复用性能页这一帧。
+        memoryTotal?.let {
             latestSystemTotalMemoryBytes = it
         }
 
@@ -3648,7 +3868,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         if (command == LinuxCommand.PROCESS_TERMINATE &&
             shouldExitSelfAfterShellKill(linux, pid, startTicks, packet)
         ) {
-            requestSelfShutdownAfterShellKill()
+            requestSelfShutdown("结束自身失败后的兜底退出")
             return true
         }
 
@@ -3926,6 +4146,69 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 setActivePage(page)
             }
         )
+    }
+
+    /**
+     * 通知「置于顶层(A)」的落地入口。
+     *
+     * 与设置页的「置于顶层」同一套判据：无障碍置顶可用就直接建无障碍窗口；
+     * 否则必须有悬浮窗权限。没有权限时先试 Shell / root 静默授权（与设置页同一条通道），
+     * 还是拿不到就把界面直接拉到设置页，由用户走原有的权限说明流程。
+     */
+    private fun enableTopWindowFromNotification() {
+
+        if (isTopWindowShowing()) {
+            Log.i(TAG, "通知「置于顶层」：顶层窗口已经在显示，忽略")
+
+            return
+        }
+
+        if (hasOverlayPermission() || a11yTopWindowUsable(settingsSnapshot)) {
+            showTopWindowFromNotification()
+            return
+        }
+
+        Log.i(TAG, "通知「置于顶层」：当前没有可用权限，先尝试静默授权")
+
+        tryAutoGrantOverlayPermission { granted ->
+
+            if (granted) {
+                showTopWindowFromNotification()
+            } else {
+                Log.w(TAG, "通知「置于顶层」：静默授权失败，打开设置页")
+
+                openSettingsForOverlaySetup()
+            }
+        }
+    }
+
+    /** 权限已经确认可用：把设置写开，并按设置页同一条通路立即建窗。 */
+    private fun showTopWindowFromNotification() {
+
+        val page = if (isTopWindowShowing()) {
+            overlayPageState.value
+        } else {
+            activePageName.ifBlank { settingsSnapshot.defaultStartPage }
+        }
+
+        // 与设置页一样，先把「置于顶层」落盘；否则这次只是临时建窗，下次启动又回到普通界面。
+        settingsSnapshot = SettingsStore.update(this, SettingKey.WINDOW_ALWAYS_ON_TOP, true)
+
+        showOverlay(page)
+    }
+
+    /** 没有权限且自动授权失败：把普通界面直接拉到设置页（一次性导航，不写默认起始页）。 */
+    private fun openSettingsForOverlaySetup() {
+
+        runCatching {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    .putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true)
+            )
+        }.onFailure {
+            Log.e(TAG, "通知「置于顶层」：拉起设置页失败", it)
+        }
     }
 
     /**
@@ -4570,7 +4853,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /**
-     * 主动退出自身：先停上游与前台服务，再结束界面任务，最后杀本进程。
+     * 主动退出应用：先停上游与前台服务，再结束界面任务，最后杀本进程。
+     *
+     * 两条入口共用这一条通道：
+     * - 结束自己失败后的兜底（[shouldExitSelfAfterShellKill]）；
+     * - 通知栏「关闭(C)」。
      *
      * 为什么不在 kill 失败的当口直接 kill 自己：
      * - Linux 后端还挂在 shell / root 进程上，先 stopBackend 才不会留下孤儿；
@@ -4578,16 +4865,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      *   否则杀掉进程后系统可能把服务重新拉起来；
      * - 界面任务用 finishAndRemoveTask 移出最近任务，避免留一张空卡片。
      */
-    private fun requestSelfShutdownAfterShellKill() {
+    private fun requestSelfShutdown(reason: String) {
 
         if (selfShutdownStarted) return
         selfShutdownStarted = true
 
-        Log.w(
-            TAG,
-            "shell 无法结束自身 pid=${SelfProcessIdentity.pid}，" +
-                "改为关闭服务后主动退出"
-        )
+        Log.w(TAG, "主动退出应用：$reason")
 
         mainHandler.post {
 
@@ -4669,7 +4952,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // shell 使命中自身时会被 EPERM 拒绝：这时不再报“结束失败”，
         // 改成关服务后主动退出自己（目标确实被结束了，只是换了个执行者）。
         if (shouldExitSelfAfterShellKill(linux, pid, startTicks, packet)) {
-            requestSelfShutdownAfterShellKill()
+            requestSelfShutdown("结束自身失败后的兜底退出")
             return ProcessActionResult(true, "", LinuxPacketStatus.OK)
         }
 
@@ -4751,7 +5034,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         if (shouldExitSelfAfterShellKill(linux, pid, startTicks, packet)) {
-            requestSelfShutdownAfterShellKill()
+            requestSelfShutdown("结束自身失败后的兜底退出")
             return ProcessActionResult(true, "", LinuxPacketStatus.OK)
         }
 
@@ -5285,6 +5568,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 ?.sum(),
             totalGpuPercent = sumDoubles(users.map { it.gpuPercent }),
             memoryCapacityBytes = linux.memoryCapacityBytes,
+            systemMemoryPercent = latestSystemMemoryPercent,
             refreshIntervalMs = linux.refreshIntervalMs
         )
     }

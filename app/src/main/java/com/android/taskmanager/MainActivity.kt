@@ -24,7 +24,9 @@ package com.android.taskmanager
 
 import com.android.taskmanager.AppStrings
 import com.android.taskmanager.R
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -33,6 +35,7 @@ import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
@@ -295,6 +298,12 @@ class MainActivity : ComponentActivity() {
             private set
 
         /**
+         * 通知「置于顶层(A)」在没有悬浮窗权限、自动授权也失败时，用它把界面直接拉到设置页：
+         * 用户只需要操作那里的「置于顶层」开关，不用自己找入口。
+         */
+        const val EXTRA_OPEN_SETTINGS = "open_settings"
+
+        /**
          * 当前 Activity 的弱引用。
          *
          * 应用只有一个 Activity；「结束自身」需要先把界面任务移出最近任务列表，
@@ -475,6 +484,23 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    /**
+     * Android 13+ 的通知权限请求器。
+     *
+     * 前台服务本身不依赖这条权限也能跑，但没有它，常驻通知（CPU / 内存 / 磁盘 / GPU 那条）
+     * 在通知栏里看不见，只剩系统“后台运行”的提示。启动时问一次，用户拒绝就保持拒绝，
+     * 不再反复弹：系统会在再次 launch 时自行决定是否展示。
+     */
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        // 授予后立即补一次 notify：通知对象在启动时已经建好，但可能因为没权限没显示；
+        // 这里强刷一次，保证用户点“允许”后马上看到当前指标。拒绝也不影响服务本身。
+        if (granted) {
+            UIService.instanceOrNull()?.refreshServiceNotificationAfterPermissionChange()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -509,11 +535,25 @@ class MainActivity : ComponentActivity() {
         //    所以它不会变成第二个"默认页"；"默认起始页不准选调试 / 设置"那条规则照旧。
         val pendingPage = startup.lastPage
 
-        val requestedPageName = if (pendingPage.isNotBlank()) pendingPage else startup.startPage
+        // 通知「置于顶层(A)」在没有权限时把界面直接拉到设置页；
+        // 这是一次性导航要求，不写盘、不改变默认起始页。
+        val openSettingsRequested = intent?.getBooleanExtra(EXTRA_OPEN_SETTINGS, false) ?: false
+
+        val requestedPageName = when {
+            openSettingsRequested -> SettingsCatalog.PAGE_SETTINGS
+            pendingPage.isNotBlank() -> pendingPage
+            else -> startup.startPage
+        }
+
+        // 调试页默认不出现在导航里；启动这一刻先看外部私有目录有没有 `files/Debug`。
+        // 这一步必须在解析首屏之前做：如果上次浮窗停在调试页，而文件已经被删掉，
+        // 首屏不能还落到一个入口已经消失的页面上。
+        val debugEntryAvailable = DebugAccess.isAvailable(this)
 
         val startPage = resolveStartPage(
             name = requestedPageName,
-            allowAuxiliaryPages = pendingPage.isNotBlank()
+            allowAuxiliaryPages = pendingPage.isNotBlank() || openSettingsRequested,
+            debugEntryAvailable = debugEntryAvailable
         )
 
         // 最终定下来的页名：浮窗接管时要传的是它，而不是原始配置值
@@ -665,6 +705,30 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        // ⑩ Android 13+ 通知权限：界面已经上屏后再问，避免首帧被系统弹窗打断。
+        //    前台服务不靠这条权限活着，用户拒绝也只是通知栏里看不到常驻指标。
+        requestNotificationPermissionIfNeeded()
+    }
+
+    /**
+     * 只在 Android 13+ 且尚未授权时请求一次 POST_NOTIFICATIONS。
+     *
+     * 已授权 / 用户此前选过“不再询问”时系统会直接返回，不会反复骚扰；
+     * 这里不解释、不阻断，也不把结果写进设置——权限的最终状态永远由系统决定。
+     */
+    private fun requestNotificationPermissionIfNeeded() {
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!granted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 }
 
@@ -777,8 +841,14 @@ private val settingsNavigationItem = NavigationItem(
  * @param allowAuxiliaryPages 是否允许"调试""设置"当首屏。
  *        只有"一次性回原位"（last_page）这条路会传 true——那是有明确来处的落点，
  *        用户上一刻就停在那两页里；默认起始页永远传 false。
+ * @param debugEntryAvailable 调试入口文件是否存在。调试页作为落点还必须同时满足这一条，
+ *        否则文件删了、入口藏了，首屏却还停在调试页。
  */
-private fun resolveStartPage(name: String, allowAuxiliaryPages: Boolean = false): TaskPage {
+private fun resolveStartPage(
+    name: String,
+    allowAuxiliaryPages: Boolean = false,
+    debugEntryAvailable: Boolean = false
+): TaskPage {
     return when (name) {
         SettingsCatalog.PAGE_PERFORMANCE -> TaskPage.Performance
         SettingsCatalog.PAGE_APP_HISTORY -> TaskPage.AppHistory
@@ -787,9 +857,10 @@ private fun resolveStartPage(name: String, allowAuxiliaryPages: Boolean = false)
         SettingsCatalog.PAGE_DETAILS -> TaskPage.Details
         SettingsCatalog.PAGE_SERVICES -> TaskPage.Services
 
-        // 调试 / 设置：作为默认起始页一律非法（回落进程页）；只有在"回原位"时才是合法落点
+        // 调试：作为默认起始页一律非法；"回原位"时还要入口文件仍在，
+        // 否则跳回进程页（不能把用户留在一个已经不可见的页面）。
         SettingsCatalog.PAGE_DEBUG ->
-            if (allowAuxiliaryPages) TaskPage.Debug else TaskPage.Processes
+            if (allowAuxiliaryPages && debugEntryAvailable) TaskPage.Debug else TaskPage.Processes
 
         SettingsCatalog.PAGE_SETTINGS ->
             if (allowAuxiliaryPages) TaskPage.Settings else TaskPage.Processes
@@ -901,6 +972,25 @@ private fun MainPage(
 ) {
     var selectedPage by rememberSaveable { mutableStateOf(initialPage) }
 
+    // 调试页入口：外部私有目录里的 `files/Debug` 在，才把这一项加进导航。
+    // 这是"入口可见性"的唯一判据；页面的数据能力、权限都没有放宽。
+    val debugEntryAvailable = rememberDebugEntryAvailable()
+
+    val navigationItems = if (debugEntryAvailable) {
+        primaryNavigationItems
+    } else {
+        primaryNavigationItems.filterNot { it.page == TaskPage.Debug }
+    }
+
+    // 文件在应用运行中被删掉时，当前正停在调试页也不能继续留着：
+    // 入口已经消失，退回进程页；下次文件出现时入口会自己回来。
+    LaunchedEffect(debugEntryAvailable) {
+
+        if (!debugEntryAvailable && selectedPage == TaskPage.Debug) {
+            selectedPage = TaskPage.Processes
+        }
+    }
+
     // 页标题右侧的搜索框：输入内容随手报到 UIService，页面自己去取（页面不需要知道这个框在哪）。
     // 换页清空：搜索是"当前这一页的过滤条件"，带到另一页上没有意义。
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -1007,6 +1097,7 @@ private fun MainPage(
         } else if (isWide) {
             Row(Modifier.fillMaxSize()) {
                 WideTaskNavigation(
+                    items = navigationItems,
                     selectedPage = selectedPage,
                     expanded = railExpanded,
                     onToggleExpanded = { railExpanded = !railExpanded },
@@ -1196,6 +1287,7 @@ private fun MainPage(
                             .width(280.dp)
                     ) {
                         CompactTaskNavigation(
+                            items = navigationItems,
                             selectedPage = selectedPage,
                             onSelectPage = { page ->
                                 selectedPage = page
@@ -1368,6 +1460,7 @@ private fun MainPage(
 @Composable
 /** 宽屏侧边导航栏：在 240dp 展开态与 80dp 图标态之间做宽度动画切换。 */
 private fun WideTaskNavigation(
+    items: List<NavigationItem>,
     selectedPage: TaskPage,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
@@ -1435,7 +1528,7 @@ private fun WideTaskNavigation(
                     Alignment.CenterHorizontally
                 }
             ) {
-                primaryNavigationItems.forEach { item ->
+                items.forEach { item ->
                     RailDestination(
                         item = item,
                         selected = selectedPage == item.page,
@@ -1512,8 +1605,9 @@ private fun RailDestination(
 // ============================================================
 
 @Composable
-/** 窄屏抽屉内的导航列表（导航项与宽屏共用 primaryNavigationItems，保证两套布局一致）。 */
+/** 窄屏抽屉内的导航列表（导航项与宽屏共用同一份列表，保证两套布局一致）。 */
 private fun CompactTaskNavigation(
+    items: List<NavigationItem>,
     selectedPage: TaskPage,
     onSelectPage: (TaskPage) -> Unit
 ) {
@@ -1538,7 +1632,7 @@ private fun CompactTaskNavigation(
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
         ) {
-            primaryNavigationItems.forEach { item ->
+            items.forEach { item ->
                 NavigationDrawerItem(
                     selected = selectedPage == item.page,
                     onClick = { onSelectPage(item.page) },

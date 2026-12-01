@@ -1729,6 +1729,8 @@ enum class AndroidUserAction {
  * @param totalMemoryBytes 所有 Android 用户各自全部进程 RSS 之和
  * @param totalGpuPercent 所有 Android 用户 GPU 占用之和；全部没有数据时为 null
  * @param memoryCapacityBytes 设备实际内存上限（性能页同一口径）；null = 还没拿到
+ * @param systemMemoryPercent 整机内存使用率（已用 / 总量，0..100），与性能页内存小图同一帧、同一口径；
+ *        null = 性能帧缺已用或总量。表头“内存”汇总显示它，不再拿所有用户 RSS 相加。
  */
 data class AndroidUsersTable(
     val users: List<AndroidUserSummary> = emptyList(),
@@ -1740,6 +1742,7 @@ data class AndroidUsersTable(
     val totalNetworkBytesPerSecond: Long? = null,
     val totalGpuPercent: Double? = null,
     val memoryCapacityBytes: Long? = null,
+    val systemMemoryPercent: Float? = null,
     val refreshIntervalMs: Long = 0L
 )
 
