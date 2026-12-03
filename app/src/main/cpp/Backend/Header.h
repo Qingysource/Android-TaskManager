@@ -22,16 +22,17 @@
  * ============================================================
  * 一行一条请求，字段之间用空格分隔，字段个数严格：
  *
- *     REQ <seq> <typeCode> <maskHex> [arg1] [arg2]
+ *     REQ <seq> <typeCode> <maskHex> [arg1] [arg2] [arg3]
  *         seq       正整数，客户端自增；应答原样带回，用来配对请求与应答
  *         typeCode  请求类型，见第三节
  *         maskHex   0x 前缀十六进制字段掩码；typeCode=1 / 7 有意义，其余写 0x0
- *         arg1/arg2 只有 typeCode=3（控制）用：控制码 + 它的参数
+ *         arg1..3   只有 typeCode=3（控制）用：控制码 + 它的参数；KILL 需要
+ *                   pid 与 start_ticks 两个参数，缺一不可
  *
  * 例：
  *     REQ 7 1 0x5                 查询进程，只要 name 和 pid 两列
  *     REQ 8 2 0x0                 查询服务能力
- *     REQ 9 3 0x0 1 1234          控制：KILL pid=1234
+ *     REQ 9 3 0x0 1 1234 56789    控制：KILL pid=1234，start_ticks=56789
  *     REQ 10 4 0x0                心跳
  *
  * ============================================================
@@ -47,13 +48,14 @@
  *     statusCodes / backend / pid / uid / euid。
  *     两侧协议版本或字段表不同步时，客户端一查就能发现，不必等到读出一堆空列。
  *
- * typeCode = 3  控制，格式 `REQ <seq> 3 0x0 <code> [arg]`
+ * typeCode = 3  控制，格式 `REQ <seq> 3 0x0 <code> [arg1] [arg2]`
  *     1  KILL <pid> <start_ticks>
  *                     pid 与启动时刻都必给：只凭 pid，目标进程退出后 PID 被复用，
  *                     会杀到另一个进程。校验顺序：
  *                       pid 缺失/≤0，或没给 start_ticks  → BAD_ARGUMENT
  *                       快照里没有这个 pid，或启动时刻不匹配 → PROCESS_EXITED
- *                       都对 → ACCEPTED（本版只回执不真杀，I executed=0）
+ *                       都对 → 真发 SIGKILL，成功回 OK（I executed=1）；
+ *                              失败回 INTERNAL，并带 I errno=<系统 errno>
  *     2  REINIT       清掉采样基准，下一次快照重新建立基准；
  *                     之后 cpu_usage / rss_delta / page_faults_delta 才算得出来。
  *     3  DUMP_STATE   吐内部状态：state / commands / baseline / proto。
@@ -72,7 +74,9 @@
  *       l1_cache_kb / l2_cache_kb / l3_cache_kb
  *     没值的项发 `I key=!状态`（UNSUPPORTED / UNSUPPORTED / NO_BASELINE），
  *     客户端按"这一格没数据"处理，绝不当作 0。
- *     cpu_name（处理器商品名）由 ELF 这一侧后续补实现，现在固定回 UNSUPPORTED。
+ *     cpu_name（处理器商品名）由本端 probe_cpu_name_internal() 从 /proc、设备树与
+ *     CPUNAME.txt 名称库探测；query_cpu_name_external() 仍是覆盖钩子，外部返回 OK 才替换。
+ *     两边都取不到才回 UNSUPPORTED。
  *     virtualization 一律发英文状态码（协议不放本地语言，显示文案由客户端映射）：
  *       ENABLED_GUNYAH / ENABLED_KVM / ENABLED_GENIEZONE / ENABLED_HALLA / DISABLED / UNSUPPORTED
  *     判定见 probe_virtualization_internal（只看 /dev 节点）。
@@ -109,7 +113,8 @@
  *     1 UNSUPPORTED     这个能力或类型本版不支持
  *     2 BAD_ARGUMENT    参数不合法（pid、掩码、控制码）
  *     3 INTERNAL        内部错误
- *     4 ACCEPTED        已受理但未执行（KILL 就是这种，客户端不能显示成成功）
+ *     4 ACCEPTED        保留状态码：已受理但尚未完成。当前控制码（含 KILL）都直接
+ *                       回 OK 或错误，后端不再返回 4；客户端仍应继续兼容这个码
  *     5 PROCESS_EXITED  目标进程已经不存在
  *
  * P 行的键值规则：
@@ -195,15 +200,18 @@
  * 权限：提权身份能看到全部进程的全部文件；应用自身身份只能看到自己那几个，
  * /proc/<pid>/io 这类还会被内核判 ACCESS_DENIED——都属于预期，不拿 0 顶替。
  *
- * KILL 仍然只做身份校验（pid + start_ticks 都在最近一次快照里才 ACCEPTED），
- * 不真发信号：测试阶段误杀系统进程代价太大。
+ * KILL 先做身份校验（pid + start_ticks 都在最近一次快照里才继续），校验通过后
+ * 真发 SIGKILL：成功回 OK 并带 I executed=1，失败回 INTERNAL 并带 errno。
+ * 只比 pid 会在 PID 复用后杀错进程，所以两个参数缺一不可。
  *
  * 设备快照（typeCode=5）按设备集合发送：每个设备一行 D 头（id + type），
  * 后面跟若干行 F 字段。当前实现 CPU（每个插槽一块：利用率 / 频率 / 拓扑 / 三级缓存）、
  * MEMORY（总量与可用量）、DISK（每块物理盘一块：型号 / 介质 / 总线 / 容量 / 已格式化 /
  * 系统盘 / 页面文件 / 活动时间 / 平均响应 / 读写速率）、NETWORK / GPU（位置与名字）、
  * SYSTEM（进程线程句柄与开机时长）。
- * 处理器商品名、虚拟化方案、外部缓存容量三个位置留在 query_*_external，现在回 UNSUPPORTED。
+ * 处理器商品名与虚拟化方案由内部探测（probe_cpu_name_internal / probe_virtualization_internal）
+ * 给出，query_*_external 只是外部覆盖钩子（当前返回 UNSUPPORTED，不覆盖内部结果）。
+ * 三级缓存由 CPUDevice 从 sysfs 采集，不在外部钩子里。
  *
  * 线程模型：主线程只跑"读 stdin -> 分发 -> 回包"；另有一条**常驻采样线程**
  * （main() 里 disk_sampler_start() 起，detached）每 250 ms 读一遍各盘 stat，
@@ -278,10 +286,11 @@
  */
 #define TM_REQ_PROCESS_OVERVIEW 7
 
-/** 进程页固定掩码：名称 / 状态 / CPU / 内存 / 读字节 / 写字节。 */
+/** 进程页固定掩码：名称 / 状态 / CPU / 内存 / 读字节 / 写字节 / 可执行路径。 */
 #define TM_PROCESS_OVERVIEW_MASK \
     (TM_FIELD_NAME | TM_FIELD_STATE | TM_FIELD_CPU_USAGE | \
-     TM_FIELD_RSS | TM_FIELD_IO_READ_BYTES | TM_FIELD_IO_WRITE_BYTES)
+     TM_FIELD_RSS | TM_FIELD_IO_READ_BYTES | TM_FIELD_IO_WRITE_BYTES | \
+     TM_FIELD_EXE_PATH)
 
 #define TM_DEVICE_CONTEXT_ARGUMENT_MAX 12
 
@@ -591,6 +600,7 @@ typedef struct {
 /** /proc/stat 的一整轮快照：summary 是 cpu 汇总行，cpu[] 按逻辑 CPU 号存放。 */
 typedef struct {
     TmCpuTimes summary;
+    bool has_summary;             /* summary 行是否真的解析到了；false 时 summary 不可信 */
     TmCpuTimes cpu[TM_STAT_CPU_MAX];
     bool seen[TM_STAT_CPU_MAX];
     int max_logical;              /* 见到的最大逻辑 CPU 号 + 1 */

@@ -288,10 +288,6 @@
     <string name="theme_light">Light</string>
     <string name="theme_dark">Dark</string>
 
-    <!-- ========== 占位页 ========== -->
-    <string name="stub_history">Page scaffold is ready; history data is not connected yet.</string>
-    <string name="stub_processes">Page scaffold is ready; process data is not connected yet.</string>
-
     <!-- 进程页（ProcessScreen） -->
     <string name="process_section_apps">Apps</string>
     <string name="process_section_background">Background processes</string>
@@ -323,9 +319,6 @@
     <string name="process_empty">No process data yet.</string>
     <string name="process_group_count">(%1$d)</string>
     <string name="process_value_unknown">—</string>
-    <string name="stub_services">Page scaffold is ready; service data is not connected yet.</string>
-    <string name="stub_startup">Page scaffold is ready; startup data is not connected yet.</string>
-    <string name="stub_users">Page scaffold is ready; user data is not connected yet.</string>
 
     <!-- ========== 应用历史记录页 ========== -->
     <string name="app_history_subtitle">Since this task manager started: CPU time plus mobile / Wi-Fi download and upload of every installed app (including system apps). Network counters are settled in system hour buckets, so they can lag up to an hour.</string>
@@ -706,10 +699,6 @@
     <string name="dcol_isolation">Isolation</string>
     <string name="svc_channel_name">Background service</string>
     <string name="svc_channel_desc">Persistent notification of the Task Manager data hub (it keeps collecting after the UI is closed)</string>
-    <string name="svc_notif_overlay_title">Task Manager floating window running</string>
-    <string name="svc_notif_bg_title">Task Manager running in background</string>
-    <string name="svc_notif_overlay_text">Showing the monitor panel above other apps</string>
-    <string name="svc_notif_bg_text">Collecting process data; it continues after the UI is closed</string>
     <string name="svc_notif_stats">CPU: %1$s Memory: %2$s Disk: %3$s GPU: %4$s</string>
     <string name="svc_notif_action_close">Close (C)</string>
     <string name="svc_notif_action_top">Keep on top (A)</string>
@@ -975,6 +964,47 @@
     <string name="setting_fail_a11y_body">Accessibility permission was not granted, so this option cannot be enabled for now.\nTap Try again to reopen the system accessibility page; tap Cancel to leave everything unchanged and keep the option off.</string>
     <string name="a11y_service_label">Task Manager - Accessibility window on top</string>
     <string name="a11y_service_desc">Lets Task Manager place its window above system windows for debugging them. Only used when the accessibility top option in the app is on.</string>
+
+    <!-- ========== 页面反馈与调试页（仅 UI 文案） ========== -->
+    <string name="details_no_data">— (no data)</string>
+    <string name="process_oom_score">OOM score</string>
+
+    <string name="dbg_notify_default_title">Test title</string>
+    <string name="dbg_notify_default_content">Test content</string>
+    <string name="dbg_notify_default_channel_name">Developer important</string>
+    <string name="dbg_notify_creating">Creating…</string>
+    <string name="dbg_notify_channel_created">Channel created</string>
+    <string name="dbg_notify_channel_create_failed">Failed to create channel</string>
+    <string name="dbg_notify_sending">Sending…</string>
+    <string name="dbg_notify_enqueued">Notification enqueued</string>
+    <string name="dbg_notify_test_failed">Notification test failed</string>
+
+    <string name="dbg_notify_source_empty">Source package is empty</string>
+    <string name="dbg_notify_source_invalid">Invalid source package: %1$s</string>
+    <string name="dbg_notify_user_invalid">Invalid target user ID: %1$d</string>
+    <string name="dbg_notify_no_permission">Current credential is normal permission; cannot send a system UI notification.\nSwitch to Shell(adb) or root in Settings → Credential.</string>
+    <string name="dbg_notify_no_channel">No available notification channel for %1$s under user %2$d.\nCreate a channel first, or check that the package is installed and notifications are enabled.</string>
+    <string name="dbg_notify_build_failed">Failed to build Notification: %1$s %2$s</string>
+    <string name="dbg_notify_parcel_failed">Failed to prepare notification data: %1$s %2$s</string>
+    <string name="dbg_notify_credential_unsupported">Current credential cannot send a system UI notification; switch to Shell(adb) or root.</string>
+    <string name="dbg_notify_root_failed">Root execution failed: %1$s %2$s</string>
+    <string name="dbg_notify_root_unavailable">Root channel unavailable: root not granted, or su shell failed to start.</string>
+    <string name="dbg_notify_shell_identity_mismatch">Current credential is Shell(adb), but Shizuku is not running as shell; cannot send as Shell(adb).</string>
+    <string name="dbg_notify_dex_read_failed">Failed to read notification bridge dex: %1$s %2$s</string>
+    <string name="dbg_notify_shell_failed">Shell(adb) execution failed: %1$s %2$s</string>
+    <string name="dbg_notify_shell_unavailable">Shell(adb) channel unavailable: Shizuku is not running, not authorized, or unsupported.</string>
+    <string name="dbg_notify_no_output">No output</string>
+
+    <string name="dbg_channel_target_empty">Target package is empty</string>
+    <string name="dbg_channel_target_invalid">Invalid target package: %1$s</string>
+    <string name="dbg_channel_user_invalid">Invalid target user ID: %1$d</string>
+    <string name="dbg_channel_id_empty">Channel ID cannot be empty</string>
+    <string name="dbg_channel_id_too_long">Channel ID is too long (max 100 characters)</string>
+    <string name="dbg_channel_default_name">Task messages</string>
+    <string name="dbg_channel_uid_not_found">Cannot find UID for %1$s under user %2$d.\nMake sure the package is installed for that user.</string>
+    <string name="dbg_channel_build_failed">Failed to build channel: %1$s %2$s</string>
+    <string name="dbg_channel_prepare_failed">Failed to prepare channel data: %1$s %2$s</string>
+    <string name="dbg_channel_root_unavailable">Root channel unavailable</string>
 </resources>
 
 

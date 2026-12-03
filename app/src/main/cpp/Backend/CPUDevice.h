@@ -138,4 +138,16 @@ bool tm_cpu_read_stat(TmCpuStatTable *out);
 /** 两个采样点之间的利用率（%）；-1 = 增量不成立（计数器回退 / 这一核不在两轮里）。 */
 double tm_cpu_percent_between(const TmCpuTimes *later, const TmCpuTimes *before);
 
+/**
+ * 用逐逻辑核时间累加算整机利用率与内核时间占比。
+ *
+ * 汇总行缺失或差分失效时的备用路径；结果按各核 total 增量加权。
+ *
+ * @return false = 没有任何一颗逻辑核在两轮里都有可用增量
+ */
+bool tm_cpu_percent_from_logical(const TmCpuStatTable *later,
+                                 const TmCpuStatTable *before,
+                                 double *usage_percent,
+                                 double *kernel_percent);
+
 #endif /* TM_CPU_DEVICE_H */

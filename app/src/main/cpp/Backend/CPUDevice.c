@@ -99,6 +99,7 @@ static bool read_cpu_stat_table(TmCpuStatTable *out)
             if (parse_cpu_times(line + 3, &times)) {
 
                 out->summary = times;
+                out->has_summary = true;
                 any = true;
             }
 
@@ -201,10 +202,106 @@ static double cpu_kernel_percent_between(const TmCpuTimes *later, const TmCpuTim
 }
 
 /**
+ * 把两轮里都可用的逻辑核时间按整机口径累加。
+ *
+ * 这是汇总行的备用账本：某些内核 / 容器环境不导出 "cpu " 汇总行，或者汇总行
+ * 的计数刚被热插拔 / 虚拟化重置，整机差分直接失效；此时各 cpuN 行仍然是真实
+ * 的内核时间，逐核累加后就能得到与汇总行同口径的整机时间。
+ *
+ * 只收两轮都存在、且 total 严格增长的核：刚上线的核、已经回退的核都跳过，
+ * 避免单个坏计数把整机百分比带偏。
+ *
+ * @return false = 没有任何一颗逻辑核在两轮里都有可用增量
+ */
+static bool aggregate_logical_times(const TmCpuStatTable *later,
+                                    const TmCpuStatTable *before,
+                                    TmCpuTimes *later_sum,
+                                    TmCpuTimes *before_sum)
+{
+    memset(later_sum, 0, sizeof(*later_sum));
+    memset(before_sum, 0, sizeof(*before_sum));
+
+    int limit = later->max_logical;
+
+    if (before->max_logical < limit) {
+        limit = before->max_logical;
+    }
+
+    if (limit > TM_STAT_CPU_MAX) {
+        limit = TM_STAT_CPU_MAX;
+    }
+
+    int valid = 0;
+
+    for (int logical = 0; logical < limit; logical++) {
+
+        if (!later->seen[logical] || !before->seen[logical]) {
+            continue;
+        }
+
+        const TmCpuTimes *later_one = &later->cpu[logical];
+        const TmCpuTimes *before_one = &before->cpu[logical];
+
+        if (later_one->total <= before_one->total) {
+            continue;
+        }
+
+        later_sum->total += later_one->total;
+        later_sum->idle += later_one->idle;
+        later_sum->kernel += later_one->kernel;
+
+        before_sum->total += before_one->total;
+        before_sum->idle += before_one->idle;
+        before_sum->kernel += before_one->kernel;
+
+        valid++;
+    }
+
+    return valid > 0;
+}
+
+/**
+ * 用逐逻辑核时间算整机利用率与内核时间占比。
+ *
+ * 与 [cpu_percent_between] 同一套口径：分母是各核 total 之和的增量，分子是
+ * 各核 idle / kernel 之和的增量，所以结果是按时间加权的整机百分比，不是简单
+ * 平均每个核的百分比。
+ *
+ * @param usage_percent  输出整机利用率；可为 NULL
+ * @param kernel_percent 输出内核时间占比；可为 NULL
+ * @return false = 没有任何可用逻辑核增量
+ */
+bool tm_cpu_percent_from_logical(const TmCpuStatTable *later,
+                                 const TmCpuStatTable *before,
+                                 double *usage_percent,
+                                 double *kernel_percent)
+{
+    TmCpuTimes later_sum;
+    TmCpuTimes before_sum;
+
+    if (!aggregate_logical_times(later, before, &later_sum, &before_sum)) {
+        return false;
+    }
+
+    if (usage_percent != NULL) {
+        *usage_percent = cpu_percent_between(&later_sum, &before_sum);
+    }
+
+    if (kernel_percent != NULL) {
+        *kernel_percent = cpu_kernel_percent_between(&later_sum, &before_sum);
+    }
+
+    return true;
+}
+
+/**
  * 采一帧 CPU 利用率：整机与每个逻辑核**共用同一对采样点**，不重复睡。
  *
  * 采样点缓存：距上次采样不够 TM_DEVICE_CPU_SAMPLE_MS 才补睡一会儿。
  * 刷新间隔本来就有 0.5~4 秒，正常节奏下一次都不用睡。
+ *
+ * 整机使用率优先走 "cpu " 汇总行；汇总行缺失或差分失效时，退回逐逻辑核
+ * 时间累加（[tm_cpu_percent_from_logical]），保证性能页 CPU 主曲线仍有值。
  *
  * @return false = 第一次调用（只记了基准，没有对比点），或 /proc/stat 读不到
  */
@@ -253,9 +350,27 @@ bool read_cpu_usage(TmCpuUsage *out)
     }
 
     out->total_percent = cpu_percent_between(&later.summary, &prev.summary);
-
-    // 整机内核时间与整机利用率同一对采样点
     out->total_kernel_percent = cpu_kernel_percent_between(&later.summary, &prev.summary);
+
+    // 汇总行缺失 / 差分失效（热插拔、虚拟化重置）时，改用逐逻辑核时间累加。
+    // 只在直接值不可用时才覆盖，正常内核路径不受影响。
+    if (out->total_percent < 0.0 || out->total_kernel_percent < 0.0) {
+
+        double fallback_usage = -1.0;
+        double fallback_kernel = -1.0;
+
+        if (tm_cpu_percent_from_logical(&later, &prev,
+                                        &fallback_usage, &fallback_kernel)) {
+
+            if (out->total_percent < 0.0) {
+                out->total_percent = fallback_usage;
+            }
+
+            if (out->total_kernel_percent < 0.0) {
+                out->total_kernel_percent = fallback_kernel;
+            }
+        }
+    }
 
     int limit = later.max_logical;
 

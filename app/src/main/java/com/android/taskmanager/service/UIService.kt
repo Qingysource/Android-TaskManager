@@ -44,6 +44,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.ConnectivityManager
 import android.net.TrafficStats
 import android.net.Uri
@@ -78,6 +80,7 @@ import java.util.concurrent.TimeUnit
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
 
 import com.android.taskmanager.AppStrings
 import com.android.taskmanager.PageSearchKeys
@@ -97,6 +100,7 @@ import com.android.taskmanager.LinuxCommand
 import com.android.taskmanager.DetailColumn
 import com.android.taskmanager.DetailColumnId
 import com.android.taskmanager.ProcessActionResult
+import com.android.taskmanager.ProcessKillTarget
 import com.android.taskmanager.ProcessDumpResult
 import com.android.taskmanager.ProcessSchedInfo
 import com.android.taskmanager.ProcessWaitChain
@@ -194,14 +198,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
     private const val USER_ACTION_TAG = "TMUserAction"
 
-        /** 详细信息页的页名（与 MainActivity.navigationTitle 同一套文案）。 */
-        private const val PAGE_DETAIL = "详细信息"
+        /** 详细信息页的内部页名（与 SettingsCatalog.PAGE_DETAILS 同一套 code）。 */
+        private const val PAGE_DETAIL = SettingsCatalog.PAGE_DETAILS
 
-        /** 性能页的页名（与 MainActivity.navigationTitle 同一套文案）。 */
-        private const val PAGE_PERFORMANCE = "性能"
+        /** 性能页的内部页名（与 SettingsCatalog.PAGE_PERFORMANCE 同一套 code）。 */
+        private const val PAGE_PERFORMANCE = SettingsCatalog.PAGE_PERFORMANCE
 
         /** 设备详细信息页（性能页里的子页），预热时单独算一页。 */
-        private const val PAGE_DEVICE_DETAIL = "设备详细信息"
+        private const val PAGE_DEVICE_DETAIL = "device_details"
 
         /**
          * 冷启动时设置就是「已暂停」的话，每个页面第一次进入只放行两帧，
@@ -342,14 +346,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
-     * 当前前台页的页名（"进程" / "详细信息" / …）。
+     * 当前前台页的内部页名（processes / details / …）。
      *
      * 刷新调度只看这一页：只有前台的、且真的需要 Linux 数据的页才会触发采集。
      * 页面切走之后它的需求会被 publishLinuxDemand(page, NONE) 撤销，
      * 这里再留一个兜底，避免"后台页还在拉快照"。
      */
     @Volatile
-    private var activePageName: String = "进程"
+    private var activePageName: String = SettingsCatalog.PAGE_PROCESSES
 
     /**
      * 主界面 Activity 是否在前台（[setForeground] 上报）。
@@ -1038,14 +1042,17 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     // 这里是设置的"真值"所在：磁盘（SettingsStore）+ 内存（settingsSnapshot）。
     // - 读：页面调 settings() / settingOf() / startPage()
     // - 写：设置页调 onSettingChanged() -> SettingsStore.update() -> 回写内存快照
-    // - 生效：applySettingsToRuntime() 把设置翻译成运行时行为
+    // - 生效：启动时 applySettingsToRuntime() 应用主题与轮询间隔；
+    //         运行中的单项变更由 onSettingChanged() 立即处理
     // ============================================================
 
     /**
-     * 把一份设置翻译成运行时行为。
+     * 启动时把一份持久化设置翻译成运行时行为。
      *
-     * 目前只处理"主题"和"刷新速度"两件真正能立刻生效的事；
-     * 其余项（窗口行为、内存转储选项）没有对应实现，留 TODO。
+     * 这里只做"进程启动就要用"的两件事：主题、轮询间隔（含"已暂停"）。
+     * 窗口置顶 / 无障碍通路在运行中由 [onSettingChanged] 立即建窗或收窗；
+     * 内存转储四项是"整机 / 分页"策略，目前还没有消费端（只有详情页按需转储单个进程），
+     * 所以启动时不从这里下发。
      */
     private fun applySettingsToRuntime(values: SettingsValues) {
         applyTheme(values.appTheme)
@@ -1054,23 +1061,24 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (interval > 0L) startPolling(interval) else stopPolling()
 
-        // TODO(预留): 窗口置顶 / 使用时最小化 / 最小化时隐藏 -> 由 Compose 窗口层读取本快照实现
-        // TODO(预留): 内存转储四项 -> 等真实的内存转储模块接入后从这里下发
+        // TODO(预留): 使用时最小化 / 最小化时隐藏 -> 由 Compose 窗口层读取本快照实现
+        // TODO(预留): 整机 / 分页内存转储四项 -> 等对应策略接入后从这里下发
+        //            （单进程按需转储已由 dumpDetailProcessMemory() 提供，不走这四项设置）
     }
 
     /**
-     * "实时更新速度" -> 轮询间隔（毫秒）；"已暂停"返回 0，定时器直接停。
+     * update_speed code -> 轮询间隔（毫秒）；paused 返回 0，定时器直接停。
      *
-     * 这是唯一一处把选项文案翻译成数值的地方：页面只传文案，不需要懂毫秒。
-     *   高 0.5s / 常规 1s / 低 4s / 已暂停 0
+     * 这是唯一一处把选项 code 翻译成数值的地方：页面只传 code，不需要懂毫秒。
+     *   high 0.5s / normal 1s / low 4s / paused 0
      */
     internal fun pollIntervalMs(speed: String): Long = when (speed) {
-        "高" -> 500L
-        "常规" -> 1000L
-        "低" -> 4000L
-        "已暂停" -> 0L
+        SettingsCatalog.SPEED_HIGH -> 500L
+        SettingsCatalog.SPEED_NORMAL -> 1000L
+        SettingsCatalog.SPEED_LOW -> 4000L
+        SettingsCatalog.SPEED_PAUSED -> 0L
 
-        // 未知文案（配置被手改过、或旧版本残留）按"常规"处理
+        // 未知 code（配置被手改过、或旧版本残留）按 normal 处理
         else -> 1000L
     }
 
@@ -1087,8 +1095,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     //   ② 在本类对应页面区域实现：取上游 -> 清洗 -> return；
     //   ③ 页面只调 IPageDataApi 的方法，绝不自己去 new / start 上游服务。
     //
-    // 现在各页都只有注释没有字段，因为真实采集逻辑还没进来；
-    // 字段就该写在自己那段区域里，不要散到类顶部。
+    // 各页的字段缓存与采集逻辑都写在自己那段区域里，不要散到类顶部。
+    // 进程 / 性能 / 详细信息 / 用户 / 服务 / 应用历史 / 启动项都已接入各自的上游；
+    // 新增页时按上面的三步走，页面只认 IPageDataApi。
     // ============================================================
 
     // ── 页面数据区 · 进程（ProcessScreen）──────────────────────────
@@ -1157,22 +1166,74 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /**
-     * 包级结束：交给 AndroidService 以当前提权身份执行 `am force-stop`。
+     * 包级关闭：`am force-stop` → `am kill` → 同包进程逐个走 Linux 后端 `kill`。
      *
-     * 为什么不在进程页直接拼 `kill(pid)`：用户选中一个包时，语义是"结束这个应用"，
-     * 不是"杀掉其中一个进程"。只有 Frame 的 force-stop 能停掉同包全部进程、Service、
-     * Activity，并把包标记为 stopped；单杀 PID 会被系统立刻重新拉起。
+     * 前两步是 ActivityManager 的正规入口，但部分 ROM 会返回 0 却实际不杀，或者
+     * 直接拒绝；所以两步的结果都**不参与最终判断**。真正定成败的是第三步：
+     * 页面把当前同包进程列表传下来，每个都按 pid + startTicks 双确认后发 SIGKILL。
+     *
+     * 全部进程返回「已杀」或「进程已不存在」才算包关闭成功；任意一个拒绝访问 /
+     * 无法执行，就返回失败，页面弹「无法完成该操作。拒绝访问。」，不能把部分
+     * 结束说成整包已关闭。
      */
-    override fun forceStopPackage(packageName: String, userId: Int): ProcessActionResult {
+    override fun closePackageProcesses(
+        packageName: String,
+        userId: Int,
+        processes: List<ProcessKillTarget>
+    ): ProcessActionResult {
 
         if (packageName.isBlank() || userId < 0) {
             return ProcessActionResult(false, AppStrings.s(R.string.svc_bad_argument))
         }
 
-        val android = AndroidService.instanceOrNull()
-            ?: return ProcessActionResult(false, AppStrings.s(R.string.svc_access_denied))
+        // 前两步失败也不影响后面补 kill；拿不到 AndroidService 就跳过 AM，
+        // 只要同包进程能被 Linux 后端杀干净，包级关闭仍然算成功。
+        AndroidService.instanceOrNull()?.let { android ->
 
-        return android.forceStopPackage(packageName, userId)
+            android.forceStopPackage(packageName, userId)
+
+            android.amKillPackage(packageName, userId)
+        }
+
+        val uniqueTargets = processes
+            .asSequence()
+            .filter { it.pid > 0 && it.startTicks >= 0L }
+            .distinctBy { it.pid to it.startTicks }
+            .toList()
+
+        // 没有可确认的进程就无法证明包真的关闭了，宁可报失败也不报假成功。
+        if (uniqueTargets.isEmpty()) {
+            return ProcessActionResult(false, AppStrings.s(R.string.svc_access_denied))
+        }
+
+        var firstFailure: ProcessActionResult? = null
+
+        for (target in uniqueTargets) {
+
+            val result = killDetailProcess(
+                pid = target.pid,
+                startTicks = target.startTicks,
+                treatExitedAsSuccess = true
+            )
+
+            if (!result.ok && firstFailure == null) {
+                firstFailure = result
+            }
+        }
+
+        if (firstFailure != null) {
+
+            // 包级关闭的失败口径统一成「无法完成该操作。拒绝访问。」：
+            // 用户不需要在这里区分 EPERM、ESRCH 还是后端没回话，只要知道
+            // 这一包没有被完整关闭、不能当成成功即可。具体 status 仍带回去。
+            return ProcessActionResult(
+                false,
+                AppStrings.s(R.string.svc_access_denied),
+                firstFailure.status
+            )
+        }
+
+        return ProcessActionResult(true)
     }
 
     /**
@@ -1317,6 +1378,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 networkPercent = null,
                 publisher = processOverviewText(row.values[DetailColumnId.PUBLISHER]),
                 commandLine = processOverviewText(row.values[DetailColumnId.CMDLINE]),
+                executablePath = processOverviewText(row.values[DetailColumnId.EXE_PATH]),
                 gpuUsage = processOverviewText(row.values[DetailColumnId.GPU_USAGE]),
                 gpuEngine = processOverviewText(row.values[DetailColumnId.GPU_ENGINE]),
                 isolation = processOverviewText(row.values[DetailColumnId.ISOLATION])
@@ -1572,11 +1634,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     //   用途：CPU 页的利用率、当前/基准频率、进程/线程/文件描述符数、开机时长、
     //         处理器插槽/内核/逻辑处理器、三级缓存
     //   上游：LinuxService.deviceSnapshot()（ELF 的 typeCode=5 设备快照，全是 I 行）
-    //        —— 处理器商品名与虚拟化方案由 ELF 侧后续补实现，这里只负责把值透出去
+    //        —— 商品名与虚拟化由后端内部探测，本服务只负责把值透出去
     //   对外：IPageDataApi.performanceSnapshot() / performanceChartWindowLabel()
     //         / refreshPerformanceNow()
-    //   状态：CPU 与内存两组已接真实数据；页面私有的历史 / 图表偏好在
-    //        manager/PerformanceManager.kt 里，本服务只负责采集与发布。
+    //   状态：CPU / 内存 / 磁盘 / 网卡 / GPU 都来自这一份设备快照；页面私有的历史 /
+    //        图表偏好在 manager/PerformanceManager.kt 里，本服务只负责采集与发布。
     //
     //   三个"谁负责"的结论（都不要再抢）：
     //   1) 采集节奏：本服务的定时器（间隔 = 设置页的实时更新速度），页面不自己计时；
@@ -1652,23 +1714,23 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
     }
 
-    // ── 页面数据区 · 应用历史记录（ApphistoryScreen）──────────────
+    // ── 页面数据区 · 应用历史记录（AppHistoryScreen）──────────────
     //   用途：按时间线展示应用的资源使用历史
     //   上游：Android 通道（UsageStats，需要 PACKAGE_USAGE_STATS 特殊授权）+ 本服务的采样缓存
-    //   对外：TODO(预留) IPageDataApi.appHistory()
-    //   状态：占位，暂无字段
+    //   对外：IPageDataApi.appHistoryBegin() / appHistoryTable()
+    //   状态：已接入；分页读取由 appHistoryBegin() + appHistoryTable() 完成
 
     // ── 页面数据区 · 启动应用（StartupAppScreen）──────────────────
     //   用途：开机自启 / 后台拉起项的管理
     //   上游：包管理器查询受保护广播接收器（QUERY_ALL_PACKAGES）+ 系统启动项配置
-    //   对外：TODO(预留) IPageDataApi.startupApps()
-    //   状态：占位，暂无字段
+    //   对外：IPageDataApi.startupAppsTable()
+    //   状态：已接入；按包 / 组件聚合并给出启动项状态
 
     // ── 页面数据区 · 用户（UsersScreen）───────────────────────────
-    //   用途：系统用户 / 账户列表（是否显示完整账户名由设置 showFullAccountName 决定）
+    //   用途：系统用户 / 账户列表（设置项 showFullAccountName 预留，页面暂未接入）
     //   上游：Android 通道（UserManager）+ Linux 通道（/etc/passwd，需权限）
-    //   对外：TODO(预留) IPageDataApi.users()
-    //   状态：占位，暂无字段
+    //   对外：IPageDataApi.usersTable()
+    //   状态：已接入；showFullAccountName 目前只落盘，页面尚未按它裁剪显示
 
     // ── 页面数据区 · 详细信息（DetailsScreen）─────────────────────
     //   用途：一张"进程属性表"——每一列是一个统计信息，每一行是一个进程
@@ -1676,8 +1738,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     //   对外：IPageDataApi.detailTable() / appendProcessRow() / replaceProcessRows()
     //         / setDetailColumnVisible() / sortDetailTableBy() / selectDetailRow()
     //         / onDetailRowLongPressed()
-    //   状态：表头 43 列已定义、可见列可开关；行数据先用 1 条测试进程（名称 TEST，其余全 1），
-    //         等 Linux 服务开放 /proc 遍历后由本区在 tick 里替换（见 refreshDetailRows())
+    //   状态：表头 43 列已定义、可见列可开关；行由 refreshActivePage() 每轮按当前可见列
+    //         请求 Linux 快照后 replaceProcessRows(linuxSnapshotToRows(packet)) 填入。
+    //         调试页按钮可额外注入 Test0~Test10，此时自动快照不覆盖手工行；
+    //         调试数据不再在服务启动时自动铺开。
     //
     //   ── 三个"谁负责"的结论（页面不要抢）──
     //   1) 列集合与列宽：UIService。页面只按列宽画格子，不改表头；
@@ -1839,7 +1903,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /** 选中行的进程名。跨页跳转缺 startTicks 时，和 pid 一起兜底。 */
     private var detailSelectedName: String? = null
 
-    /** 最近一次长按的进程（UIService 侧记录，将来给"进程操作菜单"用）。 */
+    /** 最近一次长按的进程（进程操作菜单从这里取操作目标）。 */
     private var detailLongPressedPid: Int? = null
 
     /** 长按那一行的启动时刻（与 [detailLongPressedPid] 配对，防止 PID 复用后操作到别人）。 */
@@ -1856,8 +1920,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     // ── 页面数据区 · 服务（ServicesScreen）────────────────────────
     //   用途：系统 / 应用服务的运行状态与控制
     //   上游：Android 通道（ActivityManager.getRunningServices）
-    //   对外：TODO(预留) IPageDataApi.services()
-    //   状态：占位，暂无字段
+    //   对外：IPageDataApi.servicesTable()
+    //   状态：已接入；按运行中的服务组件聚合，长按菜单的操作走 ServicesManager
 
     // ── 页面数据区 · 调试（DebugScreen）───────────────────────────
     //   用途：通道自检、服务日志、配置导出
@@ -1879,7 +1943,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     // 普通后台 Service 在应用退到后台约一分钟就会被系统回收，之后页面再进来会看到
     // "数据没了 / 身份丢了 / 上游服务也没了"。常驻前台后，界面开不开都不影响它干活。
     //
-    // 通知只有一条，浮窗开/关只改文案（见 buildServiceNotification），不再"进/出前台"。
+    // 通知只有一条：标题与正文（四项指标）不随浮窗开关变化，开/关只触发一次指标刷新，
+    // 不再"进/出前台"（见 buildServiceNotification）。
     //
     // ！！回退浮窗时：删掉 OverlayHost.kt / OverlayContent.kt / IOverlayApi /
     // ！！          本类里 overlayHost 及 show/hide/exit 相关成员，
@@ -1905,7 +1970,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     private var a11yHostService: A11yTopWindowService? = null
 
     /** 浮窗当前显示哪一页。必须是 Compose 状态，切页才会触发重组。 */
-    private val overlayPageState = mutableStateOf("进程")
+    private val overlayPageState = mutableStateOf(SettingsCatalog.PAGE_PROCESSES)
 
     /**
      * 浮窗当前是否真的挂在屏幕上。
@@ -2037,6 +2102,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     @Volatile
     private var notificationGpuPercent: Float? = null
 
+    /**
+     * CPU 档位大图标缓存：只有 6 张（5 档 + 无数值），按资源 id 缓存。
+     *
+     * 通知约 0.5 秒重建一次，不能每帧都把 VectorDrawable 画成 Bitmap；
+     * 缓存后除首次外只是取一张已画好的图。Bitmap 不回收，通知系统可能还持有。
+     */
+    private val notificationCpuIconCache = HashMap<Int, Bitmap>()
+
     /** 上一次真正 notify 出去的正文；正文没变就不重复 notify（约 0.5 秒一帧）。 */
     @Volatile
     private var lastServiceNotificationStats: String? = null
@@ -2103,7 +2176,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /**
-     * 只改通知正文（性能帧更新指标、浮窗开/关等需要让通知跟上当前状态时调用）。
+     * 只刷新通知正文里的四项指标；标题固定为「任务管理器」，不随状态改写。
      *
      * 正文没变就跳过 notify：性能帧约 0.5 秒一帧，整数百分比经常连续好几帧一样；
      * 每帧无条件 notify 只会让系统反复重绘通知栏，没有信息增量。
@@ -2216,8 +2289,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val stats = serviceNotificationStatsText()
 
         builder
-            // 状态栏保留单色剪影；通知右侧的完整彩色应用图标已按用户要求去掉。
+            // 状态栏保留单色剪影；右侧大图标按当前 CPU 档位显示横条数量。
             .setSmallIcon(R.drawable.ic_stat_taskmanager)
+            .setLargeIcon(notificationCpuIcon(notificationCpuPercent))
             .setContentTitle(AppStrings.s(R.string.app_name))
             .setContentText(stats)
             .setStyle(Notification.BigTextStyle().bigText(stats))
@@ -2252,6 +2326,58 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val safe = value?.takeIf { it.isFinite() } ?: return "-"
 
         return String.format(Locale.US, "%.0f%%", safe.coerceIn(0f, 100f))
+    }
+
+    /**
+     * 通知右侧的 CPU 档位图标：透明背景 + 白色横条，从下往上垒。
+     *
+     * 分档：
+     * - 0%–19%  1 根
+     * - 20%–39% 2 根
+     * - 40%–59% 3 根
+     * - 60%–79% 4 根
+     * - 80%–100% 5 根
+     * - 无数值   1 根 25% 透明度占位条，不冒充档位
+     *
+     * 阈值按整数百分比的口径贴边：20/40/60/80 都进更高一档，和通知正文
+     * `%.0f%%` 显示的数字一致，避免显示“40%”却还是 3 格。
+     */
+    private fun notificationCpuIcon(percent: Float?): Bitmap {
+
+        val safe = percent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
+
+        // 先按通知正文同一套“四舍五入到整数百分比”再分档，
+        // 避免正文写 20% 而图标还停在 19% 的绿色档。
+        val rounded = safe?.let { Math.round(it).coerceIn(0, 100) }
+
+        val resId = when {
+            rounded == null -> R.drawable.ic_notif_cpu_unknown
+            rounded < 20 -> R.drawable.ic_notif_cpu_0
+            rounded < 40 -> R.drawable.ic_notif_cpu_1
+            rounded < 60 -> R.drawable.ic_notif_cpu_2
+            rounded < 80 -> R.drawable.ic_notif_cpu_3
+            else -> R.drawable.ic_notif_cpu_4
+        }
+
+        synchronized(notificationCpuIconCache) {
+
+            notificationCpuIconCache[resId]?.let { return it }
+
+            val size = (resources.displayMetrics.density * 64f).toInt().coerceAtLeast(64)
+
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+
+            val canvas = Canvas(bitmap)
+
+            ContextCompat.getDrawable(this, resId)?.let { drawable ->
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(canvas)
+            }
+
+            notificationCpuIconCache[resId] = bitmap
+
+            return bitmap
+        }
     }
 
     /**
@@ -2559,7 +2685,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     override fun setActivePage(page: String) {
 
-        val next = page.ifBlank { "进程" }
+        val next = page.ifBlank { SettingsCatalog.PAGE_PROCESSES }
 
         if (next == activePageName) return
 
@@ -2718,7 +2844,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private fun refreshActivePage() {
 
-        // ① 性能页统计：豁免前台与被选中这两个条件（设计未落地，先留通道）
+        // ① 性能页统计：不受 activePage 的"只刷当前页"限制，自己有门禁
+        //    （已暂停 / 后台统计 / 页面是否可见，见 refreshPerformanceStatsIfEnabled）
         refreshPerformanceStatsIfEnabled()
 
         // ② 前台页的界面内容：后台/未显示时一概不碰
@@ -2930,9 +3057,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 不是按数学换算来的，所以 UI 侧用固定资源，而不是从秒数算着拼。
      */
     internal fun performanceChartWindowLabel(speed: String): String = when (speed) {
-        "已暂停" -> "PAUSED"
-        "高" -> "30"
-        "低" -> "240"
+        SettingsCatalog.SPEED_PAUSED -> "PAUSED"
+        SettingsCatalog.SPEED_HIGH -> "30"
+        SettingsCatalog.SPEED_LOW -> "240"
         else -> "60"
     }
 
@@ -3836,8 +3963,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 语义化命令：枚举 -> LinuxService 的友好方法，调用方不必知道控制码与包格式。
      *
-     * ACCEPTED 也算"受理了"：KILL 在当前后端版本只回执不执行，
-     * 若把它当成失败，界面会误报"结束失败"。
+     * ACCEPTED 也当作"受理了"：它是给"已受理但尚未完成"的异步/预留语义留的。
+     * 当前 KILL 成功直接回 OK，失败回错误，不能把 ACCEPTED 当成"已经杀掉了"。
      */
     override fun CommandToLinuxSvc(
         command: LinuxCommand,
@@ -4219,7 +4346,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      *   层级高于普通悬浮窗，且**不需要**悬浮窗权限；
      * - 否则 -> 普通悬浮窗（TYPE_APPLICATION_OVERLAY），要求悬浮窗权限。
      *
-     * 顺序：定通路 -> 查权限 -> 挂窗口 -> 成功后把常驻通知换成"运行中"文案。
+     * 顺序：定通路 -> 查权限 -> 挂窗口 -> 成功后刷新一次通知指标（标题与正文结构不变）。
      */
     override fun showOverlay(page: String): Boolean {
         val useA11yWindow = a11yTopWindowUsable(settingsSnapshot)
@@ -4264,7 +4391,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (a11yWindowHost?.isShowing == true) a11yWindowHost?.hide()
 
-        // 建窗过程中先按"还没显示"算，成功后再置位（通知文案跟着它）
+        // 建窗过程中先按"还没显示"算，成功后再置位（供页面驱动与轮询门禁判断）
         overlayVisible = false
 
         Log.i(
@@ -4304,7 +4431,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         if (shown) {
-            // 窗口真的挂上了：通知换成"运行中"（服务本身已经是前台，只是换文案）
+            // 窗口真的挂上了：标记可见（页面驱动与轮询门禁据此放行），并刷新一次指标
             overlayVisible = true
 
             // 窗口可见 = 允许驱动页面内容：门禁条件刚变，立刻重排
@@ -4330,7 +4457,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 关闭顶层窗口（幂等，不改设置）。两条通路都收。
      *
-     * 服务本身继续常驻前台，只把通知文案换回"后台运行中"。
+     * 服务本身继续常驻前台；通知标题与正文（四项指标）不因收窗改写，只重新刷新一次数值。
      * 不再在这里停巡检：巡检盯的是"设置说开着、权限却没了"，
      * 收窗就停会让它失去唯一的发现时机。
      */
@@ -4913,10 +5040,15 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 结束进程：pid + 启动时刻双确认 → 交给 Linux 服务发 SIGKILL → 把回执翻成一句话。
      *
-     * 成败只认服务端的 status：`ACCEPTED`（只受理没执行）也算失败——
-     * 界面上"结束进程"点下去必须有明确结果，不能拿假回执当成功。
+     * 成败默认只认服务端的 OK；`ACCEPTED`（只受理没执行）仍算失败。
+     * 进程页带 `treatExitedAsSuccess = true` 时，`ESRCH / PROCESS_EXITED` 算成功：
+     * 前置的 `am kill` 可能已经把目标收走，这时再 kill 本来就会得到“进程不存在”。
      */
-    override fun killDetailProcess(pid: Int, startTicks: Long): ProcessActionResult {
+    override fun killDetailProcess(
+        pid: Int,
+        startTicks: Long,
+        treatExitedAsSuccess: Boolean
+    ): ProcessActionResult {
 
         if (pid <= 0) {
             return ProcessActionResult(false, AppStrings.s(R.string.svc_no_process_selected), LinuxPacketStatus.BAD_ARGUMENT)
@@ -4970,6 +5102,22 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             scheduleDetailRefreshAfterKill()
 
             return ProcessActionResult(true, "", LinuxPacketStatus.OK)
+        }
+
+        // 进程页的「先 am kill 再补 kill」需要这个语义：kill 回 ESRCH 不是失败，
+        // 而是目标已经不在了（可能正是上一步 am kill 收掉的）。包级关闭的每个
+        // 同包进程也走这里，已经退出同样算这一格成功。
+        val alreadyGone = packet.status == LinuxPacketStatus.PROCESS_EXITED ||
+            (
+                packet.status == LinuxPacketStatus.INTERNAL &&
+                    packet.info["errno"]?.trim()?.toIntOrNull() == 3
+                )
+
+        if (treatExitedAsSuccess && alreadyGone) {
+
+            scheduleDetailRefreshAfterKill()
+
+            return ProcessActionResult(true, "", packet.status)
         }
 
         val reason = when (packet.status) {
@@ -6711,21 +6859,29 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val pkg = sourcePackage.trim()
         if (pkg.isEmpty()) {
-            return UserNotificationTestResult(false, "来源包名为空")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_notify_source_empty)
+            )
         }
         if (!pkg.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*"))) {
-            return UserNotificationTestResult(false, "来源包名格式不合法：$pkg")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_notify_source_invalid, pkg)
+            )
         }
         if (userId < 0) {
-            return UserNotificationTestResult(false, "目标用户 ID 无效：$userId")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_notify_user_invalid, userId)
+            )
         }
 
         // 普通权限不能冒充 SystemUI / android 向 NMS 投递通知。
         if (credentialIdentity == SettingsCatalog.CREDENTIAL_NORMAL) {
             return UserNotificationTestResult(
                 false,
-                "当前权限凭据为“普通权限”，无法发送系统界面通知。\n" +
-                    "请先在“设置 → 权限凭据”切换到 Shell(adb)，或切换到 root。"
+                AppStrings.s(R.string.dbg_notify_no_permission)
             )
         }
 
@@ -6737,8 +6893,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             resolveTargetChannel(pkg, userId)
                 ?: return UserNotificationTestResult(
                     false,
-                    "目标包 $pkg 在 User $userId 下没有可用通知渠道。\n" +
-                        "请先点“创建渠道”，或确认该包已安装、通知权限未关闭。"
+                    AppStrings.s(R.string.dbg_notify_no_channel, pkg, userId)
                 )
         }
 
@@ -6763,7 +6918,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "构造 Notification 失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_build_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         }
 
@@ -6778,7 +6937,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "准备通知数据失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_parcel_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         }
 
@@ -6797,7 +6960,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         if (credentialIdentity != SettingsCatalog.CREDENTIAL_ROOT) {
             return UserNotificationTestResult(
                 false,
-                "当前权限凭据无法发送系统界面通知，请切换到 Shell(adb) 或 root。"
+                AppStrings.s(R.string.dbg_notify_credential_unsupported)
             )
         }
 
@@ -6814,7 +6977,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "准备通知数据失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_dex_read_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         }
 
@@ -6838,11 +7005,15 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "root 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_root_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         } ?: return UserNotificationTestResult(
             false,
-            "root 通道不可用：未获得 root 授权，或 su shell 启动失败"
+            AppStrings.s(R.string.dbg_notify_root_unavailable)
         )
 
         val output = result.output.trim().ifEmpty { "exit ${result.exitCode}" }
@@ -6853,7 +7024,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             output = buildString {
                 appendLine("pkg=$pkg caller=android userId=$userId channel=$channel")
                 appendLine("tag=$tag id=$notificationId")
-                appendLine("调用者：root（uid 0），opPkg=android")
+                appendLine("caller=root (uid 0), opPkg=android")
                 appendLine(output)
             }.trim()
         )
@@ -6876,7 +7047,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         if (!ShizukuManager.isShell()) {
             return UserNotificationTestResult(
                 false,
-                "当前权限凭据为 Shell(adb)，但 Shizuku 未以 Shell 身份运行，不能按 Shell(adb) 发送。"
+                AppStrings.s(R.string.dbg_notify_shell_identity_mismatch)
             )
         }
 
@@ -6885,7 +7056,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "读取通知桥 dex 失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_dex_read_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         }
 
@@ -6911,17 +7086,21 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "Shell(adb) 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_shell_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         } ?: return UserNotificationTestResult(
             false,
-            "Shell(adb) 通道不可用：Shizuku 未运行、未授权，或版本不支持。"
+            AppStrings.s(R.string.dbg_notify_shell_unavailable)
         )
 
         val result = awaitPrivilegedCommand(process, 20)
 
         val output = result.output.trim()
-            .ifEmpty { result.reason.trim().ifEmpty { "无输出" } }
+            .ifEmpty { result.reason.trim().ifEmpty { AppStrings.s(R.string.dbg_notify_no_output) } }
 
         val ok = result.ok && output.contains("ENQUEUED")
 
@@ -6930,7 +7109,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             output = buildString {
                 appendLine("pkg=$pkg caller=android userId=$userId channel=$channel")
                 appendLine("tag=$tag id=$notificationId")
-                appendLine("调用者：Shell(adb)（uid 2000），opPkg=android")
+                appendLine("caller=Shell(adb) (uid 2000), opPkg=android")
                 appendLine(output)
             }.trim()
         )
@@ -6955,29 +7134,45 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val pkg = sourcePackage.trim()
         if (pkg.isEmpty()) {
-            return UserNotificationTestResult(false, "目标包名为空")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_channel_target_empty)
+            )
         }
         if (!pkg.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*"))) {
-            return UserNotificationTestResult(false, "目标包名格式不合法：$pkg")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_channel_target_invalid, pkg)
+            )
         }
         if (userId < 0) {
-            return UserNotificationTestResult(false, "目标用户 ID 无效：$userId")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_channel_user_invalid, userId)
+            )
         }
 
         val cid = channelId.trim()
         if (cid.isEmpty()) {
-            return UserNotificationTestResult(false, "渠道 ID 不能为空")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_channel_id_empty)
+            )
         }
         if (cid.length > 100) {
-            return UserNotificationTestResult(false, "渠道 ID 过长（最多 100 字符）")
+            return UserNotificationTestResult(
+                false,
+                AppStrings.s(R.string.dbg_channel_id_too_long)
+            )
         }
 
-        val name = channelName.trim().ifEmpty { "任务消息" }
+        val name = channelName.trim().ifEmpty {
+            AppStrings.s(R.string.dbg_channel_default_name)
+        }
         val targetUid = resolveTargetUid(pkg, userId)
             ?: return UserNotificationTestResult(
                 false,
-                "找不到目标包 $pkg 在 User $userId 下的 UID。\n" +
-                    "请确认该包已安装到该用户。"
+                AppStrings.s(R.string.dbg_channel_uid_not_found, pkg, userId)
             )
 
         val bytes = try {
@@ -7004,7 +7199,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "构造渠道失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_channel_build_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         }
 
@@ -7018,7 +7217,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "准备渠道数据失败：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_channel_prepare_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
         }
 
@@ -7041,9 +7244,16 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         } catch (error: Throwable) {
             return UserNotificationTestResult(
                 false,
-                "root 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+                AppStrings.s(
+                    R.string.dbg_notify_root_failed,
+                    error.javaClass.simpleName,
+                    error.message ?: ""
+                )
             )
-        } ?: return UserNotificationTestResult(false, "root 通道不可用")
+        } ?: return UserNotificationTestResult(
+            false,
+            AppStrings.s(R.string.dbg_channel_root_unavailable)
+        )
 
         val output = result.output.trim().ifEmpty { "exit ${result.exitCode}" }
         val ok = result.exitCode == 0 && output.contains("CHANNEL_CREATED")
@@ -7053,7 +7263,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             output = buildString {
                 appendLine("pkg=$pkg uid=$targetUid userId=$userId")
                 appendLine("channel=$cid name=$name importance=3")
-                appendLine("调用者：root（uid 0），NMS 入口=createNotificationChannelsForPackage")
+                appendLine("caller=root (uid 0), NMS entry=createNotificationChannelsForPackage")
                 appendLine(output)
             }.trim()
         )
@@ -7235,8 +7445,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 长按某一行 / 某一格时由页面调用：这里只记录"用户长按了哪个进程"。
      *
-     * 页面自己弹测试对话框没问题；但选中状态与后续操作必须能从这里追溯，
-     * 将来真正的"结束进程 / 查看属性"入口会从这里拿 pid + startTicks，页面不再自己攒一份。
+     * 页面弹出操作菜单；需要"结束进程 / 查看属性 / 打开位置"时从这里取 pid + startTicks，
+     * 页面不再自己攒一份选中状态。
      */
     override fun onDetailRowLongPressed(pid: Int, startTicks: Long) {
 
@@ -7348,13 +7558,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * - `%` -> 原数值；
      * - 普通数字 / 带千分位逗号的数字 -> 原数值。
      *
-     * 认不出来（`—`、`—（暂无数据）`、`不支持`、中文状态）返回 null，排序时垫底。
+     * 认不出来（`—`、`— (no data)`、`Unsupported`、中文状态）返回 null，排序时垫底。
      */
     private fun parseDetailNumericText(text: String?): Double? {
 
         val raw = text?.trim().orEmpty()
 
-        if (raw.isEmpty() || raw.startsWith("—") || raw.contains("不支持")) return null
+        if (raw.isEmpty() || raw.startsWith("—")) return null
 
         // 时间格式：mm:ss 或 h:mm:ss，可带小数秒
         val timeMatch = Regex(

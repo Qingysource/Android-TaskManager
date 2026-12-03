@@ -603,7 +603,13 @@ fun ServicesScreen(
 internal fun ServiceToolbarIcons(
     state: ServiceToolbarState,
     onAction: (ServiceToolbarAction) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+
+    /**
+     * 浮窗宿主没有「详细信息」整页路由，传 false 时菜单里不画这一项，
+     * 避免出现一个点了没反应的按钮；主界面保持 true。
+     */
+    showGotoDetails: Boolean = true
 ) {
 
     Row(
@@ -635,7 +641,8 @@ internal fun ServiceToolbarIcons(
 
         ServiceToolbarOverflowMenu(
             state = state,
-            onAction = onAction
+            onAction = onAction,
+            showGotoDetails = showGotoDetails
         )
     }
 }
@@ -670,7 +677,8 @@ private fun ServiceToolbarIcon(
 @Composable
 private fun ServiceToolbarOverflowMenu(
     state: ServiceToolbarState,
-    onAction: (ServiceToolbarAction) -> Unit
+    onAction: (ServiceToolbarAction) -> Unit,
+    showGotoDetails: Boolean
 ) {
 
     var expanded by remember { mutableStateOf(false) }
@@ -695,20 +703,22 @@ private fun ServiceToolbarOverflowMenu(
             onDismissRequest = { expanded = false }
         ) {
 
-            DropdownMenuItem(
-                text = { Text(AppStrings.s(R.string.services_toolbar_details)) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.List,
-                        contentDescription = null
-                    )
-                },
-                enabled = state.canGotoDetails,
-                onClick = {
-                    expanded = false
-                    onAction(ServiceToolbarAction.GOTO_DETAILS)
-                }
-            )
+            if (showGotoDetails) {
+                DropdownMenuItem(
+                    text = { Text(AppStrings.s(R.string.services_toolbar_details)) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.List,
+                            contentDescription = null
+                        )
+                    },
+                    enabled = state.canGotoDetails,
+                    onClick = {
+                        expanded = false
+                        onAction(ServiceToolbarAction.GOTO_DETAILS)
+                    }
+                )
+            }
 
             DropdownMenuItem(
                 text = { Text(AppStrings.s(R.string.services_toolbar_search)) },

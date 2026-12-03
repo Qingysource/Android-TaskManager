@@ -14,12 +14,12 @@
  * - 申请授权，真实结果通过 callback 异步回传；
  * - 通过 StateFlow 向 UI 暴露实时状态，UI 可直接 collect。
  *
- * 预留实现接口（后续补齐）：
- * - fun exec(command: String): ExecResult   以 Shizuku 身份执行 shell 命令，
- *                                          供进程页 / 服务页 / 用户页取数据；
- * - fun openRemoteService(...)             借 Shizuku Binder 调用系统隐藏 API；
- * - val isUsable: Boolean                  "Root 或 Shell 任一可用"的统一判定，
- *                                          配合 RootManager 决定页面是否可打开。
+ * 额外能力：
+ * - newShellProcess(command)：以 Shizuku 身份启动一个 shell 进程，供 LinuxService 的
+ *   提权通道读取 /proc；返回值拿不到时为 null，调用方要自己回退。
+ *
+ * 尚未提供：openRemoteService 这类"借 Shizuku Binder 调隐藏 API"的封装。
+ * Root 与 Shell 是否可用由 RootManager / UIService 统一判定，本对象不另设 isUsable。
  *
  * 注意：release() 是单例级别的释放，不要放进 Activity.onDestroy()。
  */

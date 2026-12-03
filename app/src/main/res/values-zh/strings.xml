@@ -289,10 +289,6 @@
     <string name="theme_light">浅色</string>
     <string name="theme_dark">深色</string>
 
-    <!-- ========== 占位页 ========== -->
-    <string name="stub_history">页面骨架已就绪，历史数据尚未接入。</string>
-    <string name="stub_processes">页面骨架已就绪，进程数据尚未接入。</string>
-
     <!-- 进程页（ProcessScreen） -->
     <string name="process_section_apps">应用</string>
     <string name="process_section_background">后台进程</string>
@@ -324,9 +320,6 @@
     <string name="process_empty">暂无进程数据。</string>
     <string name="process_group_count">(%1$d)</string>
     <string name="process_value_unknown">—</string>
-    <string name="stub_services">页面骨架已就绪，服务数据尚未接入。</string>
-    <string name="stub_startup">页面骨架已就绪，启动项数据尚未接入。</string>
-    <string name="stub_users">页面骨架已就绪，用户数据尚未接入。</string>
 
     <!-- ========== 应用历史记录页 ========== -->
     <string name="app_history_subtitle">自本次任务管理器启动以来：本机全部已安装应用（含系统应用）的 CPU 时间，以及移动 / Wi-Fi 的下载与上载流量。网络流量按系统整点桶结算，最长约 1 小时延迟。</string>
@@ -707,10 +700,6 @@
     <string name="dcol_isolation">隔离状态</string>
     <string name="svc_channel_name">后台运行</string>
     <string name="svc_channel_desc">任务管理器数据中枢的常驻通知（关闭界面后仍在采集数据）</string>
-    <string name="svc_notif_overlay_title">任务管理器浮窗运行中</string>
-    <string name="svc_notif_bg_title">任务管理器后台运行中</string>
-    <string name="svc_notif_overlay_text">正在其他应用上方显示监控面板</string>
-    <string name="svc_notif_bg_text">正在采集进程数据，关闭界面后仍会继续</string>
     <string name="svc_notif_stats">CPU: %1$s 内存: %2$s 磁盘: %3$s GPU: %4$s</string>
     <string name="svc_notif_action_close">关闭(C)</string>
     <string name="svc_notif_action_top">置于顶层(A)</string>
@@ -976,6 +965,47 @@
     <string name="setting_fail_a11y_body">没有拿到无障碍权限，暂时无法开启这个选项。\n点“再试一次”会重新打开系统的无障碍设置页；点“取消”则保持原样，这个选项不会开启。</string>
     <string name="a11y_service_label">任务管理器 无障碍窗口置顶</string>
     <string name="a11y_service_desc">让任务管理器把窗口置于系统窗口之上，用于调试系统窗口。仅在应用内开启「使用无障碍权限置顶」时使用。</string>
+
+    <!-- ========== 页面反馈与调试页（仅 UI 文案） ========== -->
+    <string name="details_no_data">—（暂无数据）</string>
+    <string name="process_oom_score">OOM 分数</string>
+
+    <string name="dbg_notify_default_title">测试标题</string>
+    <string name="dbg_notify_default_content">测试内容</string>
+    <string name="dbg_notify_default_channel_name">开发者重要</string>
+    <string name="dbg_notify_creating">创建中…</string>
+    <string name="dbg_notify_channel_created">渠道已创建</string>
+    <string name="dbg_notify_channel_create_failed">创建渠道失败</string>
+    <string name="dbg_notify_sending">发送中…</string>
+    <string name="dbg_notify_enqueued">通知已入队</string>
+    <string name="dbg_notify_test_failed">通知测试失败</string>
+
+    <string name="dbg_notify_source_empty">来源包名为空</string>
+    <string name="dbg_notify_source_invalid">来源包名格式不合法：%1$s</string>
+    <string name="dbg_notify_user_invalid">目标用户 ID 无效：%1$d</string>
+    <string name="dbg_notify_no_permission">当前权限凭据为“普通权限”，无法发送系统界面通知。\n请先在“设置 → 权限凭据”切换到 Shell(adb)，或切换到 root。</string>
+    <string name="dbg_notify_no_channel">目标包 %1$s 在 User %2$d 下没有可用通知渠道。\n请先点“创建渠道”，或确认该包已安装、通知权限未关闭。</string>
+    <string name="dbg_notify_build_failed">构造 Notification 失败：%1$s %2$s</string>
+    <string name="dbg_notify_parcel_failed">准备通知数据失败：%1$s %2$s</string>
+    <string name="dbg_notify_credential_unsupported">当前权限凭据无法发送系统界面通知，请切换到 Shell(adb) 或 root。</string>
+    <string name="dbg_notify_root_failed">root 执行异常：%1$s %2$s</string>
+    <string name="dbg_notify_root_unavailable">root 通道不可用：未获得 root 授权，或 su shell 启动失败</string>
+    <string name="dbg_notify_shell_identity_mismatch">当前权限凭据为 Shell(adb)，但 Shizuku 未以 Shell 身份运行，不能按 Shell(adb) 发送。</string>
+    <string name="dbg_notify_dex_read_failed">读取通知桥 dex 失败：%1$s %2$s</string>
+    <string name="dbg_notify_shell_failed">Shell(adb) 执行异常：%1$s %2$s</string>
+    <string name="dbg_notify_shell_unavailable">Shell(adb) 通道不可用：Shizuku 未运行、未授权，或版本不支持。</string>
+    <string name="dbg_notify_no_output">无输出</string>
+
+    <string name="dbg_channel_target_empty">目标包名为空</string>
+    <string name="dbg_channel_target_invalid">目标包名格式不合法：%1$s</string>
+    <string name="dbg_channel_user_invalid">目标用户 ID 无效：%1$d</string>
+    <string name="dbg_channel_id_empty">渠道 ID 不能为空</string>
+    <string name="dbg_channel_id_too_long">渠道 ID 过长（最多 100 字符）</string>
+    <string name="dbg_channel_default_name">任务消息</string>
+    <string name="dbg_channel_uid_not_found">找不到目标包 %1$s 在 User %2$d 下的 UID。\n请确认该包已安装到该用户。</string>
+    <string name="dbg_channel_build_failed">构造渠道失败：%1$s %2$s</string>
+    <string name="dbg_channel_prepare_failed">准备渠道数据失败：%1$s %2$s</string>
+    <string name="dbg_channel_root_unavailable">root 通道不可用</string>
 </resources>
 
 

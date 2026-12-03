@@ -16,9 +16,11 @@ file(MAKE_DIRECTORY "${BACKEND_OUTPUT_DIR}")
 #   Protocol.c      协议层（状态映射、字段输出、应答包）
 #   Common.c        公共文本与数字工具
 #   ProcessSnapshot.c  进程快照采集与增量结算
+#   ProcessControl.c   进程操作（等待链 / 转储 / KILL 等）
 #   DeviceSnapshot.c   设备快照装配（注册表 + 各类设备组装）
 #   DeviceExtendedSnapshot.c  设备扩展快照装配（typeCode=6，按集群 / 逐核）
-#   CPUDevice.c 等  各具体设备模块
+#   CPUDevice.c / MemoryDevice.c / Disk.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
+#                      各具体设备模块
 #   CPUExtended.c   CPU 扩展采集（集群分组与逐核频率 / 利用率）
 #
 # 文件名一律英文，中文只出现在注释里：这些路径要经过 CMake、AGP 与 Gradle
@@ -53,7 +55,8 @@ set_target_properties(task_backend PROPERTIES
 # C11 即可（用到的只有 stdio / string / unistd 这些最基础的东西）
 target_compile_features(task_backend PRIVATE c_std_11)
 
-# 体积优先：这个后端只做"读一行、分发、写一句"，不需要调试符号。
+# 体积优先：后端是常驻采集器，但单模块逻辑以读文件、解析、拼字符串为主，
+# 没有需要逐行调试的复杂算法，不需要调试符号。
 # 想用 gdb / addr2line 看调用栈时，把 -g0 去掉即可（体积会回到 MB 级）。
 # 模块拆分后不再加 -flto：实测（同一套 flag、arm64）单文件 97,496 字节、
 # 拆分后 106,600 字节，LTO 只省 40 字节，不值得让链接期多一层复杂度。

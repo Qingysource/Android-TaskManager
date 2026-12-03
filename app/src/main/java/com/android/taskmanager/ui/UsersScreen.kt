@@ -882,7 +882,6 @@ fun UsersScreen(
                                 line.isNotEmpty() &&
                                     !line.startsWith("pkg=") &&
                                     !line.startsWith("tag=") &&
-                                    !line.startsWith("调用者：") &&
                                     !line.startsWith("caller=")
                             }
                             ?.take(120)

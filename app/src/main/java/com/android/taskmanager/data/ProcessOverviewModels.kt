@@ -59,6 +59,14 @@ data class ProcessOverviewProcess(
     /** `/proc/<pid>/cmdline` 的完整命令行；权限不够或内核线程为空时为 null。 */
     val commandLine: String? = null,
 
+    /**
+     * `/proc/<pid>/exe` 报出的可执行路径；内核线程、权限不够时为 null。
+     *
+     * 进程页的「打开文件位置」和详细信息页同一口径：原生进程打开这个路径，
+     * `app_process*` / 转译壳则改开所属应用的 APK，不能把壳路径当成应用文件。
+     */
+    val executablePath: String? = null,
+
     /** 按进程 GPU 占用。当前后端没有这项数据，保留字段供以后接入。 */
     val gpuUsage: String? = null,
 

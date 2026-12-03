@@ -267,6 +267,16 @@ static bool read_extended_usage(TmCpuUsage *out)
 
     out->total_percent = tm_cpu_percent_between(&now.summary, &g_ext_prev.summary);
 
+    // 汇总行缺失 / 差分失效时，退回逐逻辑核时间累加；与设备快照同一套备用口径
+    if (out->total_percent < 0.0) {
+
+        double fallback_usage = -1.0;
+
+        if (tm_cpu_percent_from_logical(&now, &g_ext_prev, &fallback_usage, NULL)) {
+            out->total_percent = fallback_usage;
+        }
+    }
+
     for (int logical = 0; logical < limit; logical++) {
 
         // 两轮里都要有这一核：热插拔刚上线的核先不给值

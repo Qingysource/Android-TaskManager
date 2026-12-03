@@ -102,6 +102,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.android.taskmanager.data.AndroidService
 import com.android.taskmanager.data.ProcessIconCache
 import com.android.taskmanager.data.ProcessKind
 import com.android.taskmanager.data.ProcessOverviewGroup
@@ -168,9 +169,10 @@ private const val PROCESS_TABLE_MIN_WIDTH_DP = 560
  * 进程页当前选中的一行。
  *
  * 两种语义必须分开：
- * - [isPackage] = true：选中的是应用包行，结束任务 = `am force-stop` 整个包；
- * - [isPackage] = false：选中的是某个具体进程（包内子进程 / Android / Linux），
- *   结束任务 = 对该 PID 发 kill。
+ * - [isPackage] = true：选中的是应用包行（含只有一个进程的包），结束任务 =
+ *   `am force-stop` → `am kill` → 同包进程逐个 `kill`，以 kill 结果定成败；
+ * - [isPackage] = false：选中的是某个具体进程（多进程包里的子进程 / Android /
+ *   Linux），结束任务 = 只对该 PID 发 kill，绝不替代成整包关闭。
  *
  * 分类标题（应用 / 后台进程 / Android 进程 / Linux 进程）不是可选对象，页面根本不生成它们的选择项。
  */
@@ -181,7 +183,9 @@ internal data class ProcessSelection(
     val packageName: String?,
     val userId: Int,
     val pid: Int,
-    val startTicks: Long
+    val startTicks: Long,
+    /** 包选择时带上该包当前全部进程；进程选择时只放这一个。 */
+    val processes: List<ProcessOverviewProcess> = emptyList()
 )
 
 /**
@@ -269,7 +273,7 @@ private data class PackageMenuTarget(
  *
  * 多数情况下 endSelection 就是这个进程自己（kill 单 PID）；
  * 但应用包只剩一个进程时，菜单借用这个进程的功能，结束任务仍按包处理
- * （force-stop 整个包），这样与右上角结束按钮、shell 的包关闭流程一致。
+ * （force-stop + am kill + 同包进程 kill），这样与右上角结束按钮、shell 的包关闭流程一致。
  */
 private data class ProcessMenuTarget(
     val process: ProcessOverviewProcess,
@@ -341,7 +345,8 @@ private fun selectionOfGroup(group: ProcessOverviewGroup): ProcessSelection? {
             packageName = group.packageName,
             userId = userIdOf(group.uid),
             pid = 0,
-            startTicks = -1L
+            startTicks = -1L,
+            processes = group.processes
         )
     }
 
@@ -390,7 +395,8 @@ private fun selectionOfProcess(process: ProcessOverviewProcess): ProcessSelectio
         packageName = process.packageName,
         userId = userIdOf(process.uid),
         pid = process.pid,
-        startTicks = process.startTicks
+        startTicks = process.startTicks,
+        processes = listOf(process)
     )
 
 /** 行 key：包行直接用 group.key；具体进程用 pid + 启动时刻，PID 被复用也不会选错。 */
@@ -477,25 +483,36 @@ private fun processGroupSortValue(
 /**
  * 组行排序：名称/状态是文字，其余列是数值。
  * 数值空值恒排最后；同值按名称、再按 group.key 兜底，保证刷新不换位。
+ *
+ * 有包归属的组永远排在没有包归属的孤立进程前面，这是分组语义，不是字母序：
+ * 包组之间、孤立进程之间再按当前列各自排序。因此按名称时是
+ * “包 A、包 B、包 C、进程 A、进程 B”，不会因为字母序把孤立的 `A` 插到包组中间。
  */
 private fun processGroupComparator(
     column: ProcessSortColumn,
     ascending: Boolean
 ): Comparator<ProcessOverviewGroup> {
 
+    // false（有包）< true（无包）：包组天然在前，且不随升降序翻转。
+    val packageFirst = compareBy<ProcessOverviewGroup> {
+        it.packageName.isNullOrBlank()
+    }
+
     val byName = compareBy<ProcessOverviewGroup> {
         it.title.lowercase(Locale.US)
     }.thenBy { it.key }
 
     if (column == ProcessSortColumn.NAME) {
-        return if (ascending) byName else byName.reversed()
+        val nameOrder = if (ascending) byName else byName.reversed()
+        return packageFirst.then(nameOrder)
     }
 
     if (column == ProcessSortColumn.STATE) {
         val byState = compareBy<ProcessOverviewGroup> {
             it.processes.firstOrNull()?.state.orEmpty().lowercase(Locale.US)
         }.then(byName)
-        return if (ascending) byState else byState.reversed()
+        val stateOrder = if (ascending) byState else byState.reversed()
+        return packageFirst.then(stateOrder)
     }
 
     val value: (ProcessOverviewGroup) -> Double? = { processGroupSortValue(it, column) }
@@ -506,7 +523,7 @@ private fun processGroupComparator(
         compareByDescending(value)
     }
 
-    return nullsLast.then(numeric).then(byName)
+    return packageFirst.then(nullsLast).then(numeric).then(byName)
 }
 
 /** 数值列取进程自己的值；网络在子进程行没有数据，全部走名称兜底。 */
@@ -580,6 +597,9 @@ fun ProcessScreen(
     var packageMenuTarget by remember { mutableStateOf<PackageMenuTarget?>(null) }
 
     var processMenuTarget by remember { mutableStateOf<ProcessMenuTarget?>(null) }
+
+    // 壳进程（app_process / 转译层）的“打开位置”二选一：壳文件本身，还是应用 APK。
+    var locationTarget by remember { mutableStateOf<ProcessMenuTarget?>(null) }
 
     // 进程页视图存档：可见列 + 内存 / 磁盘 / 网络的显示方式（files/config/Process.json）。
     val initialProcessView = remember(context) { loadProcessView(context) }
@@ -734,7 +754,8 @@ fun ProcessScreen(
     }
 
     // 用户点一次顶部「结束任务」：取走目标、执行对应语义。
-    // 包行 -> force-stop 整个应用；具体进程 -> 只 kill 这一个 PID。
+    // 包行（含单进程包）-> force-stop + am kill + 同包进程逐个 kill；
+    // 具体进程 -> 只 kill 这一个 PID，多进程包不扩大到整包。
     LaunchedEffect(ProcessSelectionState.endRequestId) {
 
         val target = ProcessSelectionState.takeEndRequest() ?: return@LaunchedEffect
@@ -754,7 +775,15 @@ fun ProcessScreen(
                 if (service == null || packageName.isNullOrBlank()) {
                     ProcessActionResult(false, AppStrings.s(R.string.svc_access_denied))
                 } else {
-                    service.forceStopPackage(packageName, target.userId)
+                    // 包行（含单进程包）：force-stop -> am kill -> 同包进程逐个 kill。
+                    // 进程列表由页面传下去，服务层不再猜一帧可能已经过期的快照。
+                    service.closePackageProcesses(
+                        packageName = packageName,
+                        userId = target.userId,
+                        processes = target.processes.map {
+                            ProcessKillTarget(pid = it.pid, startTicks = it.startTicks)
+                        }
+                    )
                 }
 
             } else {
@@ -762,8 +791,15 @@ fun ProcessScreen(
                 if (service == null) {
                     ProcessActionResult(false, AppStrings.s(R.string.svc_linux_not_ready))
                 } else {
-                    // 包内子进程 / Android / Linux 都走这一条：只杀选中 PID，绝不替代成 force-stop
-                    service.killDetailProcess(target.pid, target.startTicks)
+                    // 多进程包里的子进程 / Android 无包进程 / Linux 进程：只杀选中 PID。
+                    // 多进程包不能为了「更彻底」去 force-stop，否则会误关同包其他进程。
+                    // 已经不存在（ESRCH / PROCESS_EXITED）说明目标提前退出或已被 am kill
+                    // 收走，按成功处理，不再弹「进程已不存在」。
+                    service.killDetailProcess(
+                        pid = target.pid,
+                        startTicks = target.startTicks,
+                        treatExitedAsSuccess = true
+                    )
                 }
             }
             }
@@ -784,8 +820,8 @@ fun ProcessScreen(
                     AppStrings.s(R.string.svc_access_denied)
                 }
 
-                // 包级结束失败时补一句系统进程保护说明：am force-stop 对部分系统包
-                // 会拒绝或无法真正停止，只显示「拒绝访问」用户不知道下一步该看什么。
+                // 包级关闭失败时补一句系统进程保护说明：force-stop / am kill 被 ROM
+                // 拒绝或同包进程仍受保护时，只显示「拒绝访问」用户不知道下一步该看什么。
                 ProcessSelectionState.failure = if (target.isPackage) {
                     reason + "\n\n" + AppStrings.s(R.string.process_force_stop_system_hint)
                 } else {
@@ -833,7 +869,7 @@ fun ProcessScreen(
     // 长按组行：先像单击一样选中，再决定打开哪套菜单。
     // - 多进程的包（含 Android 里能落到包的系统应用）：右侧包菜单
     //   （展开/折叠 + 切换到 + 结束任务）；
-    // - 只有一个进程的包：借这个进程的左侧进程菜单，但结束任务仍按包 force-stop；
+    // - 只有一个进程的包：借这个进程的左侧进程菜单，但结束任务仍按包关闭；
     // - Android 无包 / Linux 单进程组：左侧进程菜单，结束任务 kill 这个 PID。
     val onLongPressGroup: (ProcessOverviewGroup, Boolean) -> Unit = { group, expanded ->
 
@@ -1081,16 +1117,29 @@ fun ProcessScreen(
 
         // 具体进程长按：左侧那套菜单，去掉「展开(P)」，其余条目保留。
         // 包只剩一个进程时也从这里打开；结束任务使用 target.endSelection，
-        // 因而单进程包仍是 force-stop 整包，而不是 kill 单 PID。
+        // 因而单进程包仍按包关闭（force-stop + am kill + kill），而不是只杀单 PID。
         processMenuTarget?.let { target ->
 
             val process = target.process
             val switchPackage = resolveProcessPackage(context, process)
+            val executablePath = resolveProcessExecutable(process)
+            val packagePath = resolveProcessApk(context, process)
+            val isShell = isAppProcessExecutable(executablePath)
+
+            // 与详细信息页同一口径：
+            // - 原生进程（Linux / vendor / system daemon）打开自己报出的 exe，Linux 也能点；
+            // - app_process / 转译壳打开所属应用的 APK，不拿 /system/bin 的壳顶替；
+            // - 壳但定不出包时置灰，宁可不开，也不把壳文件当成应用文件。
+            val locationEnabled = if (isShell) {
+                packagePath != null
+            } else {
+                executablePath.isNotBlank() || packagePath != null
+            }
 
             ProcessActionMenuDialog(
                 switchEnabled = switchPackage != null,
                 endEnabled = !ProcessSelectionState.busy,
-                locationEnabled = switchPackage != null,
+                locationEnabled = locationEnabled,
                 onDismiss = { processMenuTarget = null },
                 onSwitchTo = {
                     processMenuTarget = null
@@ -1137,7 +1186,11 @@ fun ProcessScreen(
                 },
                 onOpenLocation = {
                     processMenuTarget = null
-                    switchPackage?.let { openPackageLocation(context, it) }
+                    when {
+                        isShell -> locationTarget = target
+                        executablePath.isNotBlank() -> openFilePath(context, executablePath)
+                        else -> packagePath?.let { openFilePath(context, it) }
+                    }
                 },
                 onSearch = {
                     processMenuTarget = null
@@ -1146,6 +1199,26 @@ fun ProcessScreen(
                 onProperties = {
                     processMenuTarget = null
                     propertiesTarget = process
+                }
+            )
+        }
+
+        // 壳进程“打开位置”二选一：壳文件本身 / 所属应用的 APK。
+        // 与详细信息页相同：第二项定不出 APK 时置灰但仍摆出来，不偷偷换成壳路径。
+        locationTarget?.let { target ->
+
+            val packagePath = resolveProcessApk(context, target.process)
+
+            ProcessLocationDialog(
+                packageEnabled = packagePath != null,
+                onDismiss = { locationTarget = null },
+                onOpenFile = {
+                    locationTarget = null
+                    openFilePath(context, resolveProcessExecutable(target.process))
+                },
+                onOpenPackage = {
+                    locationTarget = null
+                    packagePath?.let { openFilePath(context, it) }
                 }
             )
         }
@@ -2041,6 +2114,51 @@ private fun ProcessPackageMenuDialog(
 }
 
 /**
+ * 壳进程的「打开位置」二选一：打开壳文件本身，还是打开所属应用的 APK。
+ *
+ * 只给两项，不带路径括号；APK 定不出来（没有包 / 包不可见）时第二项置灰，
+ * 但仍然摆出来，让用户知道这里本来还有这个选择。
+ */
+@Composable
+private fun ProcessLocationDialog(
+    packageEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onOpenFile: () -> Unit,
+    onOpenPackage: () -> Unit
+) {
+
+    ProcessMenuSurface(onDismiss = onDismiss) {
+
+        Text(
+            text = AppStrings.s(R.string.details_location_choice_title),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+
+        ProcessMenuDivider()
+
+        ProcessMenuItem(
+            label = AppStrings.s(R.string.details_location_choice_file),
+            onClick = onOpenFile
+        )
+
+        ProcessMenuItem(
+            label = AppStrings.s(R.string.details_location_choice_package),
+            enabled = packageEnabled,
+            onClick = onOpenPackage
+        )
+
+        ProcessMenuDivider()
+
+        ProcessMenuItem(
+            label = AppStrings.s(R.string.common_cancel),
+            onClick = onDismiss
+        )
+    }
+}
+
+/**
  * 具体进程长按菜单。
  *
  * 按左侧参考图保留 切换到 / 结束任务 / 资源值 / 提供反馈 /
@@ -2401,7 +2519,7 @@ private fun ProcessPropertiesDialog(
                 )
 
                 ProcessPropertyLine(
-                    "OOM 分数",
+                    AppStrings.s(R.string.process_oom_score),
                     process.oomScoreAdj?.toString() ?: unknown
                 )
             }
@@ -2440,7 +2558,32 @@ private fun ProcessPropertyLine(label: String, value: String) {
     }
 }
 
-/** 解析进程能归属到的包；没有包（内核线程 / 部分系统进程）返回 null。 */
+/** 进程自己报出的可执行路径；没有就返回空串。 */
+private fun resolveProcessExecutable(process: ProcessOverviewProcess): String =
+    process.executablePath?.trim().orEmpty()
+
+/**
+ * Android 运行时与 OEM ARM32 转译层的壳程序。与详细信息页同一套判断：
+ * 这些路径只是进程入口，真正的“应用文件”是所属包的 APK，不能拿壳路径顶替。
+ */
+private fun isAppProcessExecutable(path: String): Boolean {
+
+    if (path.isBlank()) return false
+
+    val name = path.substringAfterLast('/')
+
+    if (name.startsWith("app_process")) return true
+
+    return name == "tango_translator" || name == "zygote_tango"
+}
+
+/**
+ * 解析进程能归属到的包；没有包（内核线程 / 原生 daemon）返回 null。
+ *
+ * UID 只有在唯一对应一个包时才是归属证据。UID 1000 下几十个系统包和 vendor
+ * daemon 混跑，`getPackagesForUid(...).firstOrNull()` 会把原生进程错认成
+ * 屏幕录制之类的应用，进而打开错误的 APK、显示错误的“切换到”。
+ */
 private fun resolveProcessPackage(context: Context, process: ProcessOverviewProcess): String? {
 
     process.packageName?.takeIf { it.isNotBlank() }?.let { return it }
@@ -2448,18 +2591,31 @@ private fun resolveProcessPackage(context: Context, process: ProcessOverviewProc
     val uid = process.uid ?: return null
 
     return runCatching {
-        context.packageManager.getPackagesForUid(uid)?.firstOrNull()
+        context.packageManager.getPackagesForUid(uid)?.singleOrNull()
     }.getOrNull()
 }
 
-/** 打开包对应的 APK 所在位置（与用户页同一套 FileProvider 口径）。 */
-private fun openPackageLocation(context: Context, packageName: String) {
+/**
+ * 进程所属应用的 base.apk；包不可见 / 已卸载 / 文件不存在时返回 null。
+ *
+ * 先查当前用户的 PackageManager；副用户里的包按该进程的 userId 走 AndroidService
+ * 的 `pm path --user`，与详细信息页同一个口径。
+ */
+private fun resolveProcessApk(context: Context, process: ProcessOverviewProcess): String? {
 
-    val sourceDir = runCatching {
-        context.packageManager.getApplicationInfo(packageName, 0).sourceDir
-    }.getOrNull() ?: return
+    val pkg = resolveProcessPackage(context, process) ?: return null
 
-    openFilePath(context, sourceDir)
+    val localPath = runCatching {
+        context.packageManager.getApplicationInfo(pkg, 0).sourceDir
+    }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() && java.io.File(it).exists() }
+
+    if (localPath != null) return localPath
+
+    val userId = (process.uid ?: 0) / 100000
+
+    return AndroidService.instanceOrNull()
+        ?.applicationApkPath(pkg, userId)
+        ?.takeIf { it.isNotEmpty() && java.io.File(it).exists() }
 }
 
 /** 把一个确定的文件路径交给系统打开。 */
@@ -2609,8 +2765,8 @@ private fun PackageIcon(packageName: String, uid: Int?) {
 /**
  * 右上角三个按钮：结束任务 / 效能模式 / 菜单。
  *
- * 结束任务和效能模式仍是视觉占位；溢出菜单的「视图」子菜单已经接上
- * 按类型分组、全部展开、全部折叠。
+ * 结束任务已接到 ProcessSelectionState.requestEnd()；效能模式仍是置灰占位；
+ * 溢出菜单的「视图」子菜单已经接上按类型分组、全部展开、全部折叠。
  */
 @Composable
 internal fun ProcessToolbarIcons(modifier: Modifier = Modifier) {

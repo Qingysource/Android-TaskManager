@@ -20,7 +20,17 @@ android {
     }
 
     buildTypes {
+        // 调试版：保留调试符号与断点能力，不做 R8 优化。
+        debug {
+            isDebuggable = true
+            optimization {
+                enable = false
+            }
+        }
+
+        // 正式发布版：开启 R8 全量优化；对外发布只使用这一份产物。
         release {
+            isDebuggable = false
             optimization {
                 enable = true
                 // 注意：不要在这里设置 packageScope。
@@ -47,7 +57,8 @@ android {
      *
      *   Could not create task ':app:generateDebugComposePreviewRunfiles'.
      *
-     * 这个 task 是 Compose Preview 的支撑任务，它在创建时就要拿"单元测试的 Android 资源"
+     * 这个 task 是 AGP 给 compose=true 注册的 Compose Preview 支撑任务，与项目里
+     * 是否还保留 @Preview 函数无关。它在创建时就要拿"单元测试的 Android 资源"
      * （R 表 / 资源 jar）作为输入。默认 testOptions 不生成这些资源，于是 task 创建阶段
      * 就抛错 —— 而 Android Studio 点 Build 时会**实例化全部 task**（命令行只实例化实际要跑的），
      * 所以命令行构建正常、Studio 却 2~3 秒内 BUILD FAILED。
@@ -65,7 +76,8 @@ android {
  * 关于 Android Studio"一键构建"在 2~3 秒内 BUILD FAILED 的两个根因（都已修，勿回退）：
  *
  * 1) generate<变体>ComposePreviewRunfiles —— AGP 只要见到 buildFeatures.compose = true，就会给
- *    **每一个变体**注册这个 Compose Preview 的支撑 task；而它的 CreationAction 在"配置阶段"
+ *    **每一个变体**注册这个 Compose Preview 的支撑 task（已删掉预览代码与 tooling 依赖也一样，
+ *    触发条件是 compose=true 本身）。而它的 CreationAction 在"配置阶段"
  *    就要求该变体存在单元测试组件（Preview 要用 unit test 资源 APK 喂 Layoutlib）。
  *    命令行构建只实例化真正要跑的那个变体，所以命令行一直正常、Studio 点 Build 必崩。
  *    → 修法：gradle.properties 里 android.onlyEnableUnitTestForTheTestedBuildType=false，
@@ -84,7 +96,6 @@ dependencies {
     // Compose UI
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
 
     // Material 3
     implementation(libs.androidx.compose.material3)
@@ -95,16 +106,12 @@ dependencies {
     // Lifecycle
     implementation(libs.androidx.lifecycle.runtime.ktx)
 
-    // Compose Preview
-    debugImplementation(libs.androidx.compose.ui.tooling)
-    debugImplementation(libs.androidx.compose.ui.test.manifest)
-
     // 单元测试 / 仪器测试
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
 }
 
-// elf.so相关构建,这是服务 Linux 侧数据获取的方法
+// ELF 后端（task_backend）的 native 构建配置：Linux 侧数据采集依赖它
 android {
     defaultConfig {
         ndk {

@@ -1,13 +1,10 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    自动备份规则：当前沿用系统默认行为（整包备份，不额外 include / exclude）。
+    项目配置写在 filesDir/config/ 下，settings.json 与 detail_view.json 可以随备份走；
+    凭据文件 credential.json 里是提权令牌，若以后要禁止它进入云备份，
+    在这里加 <exclude domain="file" path="config/credential.json"/> 即可。
+    修改本文件会直接影响备份范围，不要凭注释示例随意放开。
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
 </full-backup-content>

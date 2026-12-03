@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    CPU 通知图标 · 第 1 档（0%–19%）。
+
+    透明背景，只有白色横条；条数就是档位，从下往上垒。
+    第 1 档只点亮最下面 1 条。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,49H52V55H12Z" />
+</vector>

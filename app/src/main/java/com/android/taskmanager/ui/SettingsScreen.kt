@@ -21,11 +21,12 @@
  *     SettingsStore（磁盘 JSON） --load--> 设置快照 --initialValues--> 本页面
  *     页面 updateXxx() --onSettingChanged--> UIService.onSettingChanged --> SettingsStore（落盘）
  *
- * 预留实现接口：
+ * 约定（谁也别越界）：
  * 1. 所有设置变更都必须经过 updateXxx() 入口，不要直接改 Compose 状态。
  * 2. 落盘由 UIService 负责：页面只把 (key, value) 交给 onSettingChanged 回调，不碰存储。
  * 3. 选项名单统一走 SettingsCatalog（在 Interfaces.kt），不在这里另写 listOf。
- * 4. 每个 updateXxx 末尾的 TODO 是运行时生效的落点。
+ * 4. updateXxx 只负责改页面状态并调 onSettingChanged；运行中能立即生效的项由
+ *    UIService.onSettingChanged() 处理，尚未接入消费端的项在 updateXxx 末尾用 TODO 标出。
  * 5. 发送反馈按钮不走上报接口，直接用系统浏览器打开项目的问题页面（地址见 SETTINGS_FEEDBACK_URL）。
  */
 
@@ -1084,7 +1085,7 @@ fun SettingsScreen(
         // 交给 UIService：落盘 + 生效（页面不碰存储）
         onSettingChanged(SettingKey.DEFAULT_START_PAGE, value)
 
-        // TODO(预留): 下次启动时的首屏（MainActivity 读取）
+        // 下次启动时由 MainActivity 通过 UIService.startPage() 读取
     }
 
     fun updateUpdateSpeed(value: String) {
@@ -1095,7 +1096,7 @@ fun SettingsScreen(
         // 交给 UIService：落盘 + 生效（页面不碰存储）
         onSettingChanged(SettingKey.UPDATE_SPEED, value)
 
-        // TODO(预留): 现在就能生效：UIService 会换算成轮询间隔
+        // 已立即生效：UIService 把档位换算成轮询间隔，见 pollIntervalMs()
     }
 
     /**
@@ -1199,10 +1200,10 @@ fun SettingsScreen(
 
         minimizeWhenInUse = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.MINIMIZE_WHEN_IN_USE, value)
 
-        // TODO(预留): 使用时最小化，由 Compose 窗口层读取快照
+        // TODO(尚未接入): Compose 窗口层还没读取该值，目前只持久化
     }
 
     /**
@@ -1287,10 +1288,10 @@ fun SettingsScreen(
 
         showFullAccountName = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.SHOW_FULL_ACCOUNT_NAME, value)
 
-        // TODO(预留): 用户页读取该值决定是否显示全名
+        // TODO(尚未接入): 用户页还没读取该值，目前只持久化
     }
 
     fun updateShowAllProcessHistory(value: Boolean) {
@@ -1298,10 +1299,10 @@ fun SettingsScreen(
 
         showAllProcessHistory = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.SHOW_ALL_PROCESS_HISTORY, value)
 
-        // TODO(预留): 应用历史页读取该值决定历史范围
+        // TODO(尚未接入): 应用历史页还没读取该值，目前只持久化
     }
 
     fun updateConfirmEfficiencyMode(value: Boolean) {
@@ -1309,10 +1310,10 @@ fun SettingsScreen(
 
         confirmEfficiencyMode = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.CONFIRM_EFFICIENCY_MODE, value)
 
-        // TODO(预留): 效率模式对话框读取该值
+        // TODO(尚未接入): 效能模式对话框还没读取该值，目前只持久化
     }
 
     /**
@@ -1336,10 +1337,11 @@ fun SettingsScreen(
 
         abortOnInsufficientMemory = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.ABORT_ON_INSUFFICIENT_MEMORY, value)
 
-        // TODO(预留): 内存转储模块读取该值
+        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
+        // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
     }
 
     fun updateCaptureNonEssentialPages(value: Boolean) {
@@ -1347,10 +1349,11 @@ fun SettingsScreen(
 
         captureNonEssentialPages = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.CAPTURE_NON_ESSENTIAL_PAGES, value)
 
-        // TODO(预留): 内存转储模块读取该值
+        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
+        // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
     }
 
     fun updateCaptureHypervisorPages(value: Boolean) {
@@ -1358,10 +1361,11 @@ fun SettingsScreen(
 
         captureHypervisorPages = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.CAPTURE_HYPERVISOR_PAGES, value)
 
-        // TODO(预留): 内存转储模块读取该值
+        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
+        // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
         // 关闭父选项时，通过子选项自己的更新入口清除子选项
         if (!value) {
             updateCaptureNonEssentialPages(false)
@@ -1373,10 +1377,11 @@ fun SettingsScreen(
 
         captureUserPages = value
 
-        // 交给 UIService：落盘 + 生效（页面不碰存储）
+        // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.CAPTURE_USER_PAGES, value)
 
-        // TODO(预留): 内存转储模块读取该值
+        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
+        // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
     }
 
     // =====================================================
@@ -2470,7 +2475,8 @@ private fun SettingsDropdown(
  * 一行"标题 + 说明 + 右侧按钮"的权限项。
  *
  * 按钮的两种状态都由 UIService 推来的授权状态决定，页面不自己判断：
- * - 未授权：显示"请求权限"，可点，点了走 [onRequest]（接口在 UIService 里，尚未接入真实申请）；
+ * - 未授权：显示"请求权限"，可点，点了走 [onRequest]，由 UIService 发起真实申请
+ *   （Shizuku 权限请求 / root 会话建立）；
  * - 已授权：显示灰掉的"已授权"，**不可点**（再点一次没有意义，也避免误以为需要重复授权）。
  *
  * 之所以做成"行"而不是复选框：这两项不是"开关偏好"，而是"权限状态 + 去申请"，

@@ -42,8 +42,9 @@ int count_directory_entries(const char *path);
 //
 // 包结构：没有 P 行，全是 I 行，所以包头 count = I 行条数（见头部注释第三节）。
 //
-// 两格留给 ELF 这一侧补：cpu_name（处理器商品名，要人看得懂，不要内核里的内部型号）
-// 与 virtualization（虚拟化方案）。现在回 UNSUPPORTED，客户端按没值处理。
+// cpu_name（处理器商品名）与 virtualization（虚拟化方案）先由本端内部探测给出：
+// 商品名查 /proc、设备树与 CPUNAME.txt，虚拟化看 /dev 节点。
+// query_*_external 只是外部覆盖钩子，外部返回 OK 才替换内部值；两边都没有才回 UNSUPPORTED。
 //
 // 采集全是只读文件：提权身份能读得更全；cpufreq / cache 节点在部分机型上对应用身份不可读，
 // 那就回 !UNSUPPORTED，不拿 0 顶替。

@@ -5,9 +5,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * 启动应用页顶栏动作。
+ * 启动应用页动作。
  *
- * 图标由宿主（MainActivity）画在搜索框右边，但“启用 / 禁用 / 打开应用设置”
+ * 图标由宿主的通用操作栏（MainActivity / 浮窗共用）画出，但“启用 / 禁用 / 打开应用设置”
  * 的具体处理必须留在启动应用页里 —— 宿主只发动作，不复制页面逻辑。
  */
 enum class StartupAppToolbarAction {
@@ -33,7 +33,13 @@ enum class StartupAppToolbarAction {
 data class StartupAppToolbarState(
     val hasSelection: Boolean = false,
     val selectedEnabled: Boolean = false,
-    val busy: Boolean = false
+    val busy: Boolean = false,
+
+    /**
+     * 开机时长：浮窗以前画在页面自带的工具条上，现在工具条统一收到宿主动作栏，
+     * 这一小段信息跟着状态一起走，页面仍然是唯一的数据来源。
+     */
+    val bootUptimeMs: Long? = null
 ) {
 
     val canEnable: Boolean

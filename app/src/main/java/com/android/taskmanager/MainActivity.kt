@@ -72,7 +72,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -109,13 +108,13 @@ import com.android.taskmanager.manager.StartupAppToolbarAction
  *   复制图表 —— 调页面自己的复制函数，把当前选中设备那份文本写进剪贴板；
  *   资源监视器 —— 管理器里只有空接口，Android 目前没有这个系统组件，点了不做事。
  *
- * 为什么写在宿主而不是性能页：按钮位置本来就是宿主定的（页名行 / 顶栏的最右端），
+ * 为什么写在宿主而不是性能页：按钮位置由宿主的通用操作栏决定，
  * 复制与资源监视器都由性能页管理器转发，页面侧不再留第二份实现。
  *
  * 图标本身是竖排三点，旋转 90° 变成横排三点，和顶栏其它动作的视觉方向一致。
  */
 @Composable
-private fun PerformanceOverflowMenu(
+internal fun PerformanceOverflowMenu(
     onCopyChart: () -> Unit,
     onOpenResourceMonitor: () -> Unit,
     modifier: Modifier = Modifier
@@ -178,7 +177,7 @@ private fun PerformanceOverflowMenu(
  * 「切换到(T)」完全一致。刚进入页面还没有选中行时，这一项禁用。
  */
 @Composable
-private fun AppHistoryOverflowMenu(
+internal fun AppHistoryOverflowMenu(
     hasSelection: Boolean,
     onOpenApp: () -> Unit,
     modifier: Modifier = Modifier
@@ -228,14 +227,16 @@ private fun AppHistoryOverflowMenu(
 /**
  * 性能页动作区里的「设备详细信息」入口（单个图标按钮，不是下拉菜单）。
  *
- * 位置：右上角溢出菜单的**左边**，两者同属性能页的动作区 —— 宽屏在页名行右端，
- * 竖屏在 TopAppBar 的 actions 里。点一下直接打开设备详细信息页。
+ * 位置：主界面横竖屏仍画在性能页标题栏的动作区，和原来一样；
+ * 浮窗没有标题栏，由浮窗自己的 PageActionBar 摆放，且浮窗没有详细信息
+ * 整页路由，所以那一侧不出现。
+ * 点一下直接打开设备详细信息页。
  *
  * 为什么入口只放这一处：这一页是性能数据的补充视图，别处没有语义上的入口；
  * 页面自己不做第二个回跳入口，返回就靠页面标题栏那颗箭头。
  */
 @Composable
-private fun PerformanceDetailEntry(
+internal fun PerformanceDetailEntry(
     onOpen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -329,7 +330,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 当前界面停留在哪一页（中文名，与 TaskPage 的导航标题一致）。
+     * 当前界面停留在哪一页（稳定 page key，不是界面标题）。
      *
      * 用途：打开"置于顶层"时把这一页记成一次性记录（last_page），
      * 让重启后的浮窗直接停在同一页，而不是跳回默认起始页。
@@ -556,8 +557,8 @@ class MainActivity : ComponentActivity() {
             debugEntryAvailable = debugEntryAvailable
         )
 
-        // 最终定下来的页名：浮窗接管时要传的是它，而不是原始配置值
-        val startPageName = navigationTitle(startPage)
+        // 最终定下来的页 key：浮窗接管时要传的是它，而不是原始配置值，也不是本地化标题。
+        val startPageName = pageSearchKey(startPage)
 
         // 消费时机分两种，别在这里一刀切：
         // - 普通界面：现在就消费（首屏已经定下来了，记录没用了）；
@@ -963,14 +964,29 @@ private fun MainPage(
     onSettingChanged: (SettingKey, Any) -> Unit = { _, _ -> },
 
     /**
-     * 当前页变化时上报（参数是页面中文名）。
+     * 当前页变化时上报（参数是稳定 page key，不是界面标题）。
      *
      * 供 MainActivity 记录"切浮窗 / 回普通界面"的落点；默认空实现，
-     * 预览与测试调用不受影响。
+     * 测试或默认调用不受影响。
      */
     onPageChanged: (String) -> Unit = {}
 ) {
     var selectedPage by rememberSaveable { mutableStateOf(initialPage) }
+
+    val context = LocalContext.current
+
+    // 主界面标题栏里的页面按钮仍然由宿主摆放；状态由各页管理器发布。
+    val startupManager = remember { PageManagers.startup() }
+    val startupToolbar by startupManager.toolbar.collectAsState()
+    val usersManager = remember { PageManagers.users() }
+    val usersToolbar by usersManager.toolbar.collectAsState()
+    val detailsManager = remember { PageManagers.details() }
+    val detailsToolbar by detailsManager.toolbar.collectAsState()
+    val servicesManager = remember { PageManagers.services() }
+    val servicesToolbar by servicesManager.toolbar.collectAsState()
+    val appHistoryManager = remember { PageManagers.appHistory(context) }
+    val appHistorySelection by appHistoryManager.selectedPackage.collectAsState()
+    val performanceManager = remember { PageManagers.performance(context) }
 
     // 调试页入口：外部私有目录里的 `files/Debug` 在，才把这一项加进导航。
     // 这是"入口可见性"的唯一判据；页面的数据能力、权限都没有放宽。
@@ -995,9 +1011,10 @@ private fun MainPage(
     // 换页清空：搜索是"当前这一页的过滤条件"，带到另一页上没有意义。
     var searchQuery by rememberSaveable { mutableStateOf("") }
 
-    // 把当前页持续上报给 Activity（首帧也会报一次）
+    // 把当前页持续上报给 Activity（首帧也会报一次）。上报的是稳定 page key，不是界面标题：
+    // 标题会随系统语言变，UIService 的页名、last_page 存档和搜索词表都用 key。
     LaunchedEffect(selectedPage) {
-        onPageChanged(navigationTitle(selectedPage))
+        onPageChanged(pageSearchKey(selectedPage))
 
         searchQuery = ""
 
@@ -1027,31 +1044,6 @@ private fun MainPage(
     // 设备详细信息页的开关：只有性能页动作区那一个按钮会把它置 true，
     // 页面自己那颗返回箭头置回 false。它是一整页，不是弹窗。
     var deviceDetailVisible by rememberSaveable { mutableStateOf(false) }
-
-    // 性能页管理器：页名行右端的溢出菜单往这里发请求（复制由页面实现、资源监视器只有空接口）
-    val performanceManager = PageManagers.performance(LocalContext.current)
-
-    // 启动应用页工具条：三个图标画在搜索框右边，点击只发动作，处理仍由页面完成。
-    val startupManager = remember { PageManagers.startup() }
-    val startupToolbar by startupManager.toolbar.collectAsState()
-
-    // 服务页工具条：开始 / 停止 / 重新启动 三枚图标 + 「更多」菜单（转到详细信息 / 在线搜索），
-    // 都只对当前选中的服务生效；处理仍由服务页完成。
-    val servicesManager = remember { PageManagers.services() }
-    val servicesToolbar by servicesManager.toolbar.collectAsState()
-
-    // 用户页工具条：断开连接 / 管理用户账户 / 更多，仍是搜索框右边的纯图标。
-    val usersManager = remember { PageManagers.users() }
-    val usersToolbar by usersManager.toolbar.collectAsState()
-
-    // 详细信息页工具条：结束任务（仅图标）/ 更多（属性），对当前选中进程生效。
-    val detailsManager = remember { PageManagers.details() }
-    val detailsToolbar by detailsManager.toolbar.collectAsState()
-
-    // 应用历史记录页：右上角菜单与页面共用同一份选中包名。
-    // 管理器本身就是进程级单例，直接取即可，不能把 LocalContext 包进 remember 的 lambda。
-    val appHistoryManager = PageManagers.appHistory(LocalContext.current)
-    val appHistorySelectedPackage by appHistoryManager.selectedPackage.collectAsState()
 
     BoxWithConstraints(
         modifier = Modifier
@@ -1156,8 +1148,6 @@ private fun MainPage(
                                 modifier = Modifier.weight(1f)
                             )
 
-                            // 启动应用页的三个动作图标：搜索框右边，顺序为启用 / 禁用 / 属性。
-                            // 这里只画按钮；点击转给页面管理器，页面仍走原有的选中行逻辑。
                             if (selectedPage == TaskPage.StartupApps) {
 
                                 Spacer(Modifier.width(4.dp))
@@ -1169,7 +1159,6 @@ private fun MainPage(
 
                                 Spacer(Modifier.width(4.dp))
 
-                                // 最右端的溢出菜单：打开文件位置（固定禁用）/ 在线搜索。
                                 StartupOverflowMenu(
                                     hasSelection = startupToolbar.canSearchOnline,
 
@@ -1181,7 +1170,6 @@ private fun MainPage(
                                 )
                             }
 
-                            // 服务页：开始 / 停止 / 重新启动 三枚按钮 + 「更多」。
                             if (selectedPage == TaskPage.Services) {
 
                                 Spacer(Modifier.width(4.dp))
@@ -1192,8 +1180,6 @@ private fun MainPage(
                                 )
                             }
 
-                            // 用户页：断开连接 / 管理用户账户 / 更多，均只用图标；
-                            // 不提供「运行新任务」。具体动作由页面按选中行判断。
                             if (selectedPage == TaskPage.Users) {
 
                                 Spacer(Modifier.width(4.dp))
@@ -1204,8 +1190,6 @@ private fun MainPage(
                                 )
                             }
 
-                            // 详细信息页：结束任务（仅图标）/ 更多（属性），
-                            // 两项都只作用于页面当前选中的进程。
                             if (selectedPage == TaskPage.Details) {
 
                                 Spacer(Modifier.width(4.dp))
@@ -1216,23 +1200,18 @@ private fun MainPage(
                                 )
                             }
 
-                            // 应用历史记录页：搜索框最右端的溢出菜单，只有「打开应用」。
-                            // 菜单项是否可用由页面当前选中行决定；没有选中时禁用。
                             if (selectedPage == TaskPage.AppHistory) {
 
                                 Spacer(Modifier.width(4.dp))
 
                                 AppHistoryOverflowMenu(
-                                    hasSelection = appHistorySelectedPackage != null,
+                                    hasSelection = appHistorySelection != null,
 
                                     onOpenApp = { appHistoryManager.openSelectedApp() }
                                 )
                             }
                         }
 
-                        // 进程页：右上角三枚按钮（结束任务 / 效率模式 / 菜单）。
-                        // 必须排在搜索框之后，横屏才与竖屏一致：搜索在左、按钮在右。
-                        // 只做视觉，点击不执行实际动作；菜单位于页面组件内部。
                         if (selectedPage == TaskPage.Processes) {
 
                             Spacer(Modifier.width(8.dp))
@@ -1240,12 +1219,9 @@ private fun MainPage(
                             ProcessToolbarIcons()
                         }
 
-                        // 性能页没有搜索框，这一行的右端留给它的溢出菜单（复制图表 / 资源监视器）。
-                        // 这里只决定按钮画在哪，点下去转交性能页管理器，复制逻辑仍在页面里。
                         if (selectedPage == TaskPage.Performance) {
                             Spacer(Modifier.weight(1f))
 
-                            // 详细信息入口在溢出菜单左边，顺序写在这里就是屏幕顺序
                             PerformanceDetailEntry(
                                 onOpen = { deviceDetailVisible = true }
                             )
@@ -1327,8 +1303,6 @@ private fun MainPage(
                                             modifier = Modifier.weight(1f)
                                         )
 
-                                        // 启动应用页的三个动作图标：搜索框右边，顺序为启用 / 禁用 / 属性。
-                                        // 点击只发动作，启用 / 禁用 / 打开应用设置仍由页面处理。
                                         if (selectedPage == TaskPage.StartupApps) {
 
                                             Spacer(Modifier.width(2.dp))
@@ -1339,7 +1313,6 @@ private fun MainPage(
                                             )
                                         }
 
-                                        // 服务页：开始 / 停止 / 重新启动 三枚按钮 + 「更多」。
                                         if (selectedPage == TaskPage.Services) {
 
                                             Spacer(Modifier.width(2.dp))
@@ -1350,7 +1323,6 @@ private fun MainPage(
                                             )
                                         }
 
-                                        // 用户页：断开连接 / 管理用户账户 / 更多。窄屏也只画图标。
                                         if (selectedPage == TaskPage.Users) {
 
                                             Spacer(Modifier.width(2.dp))
@@ -1361,7 +1333,6 @@ private fun MainPage(
                                             )
                                         }
 
-                                        // 详细信息页：结束任务（仅图标）/ 更多（属性）。
                                         if (selectedPage == TaskPage.Details) {
 
                                             Spacer(Modifier.width(2.dp))
@@ -1387,14 +1358,10 @@ private fun MainPage(
                                 }
                             },
                             actions = {
-                                // 进程页右上角三枚按钮：结束任务 / 效率模式 / 菜单。
-                                // 与宽屏页名行同一组控件；只做视觉，不接动作。
                                 if (selectedPage == TaskPage.Processes) {
                                     ProcessToolbarIcons()
                                 }
 
-                                // 性能页的溢出菜单：顶栏右侧，与宽屏页名行是同一个位置。
-                                // 详细信息入口排在它左边（actions 里靠前的先画、更靠左）
                                 if (selectedPage == TaskPage.Performance) {
 
                                     PerformanceDetailEntry(
@@ -1408,17 +1375,15 @@ private fun MainPage(
                                     )
                                 }
 
-                                // 应用历史记录页：与性能页同一位置的溢出菜单，只有「打开应用」。
                                 if (selectedPage == TaskPage.AppHistory) {
 
                                     AppHistoryOverflowMenu(
-                                        hasSelection = appHistorySelectedPackage != null,
+                                        hasSelection = appHistorySelection != null,
 
                                         onOpenApp = { appHistoryManager.openSelectedApp() }
                                     )
                                 }
 
-                                // 启动应用页：最右端的溢出菜单，打开文件位置固定禁用，在线搜索需选中行。
                                 if (selectedPage == TaskPage.StartupApps) {
 
                                     StartupOverflowMenu(
@@ -1976,41 +1941,6 @@ private fun PageUnavailableScreen(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    }
-}
-
-// ============================================================
-// Preview
-// ============================================================
-
-@Preview(
-    name = "Task Manager - Wide",
-    showBackground = true,
-    widthDp = 1000,
-    heightDp = 700
-)
-@Composable
-private fun MainPageWidePreview() {
-    // 预览也走正式的主题装配，避免"预览里看到的颜色和真机不一样"
-    TaskManagerTheme {
-        Surface(Modifier.fillMaxSize()) {
-            MainPage()
-        }
-    }
-}
-
-@Preview(
-    name = "Task Manager - Narrow",
-    showBackground = true,
-    widthDp = 390,
-    heightDp = 844
-)
-@Composable
-private fun MainPageNarrowPreview() {
-    TaskManagerTheme {
-        Surface(Modifier.fillMaxSize()) {
-            MainPage()
-        }
     }
 }
 

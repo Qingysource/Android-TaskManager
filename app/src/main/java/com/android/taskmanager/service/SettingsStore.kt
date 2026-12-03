@@ -161,7 +161,7 @@ object SettingsStore {
         val lastPage: String,
 
         /**
-         * 应用主题模式（"使用系统设置" / "浅色" / "深色"）。
+         * 应用主题模式（`system` / `light` / `dark`）。
          *
          * 启动时就要定下来：第一帧界面必须已经是对的颜色，
          * 否则会出现"先白一下再变黑"的闪屏——那条路不值得省一次读盘。
@@ -291,12 +291,15 @@ object SettingsStore {
             )
         }
 
-        // 4. 解析成功：逐项校验，缺项 / 类型不符 / 选项非法全部回落默认值
-        val problems = diagnose(saved).toMutableList()
+        // 4. 解析成功：先把旧版中文标识迁移成英文 code，再逐项校验。
+        //    迁移必须发生在 diagnose / sanitize 之前，否则旧值会被判非法并回落默认。
+        val migrated = migrateLegacySettings(saved)
+        val problems = diagnose(migrated).toMutableList()
+        if (migrated != saved) problems += "legacy settings migrated to English codes"
 
         // 再加上"运行时约束"（例如悬浮窗权限被收回 -> 置于顶层改回关闭）。
         // 这类问题不是"文件坏了"，而是"文件说的和系统现状不一致"，所以单独一步。
-        val values = applyRuntimeConstraints(context, sanitize(SettingsApi.fromMap(saved)), problems)
+        val values = applyRuntimeConstraints(context, sanitize(SettingsApi.fromMap(migrated)), problems)
 
         // 有修复就回写，让磁盘上的内容跟内存一致；没有修复则不动磁盘
         if (problems.isNotEmpty()) write(context, values)
@@ -427,9 +430,69 @@ object SettingsStore {
         SettingKey.DEFAULT_START_PAGE -> SettingsCatalog.START_PAGES
         SettingKey.UPDATE_SPEED -> SettingsCatalog.UPDATE_SPEEDS
         SettingKey.CPU_USAGE_PRECISION -> SettingsCatalog.CPU_USAGE_PRECISIONS
-        SettingKey.LAST_PAGE -> SettingsCatalog.PAGES
+        SettingKey.LAST_PAGE -> SettingsCatalog.PAGES + ""
 
         else -> emptyList()
+    }
+
+    /**
+     * 旧版 settings.json 里的中文标识 -> 当前英文持久化 code。
+     *
+     * 这里的中文只作为迁移别名存在：只用于读旧文件，永远不写回磁盘。
+     * 新写入一律使用 SettingsCatalog 的英文 code。
+     */
+    private val LEGACY_SETTING_VALUES: Map<String, String> = mapOf(
+        "使用系统设置" to SettingsCatalog.THEME_SYSTEM,
+        "浅色" to SettingsCatalog.THEME_LIGHT,
+        "深色" to SettingsCatalog.THEME_DARK,
+
+        "进程" to SettingsCatalog.PAGE_PROCESSES,
+        "性能" to SettingsCatalog.PAGE_PERFORMANCE,
+        "应用历史记录" to SettingsCatalog.PAGE_APP_HISTORY,
+        "启动应用" to SettingsCatalog.PAGE_STARTUP,
+        "用户" to SettingsCatalog.PAGE_USERS,
+        "详细信息" to SettingsCatalog.PAGE_DETAILS,
+        "服务" to SettingsCatalog.PAGE_SERVICES,
+        "调试" to SettingsCatalog.PAGE_DEBUG,
+        "设置" to SettingsCatalog.PAGE_SETTINGS,
+
+        "高" to SettingsCatalog.SPEED_HIGH,
+        "常规" to SettingsCatalog.SPEED_NORMAL,
+        "低" to SettingsCatalog.SPEED_LOW,
+        "暂停" to SettingsCatalog.SPEED_PAUSED,
+        "已暂停" to SettingsCatalog.SPEED_PAUSED,
+
+        "默认" to SettingsCatalog.PRECISION_DEFAULT,
+        "一位" to SettingsCatalog.PRECISION_ONE,
+        "两位" to SettingsCatalog.PRECISION_TWO,
+
+        "普通权限" to SettingsCatalog.CREDENTIAL_NORMAL,
+        "Shell(adb)" to SettingsCatalog.CREDENTIAL_SHELL
+    )
+
+    /** 把旧版中文设置值就地映射成英文 code；没命中的值保持原样，交给后面的白名单校验。 */
+    private fun migrateLegacySettings(saved: Map<String, Any?>): Map<String, Any?> {
+
+        val keys = listOf(
+            SettingKey.APP_THEME,
+            SettingKey.DEFAULT_START_PAGE,
+            SettingKey.UPDATE_SPEED,
+            SettingKey.CPU_USAGE_PRECISION,
+            SettingKey.LAST_PAGE
+        )
+
+        var result = saved
+
+        keys.forEach { key ->
+            val old = result[key.storageKey] as? String ?: return@forEach
+            val migrated = LEGACY_SETTING_VALUES[old] ?: return@forEach
+
+            if (old != migrated) {
+                result = result + (key.storageKey to migrated)
+            }
+        }
+
+        return result
     }
 
     /**
@@ -453,12 +516,8 @@ object SettingsStore {
             result = result.copy(defaultStartPage = SettingsDefaults.defaultStartPage)
         }
 
-        // 更新速度：旧版本存的是"暂停"，档位重排成 高/常规/低/已暂停 后要认这一种写法，
-        // 否则老用户的设置会被判非法、静默回落到"常规"。迁移一次就够，之后按新文案校验。
-        if (result.updateSpeed == "暂停") {
-            result = result.copy(updateSpeed = "已暂停")
-        }
-
+        // 更新速度：旧版中文值已在 migrateLegacySettings 里迁移成英文 code。
+        // 这里只校验当前 code 白名单，非法值回落默认。
         if (result.updateSpeed !in SettingsCatalog.UPDATE_SPEEDS) {
             result = result.copy(updateSpeed = SettingsDefaults.updateSpeed)
         }
@@ -607,7 +666,8 @@ object SettingsStore {
      * 说明：
      * - 正常流程结束会删掉 .bak，只有进程在中途被杀时才会残留，可以用来手工恢复；
      * - rename 在部分文件系统上可能失败（目标已存在 / 被占用），此时退化为复制覆盖；
-     * - TODO(预留): 接入真实数据后如果配置变大，可考虑改成 mmap + 校验和。
+     * - 配置当前只有几 KB，直接整文件覆写即可；若将来条目量增长到写盘明显变慢，
+     *   再考虑改成 mmap + 校验和。
      */
     private fun write(context: Context, values: SettingsValues): Boolean {
         val target = filePath(context)
@@ -677,6 +737,13 @@ object CredentialStore : ICredentialStoreApi {
     /** 存档文件路径。 */
     fun filePath(context: Context): File = File(File(context.filesDir, CONFIG_DIR), FILE_NAME)
 
+    /** 旧版 credential.json 里的中文身份 -> 当前英文 code；只用于读旧文件。 */
+    private fun migrateLegacyIdentity(value: String): String = when (value) {
+        "普通权限" -> SettingsCatalog.CREDENTIAL_NORMAL
+        "Shell(adb)" -> SettingsCatalog.CREDENTIAL_SHELL
+        else -> value
+    }
+
     /**
      * 读存档。
      *
@@ -702,16 +769,26 @@ object CredentialStore : ICredentialStoreApi {
             return CredentialRecord()
         }
 
-        val identity = json.optString(KEY_IDENTITY, SettingsCatalog.CREDENTIAL_NORMAL)
+        val identity = migrateLegacyIdentity(
+            json.optString(KEY_IDENTITY, SettingsCatalog.CREDENTIAL_NORMAL)
+        )
             .takeIf { it in SettingsCatalog.CREDENTIAL_IDENTITIES }
             ?: SettingsCatalog.CREDENTIAL_NORMAL
 
-        return CredentialRecord(
+        val record = CredentialRecord(
             identity = identity,
             shizukuGranted = json.optBoolean(KEY_SHIZUKU_GRANTED, false),
             rootGranted = json.optBoolean(KEY_ROOT_GRANTED, false),
             shizukuRoot = json.optBoolean(KEY_SHIZUKU_ROOT, false)
         )
+
+        // 旧文件里的中文身份 / 脏值一旦被归一化，立刻回写英文 code，
+        // 避免磁盘上继续留着只是"读取时看起来正常"的旧值。
+        if (json.optString(KEY_IDENTITY, "") != identity) {
+            save(context, record)
+        }
+
+        return record
     }
 
     /** 写存档：先写 .tmp 再 rename 顶上，进程被杀也不会留下半份文件。 */

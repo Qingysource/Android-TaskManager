@@ -110,8 +110,8 @@ static bool parse_pid_and_start(const char *pid_text, const char *ticks_text,
 /**
  * 处理 typeCode=3：`REQ <seq> 3 0x0 <code> [arg] [arg2] [arg3]`，控制码见头部注释第三节。
  *
- * 回执与执行分开表达：ACCEPTED = 已受理但这一版没真做（KILL 只回执）；
- * OK = 已做完；BAD_ARGUMENT / PROCESS_EXITED = 没做成及原因。
+ * 回执与执行分开表达：ACCEPTED = 已受理但尚未完成（当前控制码不再返回它）；
+ * OK = 已做完（KILL 成功会带 I executed=1）；BAD_ARGUMENT / PROCESS_EXITED / INTERNAL = 没做成及原因。
  */
 static bool handle_control(TmBackend *backend, unsigned long long seq, int type,
                            const char *code_text, const char *argument,

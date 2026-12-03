@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    CPU 通知图标 · 无数值。
+
+    透明背景，只有白色横条。无数值不属于任何档位，
+    只保留最下面一根 25% 透明度的白条作占位，避免通知右侧完全空白；
+    不拿 0% 或第 1 档冒充。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="64dp"
+    android:height="64dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+
+    <path
+        android:fillColor="#40FFFFFF"
+        android:pathData="M12,49H52V55H12Z" />
+</vector>

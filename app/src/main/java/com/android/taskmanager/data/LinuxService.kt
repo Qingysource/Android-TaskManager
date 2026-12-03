@@ -116,13 +116,15 @@ object LinuxField {
      *
      * pid / start_ticks / uid 是 P 行元数据，不进掩码；
      * Android 的发布者 / 包名 / 应用名由 AndroidService 在本机内存里补。
+     * EXE_PATH 是「打开文件位置」的判据：原生进程按它打开真实文件，
+     * app_process / 转译壳再据此换成所属应用的 APK；不采它整项只能置灰。
      * GPU / 隔离即使后端暂时回答 UNSUPPORTED，也要把它们带上，
      * 这样以后后端补实现时页面不需要再改请求。
      */
     const val PROCESS_OVERVIEW_MASK: Long =
         NAME + STATE + CPU_USAGE + RSS +
             ANDROID_PRIORITY + IO_READ_BYTES + IO_WRITE_BYTES +
-            CMDLINE + GPU_USAGE + GPU_ENGINE + ISOLATION
+            EXE_PATH + CMDLINE + GPU_USAGE + GPU_ENGINE + ISOLATION
 
     /** 有效位宽：掩码不能越过这一位（越过就是"另一版协议"，按参数错处理）。 */
     const val BITS = 43
@@ -364,7 +366,8 @@ object LinuxRequestType {
     const val PING = 4
 
     /**
-     * 设备快照：一次抓齐性能页要显示的整机数据（当前只做 CPU 页那一组）。
+     * 设备快照：一次抓齐性能页要显示的整机设备（CPU / 内存 / 磁盘 / 网卡 / GPU，
+     * 按系统实际存在的类型下发，不是固定几台）。
      *
      * 请求 `REQ <seq> 5 0x0`，没有附加参数。应答里**没有 P 行、全是 I 行**，
      * 所以包头 count 记的是 I 行条数（不是 0）—— 收满 count 条 I 行才算一个完整包。
@@ -469,7 +472,7 @@ object LinuxControlCode {
  *
  * @param pid      行首那个 pid（**始终存在**，哪怕请求掩码里没点 PID —— 它是行标识，
  *                 不然"没有 pid 的行"没法归位；这与"PID 列是否显示"是两件事）。
- *                 注意：PID 会被系统复用，将来接真实采集时同一个 pid 可能是另一个进程，
+ *                 注意：PID 会被系统复用，同一个 pid 在两次采集之间可能已经是另一个进程，
  *                 所以协议允许 P 行额外带 `start_ticks`（放在 [fields] 里，不占 43 列中的位）。
  * @param fields   字段键 -> 字段值（已解码；键名同 [DetailColumnId]，也可能含协议扩展键）
  * @param statuses 字段键 -> 字段级状态（[LinuxFieldStatus]）；
@@ -2031,7 +2034,8 @@ class LinuxService : Service(), ILinuxServiceApi {
     /**
      * 取一次进程页专用轻量快照（typeCode=7）。
      *
-     * 请求固定带 [LinuxField.PROCESS_OVERVIEW_MASK]，服务端复用进程采集但只读这六项。
+     * 请求固定带 [LinuxField.PROCESS_OVERVIEW_MASK]，服务端复用进程采集但只读页面
+     * 需要的这些字段（含「打开文件位置」用的可执行路径）。
      * 不带范围参数：进程页要全机进程，前台/后台/Android/Linux 的分类在 UIService 做。
      */
     fun processOverview(timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS): LinuxPacket? {

@@ -142,8 +142,8 @@ data class PerformanceSnapshot(
     /**
      * 内存页要用的那一组字段（一次设备快照里的 MEMORY 设备块）。
      *
-     * 目前没有数据源，[from] 不填它，恒为 null —— 页面按"读不到"渲染（破折号），
-     * 不拿 0 冒充。接入时只改 [from] 的取值，页面侧不用动。
+     * 数据来自设备快照里的 MEMORY 块，由 [buildMemorySnapshot] 填充；老后端没有该设备时
+     * 为 null —— 页面按"读不到"渲染（破折号），不拿 0 冒充。
      */
     val memory: MemorySnapshot? = null,
 
@@ -799,8 +799,8 @@ data class CpuUsagePoint(
  * **不要用 0 顶替 null** —— "这一项是 0" 与 "这一项没读到" 是两件不同的事，
  * 前者能参与计算，后者不能。
  *
- * 现在还没有数据源：`PerformanceSnapshot.from()` 不解这一块，页面拿到 null 就按空帧渲染。
- * 接入时只往 from() 里填字段，页面与文案函数都不用改。
+ * 数据由 `PerformanceSnapshot.from()` 解析设备快照的 MEMORY 块（buildMemorySnapshot），
+ * 老后端没有该设备时页面拿到 null，按空帧渲染。
  *
  * 单位一律用字节存：网络协议、/proc、SMBIOS 出来的都是字节或 KB，
  * 换算成 GB / MB 是显示层的事（按量级自动选单位，见 [memorySizeText]）。
@@ -1114,7 +1114,8 @@ data class MemorySnapshot(
      * 分条图四段的比例，按「使用中 → 已修改 → 备用 → 可用」的顺序。
      *
      * 缺失的段用默认值补齐，最后归一成合计 1.0（画布的宽度就是总容量）。
-     * 数据源还没接，所以现在四段全是默认值 —— 图形能先照设计画出来。
+     * 正常情况下四段都有真实值（由 MEMORY 的字节数换算）；只有某段缺值时才用默认比例兜底，
+     * 避免图塌成 0。
      */
     fun breakdownParts(): List<Float> {
 
@@ -1134,7 +1135,7 @@ data class MemorySnapshot(
 
     companion object {
 
-        /** 还没有数据源时的默认四段比例（只为把图画出来看版式，合计 1）。 */
+        /** 某一段缺值时的兜底比例（只为避免图塌成 0，合计 1）。 */
         private const val DEFAULT_USED_PART = 0.45f
 
         private const val DEFAULT_MODIFIED_PART = 0.05f
@@ -1154,12 +1155,12 @@ data class MemorySnapshot(
  * 一台磁盘设备（一次设备快照里的一条磁盘记录）。
  *
  * 字段按"底层能拿到什么就给什么"排：全部可空 —— 没有数据就是 null，页面写破折号，
- * 不拿 0 冒充（0% 与 读不到 是两件事）。将来 Linux 侧接上后，只需按 id 填这张表，
- * 页面与管理器都不用改。
+ * 不拿 0 冒充（0% 与 读不到 是两件事）。数据由 `from()` 解析设备快照的 DISK 块填入，
+ * 页面与管理器不用再改。
  *
  * @param id            底层给的设备索引（disk0 / disk1）：只是本帧数据的查找键，
  *                      跟着排序后的枚举位置走；认"是哪一块盘"要看 node（块名）
- * @param name          设备名（型号串），显示在页面右上角；未实现前保持 null -> 破折号
+ * @param name          设备名（厂商 + 型号串），由底层从 sysfs 采集；读不到才为 null
  * @param mediaType     介质类型：HDD / SSD / UFS（底层字段一）
  * @param busType       总线类型：SCSI / NVMe / USB（底层字段二），与介质合成"SSD (NVMe)"
  * @param capacityBytes 容量

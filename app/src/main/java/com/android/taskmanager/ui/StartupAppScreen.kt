@@ -7,8 +7,8 @@
  *     可见列写入 files/config/Startup.json（规则同应用历史记录页）。
  * 操作：选中行后用图标启用 / 禁用该包的启动接收器（走 root / Shizuku 的 pm 通道）；
  *     「属性」不再弹页内对话框，而是打开系统设置里该包的应用管理页。
- *     主界面的三个图标由 MainActivity 画在搜索框右边；浮窗没有那条标题栏，
- *     由页面顶部补一份同样的图标。
+ *     主界面横竖屏的三个图标仍由 MainActivity 画在标题栏搜索框右边；
+ *     浮窗没有那条标题栏，由浮窗宿主的通用 PageActionBar 提供。
  *
  * 说明：Android 没有系统级启动耗时统计，所以「启动影响」「启动时的磁盘 I/O」
  * 「启动时的 CPU」只显示「未计量 / 无」，不伪造高 / 中 / 低或 0。
@@ -138,19 +138,12 @@ private enum class StartupColumn(
 }
 
 @Composable
-fun StartupAppScreen(
-    /**
-     * 浮窗没有 MainActivity 的标题行，拿不到宿主画的三个图标；
-     * 只有浮窗传入 true，在页面顶部补一份同样的图标工具条。
-     */
-    showToolbar: Boolean = false
-) {
+fun StartupAppScreen() {
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val startupManager = remember { PageManagers.startup() }
-    val toolbarState by startupManager.toolbar.collectAsState()
     val enabledOverrides by startupManager.enabledOverrides.collectAsState()
 
     // 首帧先画缓存，再走原来的取数流程；转屏 / 浮窗回来不会先空表。
@@ -350,12 +343,13 @@ fun StartupAppScreen(
         }
     }
 
-    LaunchedEffect(selectedRow, actionBusy) {
+    LaunchedEffect(selectedRow, actionBusy, table?.bootUptimeMs) {
         startupManager.publish(
             StartupAppToolbarState(
                 hasSelection = selectedRow != null,
                 selectedEnabled = selectedRow?.enabled == true,
-                busy = actionBusy
+                busy = actionBusy,
+                bootUptimeMs = table?.bootUptimeMs
             )
         )
     }
@@ -405,50 +399,6 @@ fun StartupAppScreen(
         ) {
 
         Column(Modifier.fillMaxSize()) {
-
-            // 主界面由 MainActivity 把三个图标画在搜索框右边；浮窗没有那一条，
-            // 才在这里补工具条，避免浮窗里的启动应用页失去启用 / 禁用入口。
-            if (showToolbar) {
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-
-                    StartupAppToolbarIcons(
-                        state = toolbarState,
-                        onAction = startupManager::requestAction
-                    )
-
-                    Spacer(Modifier.weight(1f))
-
-                    table?.let { snapshot ->
-                        Text(
-                            text = AppStrings.s(
-                                R.string.startup_uptime,
-                                formatBootUptime(snapshot.bootUptimeMs)
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                    }
-
-                    Spacer(Modifier.width(4.dp))
-
-                    // 浮窗顶部这一条也要有右上角菜单，和宿主页名行同一套。
-                    StartupOverflowMenu(
-                        hasSelection = selectedRow != null,
-
-                        onSearchOnline = {
-                            selectedRow?.let { searchSelectedOnline(it) }
-                        }
-                    )
-                }
-            }
 
             when {
 
@@ -1240,7 +1190,7 @@ private fun sortStartupRows(
     }
 }
 
-private fun formatBootUptime(ms: Long): String {
+internal fun formatBootUptime(ms: Long): String {
 
     val totalSeconds = ms / 1000
     val hours = totalSeconds / 3600

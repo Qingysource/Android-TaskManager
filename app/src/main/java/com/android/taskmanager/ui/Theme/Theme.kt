@@ -7,11 +7,11 @@
  * 只做"选颜色"，不做业务：谁想改配色，改这里；页面只管用 MaterialTheme.colorScheme。
  *
  * 三条规则（按优先级从高到低）：
- * 1. 设置 = AppStrings.s(R.string.theme_system) → 跟随系统的深 / 浅色（isSystemInDarkTheme），
+ * 1. 设置 = `system` → 跟随系统的深 / 浅色（isSystemInDarkTheme），
  *    并默认使用系统的动态取色（Monet）；系统不支持动态取色时，静默回落到项目默认色板，
  *    **不给任何提示**（用户没要求被告知，弹提示只会干扰）。
- * 2. 设置 = AppStrings.s(R.string.theme_light) / AppStrings.s(R.string.theme_dark) → 强制该模式，但动态取色策略不变（仍然是"能用就用"）。
- * 3. 设置值非法（配置文件被手改坏）→ 当成AppStrings.s(R.string.theme_system)，不让一个脏值把界面搞成空白。
+ * 2. 设置 = `light` / `dark` → 强制该模式，但动态取色策略不变（仍然是"能用就用"）。
+ * 3. 设置值非法（配置文件被手改坏）→ 当成 `system`，不让一个脏值把界面搞成空白。
  *
  * 为什么主题状态放在一个进程级可变状态里，而不是塞进 Activity：
  * - 主界面（MainActivity）和浮窗（UIService 里的 ComposeView）是同一进程里的两处界面，
@@ -168,7 +168,8 @@ internal fun TaskManagerTheme(
 private fun SyncSystemBarAppearance(darkTheme: Boolean) {
     val view = LocalView.current
 
-    // Android Studio 的预览没有真实窗口，跳过
+    // 编辑态 / 预览态没有真实窗口，跳过（预览代码与依赖已移除，
+    // isInEditMode 仍覆盖布局编辑器与设计期渲染）
     if (view.isInEditMode) {
         return
     }

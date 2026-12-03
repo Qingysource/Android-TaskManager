@@ -96,7 +96,7 @@ interface ISettingsApi {
  * 谁实现：UIService（收到页面变更后落盘、并同步给其他使用该设置的页面）。
  *
  * 约定：设置页的 updateXxx() 统一调用本接口，不要绕过它直接改存储。
- * 状态：已声明、已由 UIService 提供占位实现，页面侧尚未接线。
+ * 状态：已由 UIService 实现；设置页的 updateXxx() 已统一接到 onSettingChanged。
  */
 interface ISettingsChangeSink {
 
@@ -129,7 +129,8 @@ data class UserNotificationTestResult(
  *
  * 谁在调用：设置页（反馈上报）、进程页 / 性能页（刷新调度）、全局设置生效逻辑。
  *
- * 状态：接口已定；实现为占位（TODO），调用方可以先接线。
+ * 状态：主体已由 UIService 实现（轮询、页面切换、设置生效等）；
+ * submitFeedback() 仍是占位，固定返回 false，尚未接入真实上报通道。
  */
 interface IUIServiceApi {
 
@@ -825,37 +826,38 @@ interface IUserCredentialApi {
  */
 object SettingsCatalog {
 
-    /** 应用主题的可选值（内部标识，显示走 [optionLabel]）。 */
-    const val THEME_SYSTEM: String = "使用系统设置"
-    const val THEME_LIGHT: String = "浅色"
-    const val THEME_DARK: String = "深色"
+    /** 应用主题的可选值（内部持久化标识，显示走 [optionLabel]）。 */
+    const val THEME_SYSTEM: String = "system"
+    const val THEME_LIGHT: String = "light"
+    const val THEME_DARK: String = "dark"
 
     val THEMES: List<String> = listOf(THEME_SYSTEM, THEME_LIGHT, THEME_DARK)
 
     /**
      * 默认起始页的可选值（顺序与 MainActivity 的 TaskPage 声明顺序一致）。
      *
-     * 刻意不含"调试"和"设置"：这两页是"看一眼就走"的辅助页，
+     * 刻意不含 debug / settings：这两页是"看一眼就走"的辅助页，
      * 拿来当启动首屏没有意义，还会让人以为应用一打开就坏了。
      * 这份列表同时是**存储校验白名单**（SettingsStore.allowedValues 引用它），
-     * 所以手改 config 把起始页写成这两页也会被判为非法：回落"进程"，并整份回写纠正。
+     * 所以手改 config 把起始页写成这两页也会被判为非法：回落 processes，并整份回写纠正。
      */
     /**
      * 页面名的内部标识。
      *
-     * 这些中文串**不是界面文案**，是持久化标识（settings.json 里的起始页、last_page 便条、
-     * UIService 的搜索词表都以它们为 key）。所以它们终生不改，界面显示一律走 [optionLabel]，
-     * 否则切一次语言，存储里的旧值就和界面上的新文案对不上，起始页、回原位、搜索状态全部错位。
+     * 这些英文串**不是界面文案**，是持久化标识（settings.json 里的起始页、last_page 便条、
+     * UIService 的搜索词表都以它们为 key）。值必须与 [PageSearchKeys] 保持一致；
+     * 界面显示一律走 [optionLabel]，否则切一次语言，存储里的旧值就和界面上的新文案对不上，
+     * 起始页、回原位、搜索状态全部错位。
      */
-    const val PAGE_PROCESSES: String = "进程"
-    const val PAGE_PERFORMANCE: String = "性能"
-    const val PAGE_APP_HISTORY: String = "应用历史记录"
-    const val PAGE_STARTUP: String = "启动应用"
-    const val PAGE_USERS: String = "用户"
-    const val PAGE_DETAILS: String = "详细信息"
-    const val PAGE_SERVICES: String = "服务"
-    const val PAGE_DEBUG: String = "调试"
-    const val PAGE_SETTINGS: String = "设置"
+    const val PAGE_PROCESSES: String = "processes"
+    const val PAGE_PERFORMANCE: String = "performance"
+    const val PAGE_APP_HISTORY: String = "app_history"
+    const val PAGE_STARTUP: String = "startup_apps"
+    const val PAGE_USERS: String = "users"
+    const val PAGE_DETAILS: String = "details"
+    const val PAGE_SERVICES: String = "services"
+    const val PAGE_DEBUG: String = "debug"
+    const val PAGE_SETTINGS: String = "settings"
 
     val START_PAGES: List<String> = listOf(
         PAGE_PROCESSES, PAGE_PERFORMANCE, PAGE_APP_HISTORY, PAGE_STARTUP,
@@ -865,38 +867,38 @@ object SettingsCatalog {
     /**
      * 实时更新速度的可选值（顺序就是设置页下拉里的顺序）。
      *
-     * 四档对应 UIService.pollIntervalMs：高 0.5s / 常规 1s / 低 4s / 已暂停（0，不自动刷新）。
-     * 页面只认这份文案，不认毫秒——毫秒只在 UIService 里翻译一次。
+     * 四档对应 UIService.pollIntervalMs：high 0.5s / normal 1s / low 4s / paused（0，不自动刷新）。
+     * 页面只认这份内部 code，不认毫秒——毫秒只在 UIService 里翻译一次。
      */
-    const val SPEED_HIGH: String = "高"
-    const val SPEED_NORMAL: String = "常规"
-    const val SPEED_LOW: String = "低"
-    const val SPEED_PAUSED: String = "已暂停"
+    const val SPEED_HIGH: String = "high"
+    const val SPEED_NORMAL: String = "normal"
+    const val SPEED_LOW: String = "low"
+    const val SPEED_PAUSED: String = "paused"
 
     val UPDATE_SPEEDS: List<String> = listOf(SPEED_HIGH, SPEED_NORMAL, SPEED_LOW, SPEED_PAUSED)
 
     /**
      * 利用率精确度的可选值（顺序就是设置页下拉里的顺序）。
      *
-     * 默认 / 一位 / 两位 —— 对应显示时保留 0 / 1 / 2 位小数。
+     * default / one_decimal / two_decimals —— 对应显示时保留 0 / 1 / 2 位小数。
      * 底层数据本来就有 0.01% 的精度（ELF 侧按两位小数上报），这里只决定显示几位：
      * 默认不保留小数是给"扫一眼看个大概"用的，两位是给"盯着某一行看"用的。
      */
-    const val PRECISION_DEFAULT: String = "默认"
-    const val PRECISION_ONE: String = "一位"
-    const val PRECISION_TWO: String = "两位"
+    const val PRECISION_DEFAULT: String = "default"
+    const val PRECISION_ONE: String = "one_decimal"
+    const val PRECISION_TWO: String = "two_decimals"
 
     val CPU_USAGE_PRECISIONS: List<String> = listOf(PRECISION_DEFAULT, PRECISION_ONE, PRECISION_TWO)
 
     /**
-     * 精度文案 -> 显示的小数位数（0 / 1 / 2）。
+     * 精度 code -> 显示的小数位数（0 / 1 / 2）。
      *
      * 认不出的值按 0 处理：显示层宁可少画几位，也不要因为一个坏值把整行撑爆。
      * 设置页下拉、存储校验、显示格式化三处共用这一份换算。
      */
     fun cpuUsageDecimals(precision: String): Int = when (precision) {
-        "一位" -> 1
-        "两位" -> 2
+        PRECISION_ONE -> 1
+        PRECISION_TWO -> 2
         else -> 0
     }
 
@@ -916,10 +918,10 @@ object SettingsCatalog {
     )
 
     /** 普通权限：只用应用自身权限，不需要任何提权（恒可用）。 */
-    const val CREDENTIAL_NORMAL: String = "普通权限"
+    const val CREDENTIAL_NORMAL: String = "normal"
 
     /** Shell 身份：需要 Shizuku 已授权（服务以 adb / shell 身份运行）。 */
-    const val CREDENTIAL_SHELL: String = "Shell(adb)"
+    const val CREDENTIAL_SHELL: String = "shell"
 
     /** Root 身份：需要设备具备 Root（或 Shizuku 服务以 root 身份运行）。 */
     const val CREDENTIAL_ROOT: String = "root"
@@ -1016,8 +1018,9 @@ interface IPageSearchApi {
     /**
      * 这一页要不要显示搜索框。
      *
-     * 只有真正实现了列表过滤的页返回 true（应用历史 / 启动应用 / 用户 / 详细信息）；
-     * 性能页是曲线，进程/服务页还没有列表，设置页与调试页没有可搜的进程数据。
+     * 只对真正有行、且页面自己做了过滤的列表开放：
+     * 应用历史 / 启动应用 / 用户 / 详细信息 / 服务 / 进程。性能页是曲线，
+     * 设置页与调试页没有可搜的进程数据，都不显示搜索框。
      */
     fun pageSupportsSearch(page: String): Boolean
 
@@ -1126,17 +1129,26 @@ interface IPageDataApi {
     fun refreshProcessOverviewNow(): Boolean
 
     /**
-     * 按包结束整个 Android 应用（ActivityManager 的 force-stop，不是 kill 单进程）。
+     * 按包关闭整个 Android 应用。
      *
-     * 权限规则：
-     * - Shell(adb) / Root 身份通常可以执行；
-     * - 应用自身 UID、无提权通道时会被系统拒绝，返回 [ProcessActionResult.ok] = false，
-     *   reason 为「拒绝访问。」；页面必须如实显示，不能改成成功。
+     * 执行顺序固定：
+     * 1. `am force-stop`（结果忽略）；
+     * 2. `am kill` 同一个包（结果忽略）；
+     * 3. 对页面传下来的同包进程逐个走 Linux 后端 `kill(SIGKILL)`。
+     *
+     * 成败只看第 3 步：全部进程返回「已杀」或「进程已不存在」才算成功；
+     * 任意一个进程拒绝访问 / 无法执行，都返回失败，页面照实弹
+     * 「无法完成该操作。拒绝访问。」，不能把部分关闭说成整包已关闭。
      *
      * @param packageName 目标包名（非空）
-     * @param userId Android 用户 id（由目标进程 uid 推导，工作资料 / 多用户不能写死 0）
+     * @param userId Android 用户 id（工作资料 / 多用户不能写死 0）
+     * @param processes 页面当前已知的同包进程（pid + startTicks）
      */
-    fun forceStopPackage(packageName: String, userId: Int): ProcessActionResult
+    fun closePackageProcesses(
+        packageName: String,
+        userId: Int,
+        processes: List<ProcessKillTarget>
+    ): ProcessActionResult
 
     /**
      * 填入一行进程（一行 = 一个进程）。
@@ -1232,9 +1244,15 @@ interface IPageDataApi {
      * @param pid        目标进程号（[ProcessRow.pid]，不是表格里的显示文字）
      * @param startTicks 选中行的启动时刻（[ProcessRow.startTicks]；0 是合法值，
      *                   -1 表示没有这个信息，此时不能结束进程）
+     * @param treatExitedAsSuccess true = 进程已经不存在时算成功（进程页的 am kill
+     *                   兜底语义）；false = 仍按「进程已不存在」失败处理
      * @return 结果；失败时 reason 已经是给用户看的文案，页面直接放进对话框
      */
-    fun killDetailProcess(pid: Int, startTicks: Long): ProcessActionResult
+    fun killDetailProcess(
+        pid: Int,
+        startTicks: Long,
+        treatExitedAsSuccess: Boolean = false
+    ): ProcessActionResult
 
     /**
      * 结束一整棵进程树（子孙自下而上先杀，最后杀目标本身）。
@@ -1445,8 +1463,8 @@ interface IPageDataApi {
     /**
      * 长按了某一行（或某一格）：把"用户长按的是哪个进程"报给 UIService。
      *
-     * 页面自己弹测试对话框没问题，但**必须**先调本方法：
-     * 将来真正的"进程操作菜单"要由 UIService 统一发起，页面不该自己攒一份选中状态。
+     * 页面负责弹操作菜单，但**必须**先调本方法：
+     * 菜单里的结束进程 / 查看属性 / 打开位置都从这里取 pid + startTicks，页面不该自己攒一份。
      */
     fun onDetailRowLongPressed(pid: Int, startTicks: Long = -1L)
 }
@@ -1566,6 +1584,16 @@ data class ProcessActionResult(
     val ok: Boolean,
     val reason: String = "",
     val status: Int = 0
+)
+
+/**
+ * 包级关闭时由页面传下来的一个已知进程。
+ *
+ * [pid] 与 [startTicks] 必须成对使用：只按 PID 杀会在 PID 复用后误杀别的进程。
+ */
+data class ProcessKillTarget(
+    val pid: Int,
+    val startTicks: Long
 )
 
 /**

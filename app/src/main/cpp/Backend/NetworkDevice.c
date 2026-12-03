@@ -626,7 +626,8 @@ static bool net_is_mediatek_cellular(const char *iface)
  *   OTHER     : 其余 —— tun / vpn / docker0 / veth / dummy 这类虚拟接口
  *
  * 注意 OTHER 不等于"虚拟"：判断虚拟要看 device 链接，这里只负责分型，
- * "要不要显示"由上层决定（现在只显示 WIFI）。
+ * "要不要显示"由上层决定：按角色（WLAN / 手机网络 / 以太网）和是否真的有地址过滤，
+ * 见 PerformanceManager.isRegisteredNetwork()。
  */
 static const char *net_role_of(const char *iface_path, const char *iface)
 {

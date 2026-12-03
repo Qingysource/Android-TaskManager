@@ -1,19 +1,17 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 12+ 的云备份 / 设备迁移规则：当前不做 include / exclude，
+    沿用系统默认（可备份的应用数据整体走云备份）。
+    项目配置在 filesDir/config/；凭据文件 credential.json 含提权令牌，
+    若要排除，在 <cloud-backup> 里加对应的 <exclude> 规则，并同步 backup_rules.xml。
+    设备迁移仍保持关闭（下面 <device-transfer> 整段未启用）。
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
     </cloud-backup>
     <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="file" path="config/settings.json" />
     </device-transfer>
     -->
 </data-extraction-rules>

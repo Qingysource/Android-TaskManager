@@ -400,7 +400,7 @@ class PerformanceManager internal constructor(appContext: Context) {
      * 类型名回答"这是什么设备"，适配器名回答"具体是哪一块"。
      *
      * 无线局域网按地区取舍（中国 WLAN、其它 Wi-Fi，见 [networkDisplayName]）；
-     * 手机网络与以太网没有地区差异，写死中文。ETHERNET 与 OTHER 都算以太网，
+     * 手机网络与以太网没有地区差异，走 AppStrings 资源（中英文同名、不随 WLAN/Wi-Fi 的地区口径变化）。
      * 所以 USB 网卡、扩展坞网口、底层分不出型号的接口会共用「以太网」这个名字；
      * 其中 tun0…tunN 的隧道接口单独标成「以太网（VPN）」（见 [NetworkSnapshot.isVpnTunnel]），
      * 其余以太网设备仍是「以太网」。
@@ -413,7 +413,7 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         network?.isWired() == true -> AppStrings.s(R.string.perf_type_ethernet)
 
-        // P2P / SoftAP 都属于 WLAN Direct 类型，UI 复用 WLAN 页
+        // P2P / SoftAP 都属于 WLAN Direct 类型，UI 复用同一套网卡页布局
         network?.isWlanDirect() == true -> AppStrings.s(R.string.perf_type_wlan_direct)
 
         // 无线与"底层没给角色"（老后端 / 调试注入）都落到这里

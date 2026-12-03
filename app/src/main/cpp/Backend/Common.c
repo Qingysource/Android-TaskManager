@@ -1,9 +1,9 @@
 /* ============================================================
  * Common.c — 公共工具：文本/路径读写、数字解析、大小写与比较辅助。
- * ============================================================ */
-
-#include "Header.h"
-
+ * ============================================================ */
+
+#include "Header.h"
+
 /**
  * 裁掉首尾空白（空格、\t、\r、\n），原地修改并返回有效起点。
  *
@@ -31,8 +31,8 @@ char *trim_text(char *text)
     *end = '\0';
 
     return begin;
-}
-
+}
+
 /** 目录名是不是纯数字（只认它，/proc/net、/proc/sys 这些都不是进程）。 */
 bool is_pure_digits(const char *text)
 {
@@ -48,8 +48,8 @@ bool is_pure_digits(const char *text)
     }
 
     return true;
-}
-
+}
+
 /**
  * 读一个文本文件。返回读到的字节数；-1 = 打不开（不存在或权限不足）。
  *
@@ -86,8 +86,8 @@ int read_text_file(const char *path, char *buffer, int capacity)
     fclose(file);
 
     return total;
-}
-
+}
+
 /** 读符号链接的目标（/proc/<pid>/exe 这类）。返回长度；-1 = 读不到。 */
 int read_link_text(const char *path, char *buffer, int capacity)
 {
@@ -106,8 +106,8 @@ int read_link_text(const char *path, char *buffer, int capacity)
     buffer[got] = '\0';
 
     return (int) got;
-}
-
+}
+
 /** 目录里的条目数（fd 数用）；-1 = 打不开。 */
 int count_directory_entries(const char *path)
 {
@@ -132,8 +132,8 @@ int count_directory_entries(const char *path)
     closedir(dir);
 
     return count;
-}
-
+}
+
 // ============================================================
 // 设备快照（typeCode=5）
 //
@@ -142,8 +142,9 @@ int count_directory_entries(const char *path)
 //
 // 包结构：没有 P 行，全是 I 行，所以包头 count = I 行条数（见头部注释第三节）。
 //
-// 两格留给 ELF 这一侧补：cpu_name（处理器商品名，要人看得懂，不要内核里的内部型号）
-// 与 virtualization（虚拟化方案）。现在回 UNSUPPORTED，客户端按没值处理。
+// cpu_name（处理器商品名）与 virtualization（虚拟化方案）先由本端内部探测给出：
+// 商品名查 /proc、设备树与 CPUNAME.txt，虚拟化看 /dev 节点。
+// query_*_external 只是外部覆盖钩子，外部返回 OK 才替换内部值；两边都没有才回 UNSUPPORTED。
 //
 // 采集全是只读文件：提权身份能读得更全；cpufreq / cache 节点在部分机型上对应用身份不可读，
 // 那就回 !UNSUPPORTED，不拿 0 顶替。
@@ -159,8 +160,8 @@ long long monotonic_ms(void)
     }
 
     return (long long) now.tv_sec * 1000LL + (long long) now.tv_nsec / 1000000LL;
-}
-
+}
+
 /** 读一个只放数字的文件（kHz / 秒 / 个数）。false = 打不开，或开头不是数字。 */
 bool read_first_number(const char *path, double *out)
 {
@@ -180,8 +181,8 @@ bool read_first_number(const char *path, double *out)
     *out = value;
 
     return true;
-}
-
+}
+
 // ============================================================
 // 采集：按设备填字段
 // ============================================================
@@ -224,8 +225,8 @@ bool value_after_colon(const char *line, char *out, int capacity)
     }
 
     return length > 0;
-}
-
+}
+
 
 /**
  * ASCII 小写。
@@ -238,8 +239,8 @@ static char ascii_lower(char c)
     }
 
     return c;
-}
-
+}
+
 /** ASCII 大写，规则同上。 */
 char ascii_upper(char c)
 {
@@ -248,8 +249,8 @@ char ascii_upper(char c)
     }
 
     return c;
-}
-
+}
+
 
 /**
  * 一个十六进制字符转数值（大小写都认）。
@@ -271,8 +272,8 @@ static int ascii_hex_digit(char c)
     }
 
     return -1;
-}
-
+}
+
 /** 两个字符串忽略大小写是否相等；任一为 NULL 都不相等。 */
 bool text_equal_ignore_case(const char *left, const char *right)
 {
@@ -291,8 +292,8 @@ bool text_equal_ignore_case(const char *left, const char *right)
     }
 
     return *left == *right;
-}
-
+}
+
 /**
  * text 是否以 prefix 开头（忽略大小写），prefix 的有效长度是 prefix_length。
  */
@@ -310,8 +311,8 @@ bool text_prefix_ignore_case(const char *text, const char *prefix, size_t prefix
     }
 
     return true;
-}
-
+}
+
 /**
  * 把请求里的一项取值解码出来。
  *
@@ -351,4 +352,4 @@ void decode_request_value(const char *input, char *out, size_t capacity)
     }
 
     out[used] = '\0';
-}
+}

@@ -14,7 +14,7 @@
  * 交互（按需求逐条对应）：
  * - 点任意一格：选中它所在的那一整行（也就是那个进程），并上报 selectDetailRow(pid, startTicks, name)；
  *   为了"点下去立刻有反应"，本页带一份 pendingSelectedIdentity 乐观高亮，下一轮快照到了以服务值为准；
- * - 长按任意一格：弹出测试对话框，并把 PID 通过 onDetailRowLongPressed(pid) 报给 UIService；
+ * - 长按任意一格：选中该行并打开进程操作菜单，同时把 pid + startTicks 报给 UIService；
  * - 点表头任意一格：上报 sortDetailTableBy(该列)，下一次刷新时整表按该统计值由高到低重排；
  * - 长按表头任意位置：打开「选择列」对话框（43 个复选框 + 确定）；
  * - 表可能很宽很高：本页关闭了 PageShell 的整页纵向滚动，横向用共享 scrollState，
@@ -33,15 +33,14 @@
  *
  * 最前面那一列是"进程图标列"（[DETAIL_ICON_COLUMN_WIDTH]）：
  * - 它不属于列定义、不出现在「选择列」里、不参与排序，固定在所有列的最左边；
- * - 表头对应那一格留空，数据行的格子画一个定尺空槽，等图标来源接进来再往里画。
+ * - 表头对应那一格留空，数据行按包名从 ProcessIconCache 取真实应用图标；
+ *   取不到（无包名 / 无权限）时画一个定尺空槽，不撑高行。
  *
- * 预留实现接口（将来接真数据时要动的地方）：
- * - 数据源接入后不需要改本页：UIService 的 refreshDetailRows() 调 replaceProcessRows() 即可，
- *   本页照样按 refreshIntervalMs 拿快照；
- * - 需要"列显示开关 UI"（勾选框 / 列设置面板）时，调 IPageDataApi.setDetailVisibleColumns(整份集合)，
- *   不需要在本页维护任何列清单（列定义在 UIService，运行时不扩表）；
- * - 需要"右键菜单 / 结束进程 / 打开属性"时，从 onDetailRowLongPressed(pid) 之后由
- *   UIService 统一发起，本页不要自己攒第二份选中状态。
+ * 页面与数据层的分工：
+ * - 行数据由 UIService 的 refreshActivePage() 采到 Linux 快照后
+ *   replaceProcessRows(linuxSnapshotToRows(packet)) 填入，本页只按 refreshIntervalMs 读快照；
+ * - 「选择列」调用 IPageDataApi.setDetailVisibleColumns(整份集合)，本页不维护列清单；
+ * - 菜单动作由页面弹 UI，但状态与操作目标都从 UIService 的选中记录拿，页面不攒第二份。
  *
  * 说明：文件位于 ui 目录，但包名为 com.android.taskmanager，与 MainActivity 同包。
  */
@@ -2513,7 +2512,8 @@ private fun DetailPropertiesDialog(
                                 )
 
                                 Text(
-                                    text = value?.takeIf { it.isNotBlank() } ?: "—（暂无数据）",
+                                    text = value?.takeIf { it.isNotBlank() }
+                                        ?: AppStrings.s(R.string.details_no_data),
 
                                     modifier = Modifier.weight(0.6f),
 
@@ -3257,7 +3257,7 @@ private fun DetailHeaderRow(
     }
 }
 
-/** 数据一行：一个进程。点任意格 = 选中整行；长按任意格 = 报 pid + startTicks + 弹测试对话框。 */
+/** 数据一行：一个进程。点任意格 = 选中整行；长按任意格 = 选中整行 + 打开进程操作菜单。 */
 @Composable
 private fun DetailDataRow(
     table: DetailTable,

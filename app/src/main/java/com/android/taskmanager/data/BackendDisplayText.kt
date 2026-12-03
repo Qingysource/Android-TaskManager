@@ -168,9 +168,8 @@ object BackendDisplayText {
         // 名字本身没取到（占位符）时不追加说明，否则会变成"—（暂无数据） (僵尸进程)"
         if (raw.startsWith("—")) return raw
 
-        // 已经带了说明（老后端 / 调试行）就不重复追加。两种语言都要认：
-        // 切语言后同一行可能带着上一轮拼好的说明进来。
-        if (raw.contains("僵尸") || raw.contains("zombie", ignoreCase = true)) return raw
+        // 已经带了说明（老后端 / 调试行）就不重复追加。
+        if (raw.contains("zombie", ignoreCase = true)) return raw
 
         return AppStrings.s(R.string.data_zombie_suffix, raw)
     }

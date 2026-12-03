@@ -138,7 +138,8 @@
                                    这里显式写出，避免以后被误改）；
             - foregroundServiceType="specialUse"：targetSdk 34+ 必须声明类型，
                                    Manifest 用 <property> 说明具体用途。
-            （浮窗只是在这条服务之上额外挂了一个窗口，开/关只改通知文案。）
+            - 浮窗只是在这条服务之上额外挂了一个窗口：开/关会建窗、收窗，需要时还会把
+              普通界面拉回来；服务本身与前台通知不受影响。
         -->
         <service
             android:name="com.android.taskmanager.service.UIService"
@@ -152,12 +153,12 @@
 
         </service>
 
-        <!-- Android Framework 数据服务（预留：进程、内存、CPU 等数据源） -->
+        <!-- Android 侧数据服务：包归属、使用统计、系统用户等服务入口 -->
         <service
             android:name="com.android.taskmanager.data.AndroidService"
             android:exported="false" />
 
-        <!-- Linux 数据服务（预留：/proc 数据源，需要 Root 或 Shizuku 授权） -->
+        <!-- Linux 侧数据服务：/proc 采集与 ELF 后端，需要 Root 或 Shizuku 授权 -->
         <service
             android:name="com.android.taskmanager.data.LinuxService"
             android:exported="false" />
@@ -190,9 +191,9 @@
         </service>
 
         <!--
-            TODO(预留): 接入真实数据采集后需要补充权限声明，例如：
-            QUERY_ALL_PACKAGES（应用历史、启动项）、PACKAGE_USAGE_STATS（使用统计，需用户特殊授权）、
-            REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 等。当前保持最小权限。
+            权限按当前实际数据源声明：QUERY_ALL_PACKAGES 与 PACKAGE_USAGE_STATS 已在上方
+            权限区；后者仍需用户在系统设置里授予"使用情况访问权限"。
+            新增数据源时再按真实需要补充，不要在这里重复声明。
         -->
     </application>
 

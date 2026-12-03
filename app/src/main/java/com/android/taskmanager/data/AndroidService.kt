@@ -4,11 +4,12 @@
  * ============================================================
  *
  * 定位：Android Framework 侧的数据来源。
- * 通过 ActivityManager / Process 等官方接口采集进程、内存、CPU 等信息，
- * 供进程页、性能页、详细信息页使用。
+ * 通过 ActivityManager / PackageManager / UsageStatsManager / UserManager 等官方接口采集
+ * 进程、包归属、使用统计、启动项、用户、运行服务与应用图标，供对应页面使用。
  *
- * 现状：只提供最小的 UID 读取用于验证服务可用，其余为预留接口；
- * 另加了一个输出缓冲（见 [outputSnapshot]），供调试页"上游服务输出"那一栏读取。
+ * 现状：已提供应用历史、启动项、系统用户、运行中服务、应用图标与 AVF 等系统事实的
+ * 专用数据方法；GetDataFromAndroidF() 只保留为"通道是否打通"的 uid 自检。
+ * 输出缓冲（见 [outputSnapshot]）供调试页"上游服务输出"那一栏读取。
  *
  * 身份模式（[EXTRA_PRIVILEGED_MODE]）：
  * UIService 拿到 Shizuku 授权后会以提权模式重启本服务。本服务本身永远跑在应用进程里，
@@ -23,8 +24,8 @@
  * 身份来源、授权状态、按钮可用性一律由 UIService 决定；调试页只是豁免了"可以随便调接口"，
  * 它看到的也只需要是 uid。
  *
- * 命名约定：本类的数据接口按 Interfaces.kt 的豁免条款保留原名（GetDataFromAndroidF），
- * 不做 I 前缀改造——它是外部服务主动提供数据的口子，接入真实数据时整体替换。
+ * 命名约定：本类的 GetDataFromAndroidF 按 Interfaces.kt 的豁免条款保留原名，不做 I 前缀改造；
+ * 它是通道自检入口，业务数据一律走各自的专用方法，不再往它堆字段。
  */
 package com.android.taskmanager.data
 
@@ -117,6 +118,9 @@ class AndroidService : Service() {
 
         /** `am force-stop` 可能要等 ActivityManager 收尾，给得比普通查询宽。 */
         private const val FORCE_STOP_TIMEOUT_MS = 6_000L
+
+        /** `am kill` 同样要经过 ActivityManager，按 force-stop 的等待上限给。 */
+        private const val AM_KILL_TIMEOUT_MS = 6_000L
 
         /** 强制停止脚本的退出码标记前缀。 */
         private const val FORCE_STOP_RC_PREFIX = "__TM_FORCE_STOP_RC__"
@@ -466,13 +470,15 @@ class AndroidService : Service() {
      * 2. 对不上的（典型是共享 uid 的系统进程：`.qtidataservices` 跑在 uid 10109 上，
      *    和 `com.qualcomm.qti.cne` / `vendor.qti.hardware.cacert.server` / `vendor.qti.iwlan`
      *    共用 uid，进程名不带包名，光凭 /proc 分辨不出）→ 问框架自己的进程记录；
-     * 3. 框架也没记录 / 通道不通 → **uid 兜底**：拿这个 uid 对应的包当归属，
-     *    再按这个包取名和图标（用户要求的备用路径）；
-     * 4. 连 uid 都没有对应的包（隔离进程 / uid 缺失）→ 记为"没有归属"，界面显示暂无数据，不猜。
+     * 3. 框架也没记录 / 通道不通 → **uid 兜底**，但只在"这个 uid 只对应一个包"时成立，
+     *    再按这个包取名和图标（用户要求的备用路径）。共享 uid 不猜：uid 1000 下几十个
+     *    系统包和原生 daemon 混跑，候选第一个只是列表顺序，不是归属证据；
+     * 4. 连唯一包都没有（共享 uid / 隔离进程 / uid 缺失）→ 记为"没有归属"，
+     *    界面显示暂无数据，等进程名或框架记录下一轮补上。
      *
      * 为什么问 dumpsys 而不是一上来就按 uid 拍：`dumpsys activity processes` 每条
      * ProcessRecord 头上写着 pid，紧跟的 `data=/data/user_de/0/<包名>` 是这个进程**自己的**
-     * 数据目录 —— 共享 uid 时它是唯一能落地的归属证据。uid 兜底只在它也给不出答案时用。
+     * 数据目录 —— 共享 uid 时它是唯一能落地的归属证据。uid 兜底只在它是唯一包时才用。
      */
     private fun resolveRoundPackages(
         records: List<ProcessKey>,
@@ -545,10 +551,12 @@ class AndroidService : Service() {
             }
         }
 
-        // ③ uid 兜底：框架也没给出归属（或通道不通）时，按这个 uid 对应的包认归属。
-        //    这是用户明确要求的备用路径——进程名定不出包时，用 uid 查包，再拿这个包的名字和图标。
-        //    代价要写清楚：共享 uid（一个 uid 多个包，如 uid 1000 下的 systemui / settings / screenrecord）
-        //    只能取候选列表的第一个，**不保证准确**，所以它排在进程名 + 框架记录之后。
+        // ③ uid 兜底：只有"这个 uid 唯一对应一个包"时才是证据。
+        //
+        //    共享 uid 不能按 uid 猜包：uid 1000 下同时挂着 systemui / settings /
+        //    screenrecorder 等几十个系统包，原生 daemon 也大量跑在 1000 上；
+        //    取候选列表第一个会把所有进程都挂到 screenrecorder 名下。同 sharedUserId
+        //    的多个包也一样。定不出包时宁可留空，等进程名或框架记录下一轮补上。
         for (record in pending) {
 
             if (resolved[record.pid] != null) continue
@@ -556,6 +564,8 @@ class AndroidService : Service() {
             val uid = record.uid ?: continue
 
             val candidates = index[uid] ?: continue
+
+            if (candidates.size != 1) continue
 
             resolved[record.pid] = candidates.first()
         }
@@ -2452,12 +2462,13 @@ class AndroidService : Service() {
     /**
      * 以当前提权身份强制停止一个 Android 应用包。
      *
-     * 包级结束只走 ActivityManager 的 `am force-stop`：它会同时停掉该包的全部进程、
-     * Service、Activity，并把包标记为 stopped。不要拿单 PID 的 `kill` 冒充包级结束，
-     * 也不要拿 `am kill` 替代 `force-stop` —— 后者只动后台进程，语义不同。
+     * 这是包级关闭的第一步：ActivityManager 的 `am force-stop` 会同时停掉该包的全部
+     * 进程、Service、Activity，并把包标记为 stopped。但部分 ROM 可能返回 0 却实际没停，
+     * 因此 [com.android.taskmanager.service.UIService.closePackageProcesses] 还会补
+     * `am kill`，最后对已知同包进程逐个走 Linux 后端 `kill(SIGKILL)`，以 kill 结果定成败。
      *
      * Shell(adb) 身份通常有 FORCE_STOP_PACKAGES 权限，能成功；应用自身 UID / 无授权时
-     * 会返回 SecurityException。这里不伪造成功，一律把拒绝访问如实交回页面。
+     * 会返回 SecurityException。这里不伪造成功，一律把拒绝访问如实交回调用方。
      */
     fun forceStopPackage(packageName: String, userId: Int): ProcessActionResult {
 
@@ -2505,6 +2516,25 @@ class AndroidService : Service() {
         }
 
         return ProcessActionResult(true)
+    }
+
+    /**
+     * 用 ActivityManager 的 `am kill` 再收一次这个包的后台进程。
+     *
+     * 这是包级关闭的中间兜底步骤：`am kill` 只作用于后台进程，且不同 ROM 可能
+     * 拒绝或静默忽略，所以调用方**不拿它的结果决定成败**，后面还要对已知进程
+     * 逐个走 Linux 后端的 `kill(SIGKILL)`。
+     *
+     * @return true = 脚本跑完（不代表包真的被 ActivityManager 收掉）；false = 参数
+     *         非法 / 提权通道不可用
+     */
+    fun amKillPackage(packageName: String, userId: Int): Boolean {
+
+        if (packageName.isBlank() || userId < 0) return false
+
+        val script = "am kill --user $userId " + shellQuote(packageName) + " 2>&1"
+
+        return runShell(script, AM_KILL_TIMEOUT_MS) != null
     }
 
     /**
@@ -2663,10 +2693,9 @@ class AndroidService : Service() {
     private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     /**
-     * 读取 Android 侧数据（当前仅用于验证服务可用性）。
+     * 通道自检：只回一行身份信息（uid + 提权来源），供调试页确认服务能通。
      *
-     * 预留实现接口：后续用上面类注释列出的方法替换本方法，
-     * 由 UI 层按页面需求分别调用。
+     * 页面要用的数据由类注释里那些专用方法提供，不要往这里堆业务字段。
      */
     fun GetDataFromAndroidF(): String {
 

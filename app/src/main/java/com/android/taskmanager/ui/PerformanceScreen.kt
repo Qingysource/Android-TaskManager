@@ -39,15 +39,16 @@
  * - 点一行 = 右区换成这个硬件；选中行用主色容器着色，未选中用透明底。
  *
  * 宽度策略：宽屏严格 1:4；窄屏（< 520.dp）换成"详情在上、硬件条在下"的竖向结构，
- * 硬件条一行等宽文字块（现在两项），不再显示迷你图和数据小字。
+ * 硬件条按快照里实际有几台设备生成几项（CPU / 内存各一项，磁盘 / 网卡 / GPU 可多台），
+ * 不再显示迷你图和数据小字。
  *
- * 数据现状：CPU 与内存两组都已接真实数据，来源是
- *   ELF 设备快照（typeCode=5）-> LinuxService.deviceSnapshot()
- *   -> UIService 清洗成 PerformanceSnapshot -> 发布给性能页管理器（每帧一次）。
- * 磁盘 / WLAN / GPU 三个入口与它们的占位数据已整体删除，重新设计时再加回（见 [HardwareKind]）。
+ * 数据现状：CPU / 内存 / 磁盘 / 网卡 / GPU 都来自同一份 ELF 设备快照（typeCode=5）
+ *   -> LinuxService.deviceSnapshot() -> UIService 清洗成 PerformanceSnapshot
+ *   -> 发布给性能页管理器（每帧一次）。
+ * 入口数量按快照里的实际设备生成，没有设备的类不画空壳入口；NPU 底层暂无采集，入口固定置灰。
  *
  * 图表窗口那一行的文案由 UIService 按"实时更新速度"换算（高 30 / 常规 60 / 低 240 秒，
- * 已暂停时整段换成 利用率 % (已暂停)）；文案与历史点都由管理器持有，页面只读。
+ * 已暂停时显示暂停文案）；文案与历史点都由管理器持有，页面只读。
  *
  * 说明：文件位于 ui 目录，但包名为 com.android.taskmanager，与 MainActivity 同包。
  */
@@ -198,11 +199,12 @@ private val PERFORMANCE_COMPACT_TAB_WIDTH = 76.dp
 /** 硬件名称占位：CPU 用服务给的处理器商品名，取不到才回落它。 */
 private const val TEST_HARDWARE_NAME = "NAME"
 
-// ==================== WLAN 页的固定文案 ====================
+// ==================== 网卡页的固定文案 ====================
 //
-// WLAN 的入口与页内数值已经跟着快照里的网卡实例走（见 [NetworkSnapshot]）：
-// 明细读不到写"不支持"、速率没有计数写 0 Kbps，都由模型层算好。
-// 这里只留页面自己需要的一份文案：适配器名缺失时的兜底，以及吞吐量图的量程 / 预警线标注。
+// 网卡（WLAN / 手机网络 / 以太网）的入口与页内数值都跟着快照里的网卡实例走
+// （见 [NetworkSnapshot]）：暂时读不到写 "-"，平台没有才写「不支持」；
+// 0 Kbps 是合法值，不能当成缺值。这里只留页面自己需要的一份文案：
+// 适配器名缺失时的兜底，以及吞吐量图的量程 / 预警线标注。
 
 /** 适配器名没有值时的兜底（与模型层"不支持"共用同一份文案）。 */
 private val NETWORK_UNSUPPORTED: String get() = NETWORK_UNSUPPORTED_TEXT
@@ -213,9 +215,10 @@ private const val NETWORK_SCALE_TEXT = "5 Mbps"
 /**
  * 性能页的硬件入口。
  *
- * 现在有 CPU、内存、磁盘、WLAN 四项：CPU / 内存 / 磁盘接通真实数据，
- * WLAN 按快照里的网卡实例出现（有网卡才有入口），明细与速率暂时写 0 或"不支持"，
- * 等底层真的把网卡计数接上来只替换取值 —— 版式与入口逻辑都已按真实设备走。
+ * 现在有 CPU、内存、磁盘、网卡、GPU 五项：
+ * - CPU / 内存 / 磁盘 / GPU 都取自设备快照；
+ * - 网卡按快照里的实例出现（WLAN / 手机网络 / 以太网），收发速率来自
+ *   receive_bytes_per_sec / send_bytes_per_sec，首帧没有基准显示破折号；
  * 本文件里所有按硬件分发的 when 都是穷举写法，漏掉哪一处编译器会直接报出来，
  * 不会悄悄渲染成别人的数据。
  */
@@ -235,8 +238,8 @@ private enum class HardwareKind(val displayName: String) {
 /**
  * 同一类可能装好几台的硬件（"选中哪一台"才有意义）。
  *
- * CPU 与内存是单实例，序号不参与选中比较；磁盘与网卡是多实例，
- * 选中项要带上"第几台"，否则页面上有几台网卡时会永远停在第一台。
+ * CPU 与内存是单实例，序号不参与选中比较；磁盘 / 网卡 / GPU 是多实例，
+ * 选中项要带上"第几台"，否则页面上有多台同类设备时会永远停在第一台。
  */
 private val MULTI_DEVICE_KINDS: Set<HardwareKind> =
     setOf(HardwareKind.DISK, HardwareKind.NETWORK, HardwareKind.GPU)
@@ -244,7 +247,7 @@ private val MULTI_DEVICE_KINDS: Set<HardwareKind> =
 /**
  * 左栏 / 底部条上的一个入口。
  *
- * CPU 与内存是单实例，各占一项；磁盘 / 网卡按这一帧快照里有几台给几项
+ * CPU 与内存是单实例，各占一项；磁盘 / 网卡 / GPU 按这一帧快照里有几台给几项
  * （一台都没有就一项都不给）。名字由管理器统一命名（磁盘 0、磁盘 1 … / WLAN、手机网络 …），
  * 这里只搬运文案，不再自己拼。
  *
@@ -356,8 +359,8 @@ private fun cpuSummaryRows(
 /**
  * 统计区中间块的竖排明细（格式统一为「内容: 数据」，全部小字）。
  *
- * 接口字段与 ELF 侧一一对应：处理器商品名与虚拟化方案由 ELF 提供，
- * 现在前者显示占位、后者显示"不支持"，不会被当成 0。
+ * 接口字段与 ELF 侧一一对应：处理器商品名与虚拟化方案都由 ELF 探测（或外部覆盖）后给出；
+ * 取不到时商品名回落 NAME 占位、虚拟化显示"不支持"，都不会被当成 0。
  *
  * 最后三行（虚拟机 / 虚拟化 / AVF 支持）的取舍全在数据层：
  * 是虚拟机 → 只留"虚拟机: 是"，另外两行让位；
@@ -384,8 +387,8 @@ private fun cpuDetailLines(snapshot: PerformanceSnapshot): List<Pair<String, Str
 /**
  * 图表菜单"复制"到底往剪贴板写什么：按当前硬件分发。
  *
- * CPU 与内存各有一整块文本，两者都是穷举分支。
- * 以后接新设备时在这里加一个分支，菜单与剪贴板调用处都不用动。
+ * 五类硬件各有一个穷举分支：CPU / 内存 / 磁盘 / 网卡 / GPU，新增类型时这里补分支，
+ * 菜单与剪贴板调用处都不用动。
  */
 private fun clipboardTextFor(
     kind: HardwareKind,
@@ -827,7 +830,7 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
         null
     }
 
-    // WLAN 页的数据：当前选中的那块网卡（不是 WLAN 页、或这一帧里没有网卡就是 null，
+    // 网卡页的数据：当前选中的那块网卡（不是网卡页、或这一帧里没有网卡就是 null，
     // 详情区按"不支持" + 0 渲染，与截图那一版一致）
     val selectedNetwork: NetworkSnapshot? =
         if (selected == HardwareKind.NETWORK) networks.getOrNull(selectedDiskIndex) else null
@@ -1975,7 +1978,7 @@ private fun MiniSparkline(
  * 右区：当前硬件的详情。
  *
  * 版面从上到下：
- * 1) 一行：硬件名大字（CPU）在左，硬件名称（现在填占位 NAME）右对齐贴在本区右边缘；
+ * 1) 一行：硬件名大字（CPU）在左，硬件名称（CPU 是商品名，取不到才回落 NAME）右对齐贴在本区右边缘；
  * 2) 图表标签行：左「60 秒内的利用率 %」，右「100%」——右上的 100% 对应图表最上面那条线；
  * 3) 趋势图（weight(1f) 吃掉剩余高度，窗口拉高拉矮自己伸缩）；
  * 4) 图表下面再分三块：左统计块（利用率/速度、进程/线程/文件描述符、正常运行时间）、
@@ -2029,7 +2032,7 @@ private fun HardwareDetail(
 
     val memory = snapshot.memory
 
-    // 当前这块网卡（不是 WLAN 页就是 null，下面各文案方法都会退回"不支持"/0）
+    // 当前这块网卡（不是网卡页就是 null，下面各文案方法都会退回"不支持"/0）
     val network = networkData
 
     // 逻辑处理器口径是 CPU 专属的画法：它的每一格都靠历史点里的逐核数组 (corePercents)，
@@ -2105,14 +2108,14 @@ private fun HardwareDetail(
         (MaterialTheme.typography.bodySmall.lineHeight.toDp() + 3.dp) * extraDetailRows
     }
 
-    // 名称：CPU 用 ELF 给的处理器商品名（由用户侧补实现），取不到才回落占位；
+    // 名称：CPU 用后端探测（/proc、设备树、CPUNAME.txt）得到的商品名，取不到才回落占位；
     // 内存写「容量 规格」（如 16.0 GB LPDDR5），与左边大字同一行、同一字号
     val nameText = when (kind) {
         HardwareKind.CPU -> snapshot.cpuName ?: TEST_HARDWARE_NAME
         HardwareKind.MEMORY -> memory?.nameText() ?: "—"
-        // 设备名由底层给（暂未实现），管理器只管把值搬上来；没值写破折号
+        // 磁盘型号由底层从 sysfs 采集；读不到才写破折号
         HardwareKind.DISK -> disk?.nameText() ?: "—"
-        // WLAN 的适配器型号由快照带上来；底层没发就写"不支持"
+        // 网卡的适配器型号由快照带上来；底层没发就写"不支持"
         HardwareKind.NETWORK -> network?.nameText() ?: NETWORK_UNSUPPORTED
 
         // GPU 的适配器名（底层给到厂商级名字）；没有就写破折号
@@ -2152,7 +2155,6 @@ private fun HardwareDetail(
         ) {
 
             Text(
-                // 磁盘是多实例设备：标题写"磁盘 0 / 磁盘 1"，由管理器编号
                 text = when {
                     // 磁盘是多实例设备：标题写"磁盘 0 / 磁盘 1"，由管理器编号
                     isDisk -> diskData?.title ?: kind.displayName
@@ -3477,7 +3479,7 @@ private fun DiskStatCell(
 }
 
 /**
- * WLAN 页的统计块：发送 / 接收两格竖排，每格左边一条竖色线（颜色对应后续图里的两条曲线）。
+ * 网卡页的统计块：发送 / 接收两格竖排，每格左边一条竖色线（颜色对应后续图里的两条曲线）。
  *
  * 版式照截图：小字标签在上、大字号数值在下；取值走 [NetworkSnapshot] 的 sendText / receiveText ——
  * 有值写值，没权限 / 缺基准写 "-"，平台不支持写「不支持」，不会拿 0 顶替。
@@ -4264,16 +4266,13 @@ private fun LogicalCoresChart(
  * 浮窗是 TYPE_APPLICATION_OVERLAY，弹 AlertDialog 会抛 BadTokenException 直接崩进程，
  * 所以改成在当前 Compose 窗口里自己画遮罩 + 卡片。两种观感一致（同项目其它页都是这个做法）。
  *
- * 四项现状（按硬件裁剪：内核那两项只在 CPU 页出现）：
- * 1) 内核图形口径：选得中、记得住；【逻辑处理器】那条曲线要等逐核数据接到 UI 才真画出来；
- * 2) 显示内核时间：状态留着，画法待定（内核时间还没采集）；
+ * 五项现状（按硬件裁剪：内核那两项只在 CPU 页出现）：
+ * 1) 内核图形口径：总利用率与逐逻辑核两种画法，选中即切、偏好全局记住；
+ * 2) 显示内核时间：勾选后在内核利用率曲线下方叠加内核时间曲线；
  * 3) 图形摘要视图：整页只剩图表（内存页还会带上「内存组合」分条图），双击图表退出；
  * 4) 查看：固定六格（CPU/内存、磁盘/网络、GPU/NPU），点哪一格就把本页切到那一类的
  *    第一个实例（磁盘 -> 磁盘 0）；这一类没有实例时该项置灰，NPU 暂无采集也置灰；
- * 5) 复制：把当前硬件的复制文本写进系统剪贴板。CPU 走 [cpuClipboardText]，
- *    内存走 [memoryClipboardText]。
- *
- * 磁盘 / WLAN / GPU 的入口按"类型 + 第一个实例"回到了查看列表；复制文本仍只做 CPU / 内存。
+ * 5) 复制：把当前硬件的复制文本写进系统剪贴板（CPU / 内存 / 磁盘 / 网卡 / GPU 各有分支）。
  *
  * 为什么内存页不摆 1) 和 2)：内存既没有总体利用率 / 逻辑处理器这两个口径，
  * 也没有内核时间这一说，摆上去只会在点的时候毫无反应。

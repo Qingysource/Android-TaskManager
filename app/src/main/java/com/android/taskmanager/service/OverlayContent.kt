@@ -57,6 +57,8 @@ import androidx.compose.ui.unit.dp
 import com.android.taskmanager.AppStrings
 import com.android.taskmanager.R
 import com.android.taskmanager.SettingsCatalog
+import com.android.taskmanager.PageActionBar
+import com.android.taskmanager.PageActionBarHost
 import com.android.taskmanager.ApphistoryScreen
 import com.android.taskmanager.DebugScreen
 import com.android.taskmanager.rememberDebugEntryAvailable
@@ -220,6 +222,16 @@ internal fun OverlayPageFrame(
                         HorizontalDivider()
                     }
 
+                    // ---------- 页面操作栏：浮窗没有搜索框，但按钮要保留 ----------
+                    // 这条栏只给浮窗补按钮；主界面横竖屏仍用 MainActivity 标题栏里的原位按钮。
+                    // 浮窗宿主没有设备详细信息整页路由，所以不传 onOpenDeviceDetail。
+                    if (!chartSummary) {
+                        PageActionBar(
+                            pageKey = pageName,
+                            host = PageActionBarHost.OVERLAY
+                        )
+                    }
+
                     // ---------- 页面本体：直接复用 ui/ 下现有的 Composable ----------
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         OverlayPageBody(
@@ -275,7 +287,7 @@ private fun OverlayPageBody(
 
         SettingsCatalog.PAGE_APP_HISTORY -> ApphistoryScreen()
 
-        SettingsCatalog.PAGE_STARTUP -> StartupAppScreen(showToolbar = true)
+        SettingsCatalog.PAGE_STARTUP -> StartupAppScreen()
 
         SettingsCatalog.PAGE_USERS -> UsersScreen()
 

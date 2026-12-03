@@ -176,11 +176,11 @@ fun DebugScreen() {
 
     // 通知测试的四个输入 + 结果
     var notifyPackage by remember { mutableStateOf("android") }
-    var notifyTitle by remember { mutableStateOf("测试标题") }
-    var notifyContent by remember { mutableStateOf("测试内容") }
+    var notifyTitle by remember { mutableStateOf(AppStrings.s(R.string.dbg_notify_default_title)) }
+    var notifyContent by remember { mutableStateOf(AppStrings.s(R.string.dbg_notify_default_content)) }
     var notifyUserId by remember { mutableStateOf("0") }
     var notifyChannel by remember { mutableStateOf("DEVELOPER_IMPORTANT") }
-    var notifyChannelName by remember { mutableStateOf("开发者重要") }
+    var notifyChannelName by remember { mutableStateOf(AppStrings.s(R.string.dbg_notify_default_channel_name)) }
     var notifyOutput by remember {
         mutableStateOf(AppStrings.s(R.string.dbg_notify_idle))
     }
@@ -635,7 +635,7 @@ fun DebugScreen() {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
 
-            // 控制类：让服务重建采集上下文（当前服务侧只回执，不做真实动作）
+            // 控制类：让服务清掉采样基准，下一轮快照重新建立基准（REINIT）
             TextButton(
                 onClick = {
                     scope.launch(Dispatchers.IO) {
@@ -1221,7 +1221,7 @@ fun DebugScreen() {
                     notifyOutput = AppStrings.s(R.string.dbg_notify_invalid_user)
                 } else {
 
-                    notifyOutput = "创建中…"
+                    notifyOutput = AppStrings.s(R.string.dbg_notify_creating)
 
                     scope.launch(Dispatchers.IO) {
 
@@ -1238,7 +1238,11 @@ fun DebugScreen() {
 
                             Toast.makeText(
                                 context,
-                                if (result?.ok == true) "渠道已创建" else "创建渠道失败",
+                                if (result?.ok == true) {
+                                    AppStrings.s(R.string.dbg_notify_channel_created)
+                                } else {
+                                    AppStrings.s(R.string.dbg_notify_channel_create_failed)
+                                },
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -1272,7 +1276,7 @@ fun DebugScreen() {
                     notifyOutput = AppStrings.s(R.string.dbg_notify_invalid_user)
                 } else {
 
-                    notifyOutput = "发送中…"
+                    notifyOutput = AppStrings.s(R.string.dbg_notify_sending)
 
                     scope.launch(Dispatchers.IO) {
 
@@ -1290,7 +1294,11 @@ fun DebugScreen() {
 
                             Toast.makeText(
                                 context,
-                                if (result?.ok == true) "通知已入队" else "通知测试失败",
+                                if (result?.ok == true) {
+                                    AppStrings.s(R.string.dbg_notify_enqueued)
+                                } else {
+                                    AppStrings.s(R.string.dbg_notify_test_failed)
+                                },
                                 Toast.LENGTH_SHORT
                             ).show()
                         }

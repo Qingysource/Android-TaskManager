@@ -12,8 +12,9 @@ import com.android.taskmanager.service.UIService
  *
  * 谁创建：第一次有人要它时懒创建（Screen 或 UIService 都行），
  *        构造只依赖 applicationContext，不依赖服务是否已经起来。
- * 谁接服务：UIService.onCreate 调 [attach]，把自己的快照发布接口接上去；
- *          UIService.onDestroy 调 [detach]，只摘订阅，数据留在管理器里。
+ * 谁接服务：UIService.onCreate 调 [attach]，目前只有 PerformanceManager 订阅性能帧；
+ *          其余管理器只保存页面交互状态，暂不订阅快照。UIService.onDestroy 调 [detach]，
+ *          只摘订阅，数据留在管理器里。
  *
  * 这一层不持有任何 Compose 布局、不 import 任何 Screen 文件 ——
  * 依赖方向永远是 Screen -> Manager -> UIService，反过来不存在。
@@ -87,8 +88,9 @@ object PageManagers {
     internal fun attach(service: UIService) {
         performance(service).attach(service)
 
-        // 后续页面管理器（详细信息 / 进程 / 用户 / 启动应用）在各自落地时同样在这里 attach。
-        // 现在它们还没有私有数据要订阅，所以不建空壳对象。
+        // 目前只有 PerformanceManager 订阅性能帧；详细信息 / 进程 / 用户 / 启动应用
+        // 等管理器只持有页面交互状态，没有私有快照要订阅，所以不建空壳对象。
+        // 将来谁需要订阅，就在这里补自己的 attach。
     }
 
     /** UIService 销毁时调用：只摘订阅，不丢已经积累的数据。 */
