@@ -622,8 +622,8 @@
     <string name="setting_adb_shell_copied">已复制</string>
     <string name="setting_adb_shell_close">关闭</string>
     <string name="setting_identity_need_adb_shell">「%1$s」需要先通过 ADB 拉起本应用的服务端。请点上方「ADB Shell」一栏的「查看操作」，按弹窗里的命令执行后再选择。</string>
-    <string name="setting_shizuku_root_only">已授权，但 Shizuku 服务以 root 身份运行：提供的是 root 能力，不提供 Shell(adb)</string>
-    <string name="setting_shizuku_ready">以 shell / adb 身份访问受限接口；已授权</string>
+    <string name="setting_shizuku_root_only">Shizuku 服务以 root 身份运行：提供的是 root 能力，不提供 Shell(adb)</string>
+    <string name="setting_shizuku_ready">以 shell / adb 身份访问受限接口</string>
     <string name="setting_shizuku_missing">未检测到 Shizuku 应用：需要先安装 Shizuku，本应用才能借用 shell / adb 身份</string>
     <string name="setting_shizuku_not_running">Shizuku 已安装，但服务没有启动：请打开 Shizuku 并点「启动服务」，回来再请求权限</string>
     <string name="setting_shizuku_need_grant">以 shell / adb 身份访问受限接口；需在 Shizuku 应用里给本应用授权</string>

@@ -621,8 +621,8 @@
     <string name="setting_adb_shell_copied">Copied</string>
     <string name="setting_adb_shell_close">Close</string>
     <string name="setting_identity_need_adb_shell">“%1$s” needs the app service started through ADB first. Tap View steps in the ADB Shell row above, run the command shown there, then select this identity.</string>
-    <string name="setting_shizuku_root_only">Authorized, but the Shizuku service runs as root: it offers root capabilities, not Shell (adb)</string>
-    <string name="setting_shizuku_ready">Access restricted interfaces as shell / adb; authorized</string>
+    <string name="setting_shizuku_root_only">The Shizuku service runs as root: it offers root capabilities, not Shell (adb)</string>
+    <string name="setting_shizuku_ready">Access restricted interfaces as shell / adb</string>
     <string name="setting_shizuku_missing">Shizuku app not found: install Shizuku first so this app can use the shell / adb identity</string>
     <string name="setting_shizuku_not_running">Shizuku is installed but its service is not running: open Shizuku, tap Start service, then come back and request permission</string>
     <string name="setting_shizuku_need_grant">Access restricted interfaces as shell / adb; grant this app permission in the Shizuku app</string>
