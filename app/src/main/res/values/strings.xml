@@ -632,7 +632,7 @@
     <string name="setting_root_via_shizuku">Root capability already granted through Shizuku (root), so root can be selected directly</string>
 
     <string name="setting_selinux">SELinux</string>
-    <string name="setting_selinux_desc">Controls how SELinux enforces its security policy. Changing this requires root; disabled mode usually stays in effect until a reboot.</string>
+    <string name="setting_selinux_desc">Controls how SELinux enforces its security policy. Changing this requires root. Disabled or permissive mode substantially weakens system access control: switch back to enforcing, or reboot, immediately after use. Do not leave the device in disabled/permissive mode.</string>
     <string name="setting_selinux_need_root">Root access and the root user identity are required to change SELinux state.</string>
     <string name="setting_selinux_mode_enforcing">Enforcing</string>
     <string name="setting_selinux_mode_permissive">Permissive</string>

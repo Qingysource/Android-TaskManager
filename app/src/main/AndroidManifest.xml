@@ -28,6 +28,8 @@
     <!--
         ADB Shell 自有通道：服务端由 `adb shell app_process` 拉起后只监听 127.0.0.1，
         主应用通过回环 TCP 连接它，把需要提权的进程交给它启动。
+        服务端先核对对端 UID 必须是本应用，再做 HMAC-SHA256 双向握手；仅有启动命令里的
+        token 不能连接（shell 进程即使读到 argv，也会因 UID 不符被拒绝）。
         这条 INTERNET 只用于回环连接，不访问外网。
     -->
     <uses-permission android:name="android.permission.INTERNET" />

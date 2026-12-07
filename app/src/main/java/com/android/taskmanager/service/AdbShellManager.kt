@@ -14,6 +14,7 @@ import com.android.taskmanager.service.AdbShellServer.OP_WAIT
 import com.android.taskmanager.service.AdbShellServer.OP_WRITE
 import com.android.taskmanager.service.AdbShellServer.PORT
 import com.android.taskmanager.service.AdbShellServer.STATUS_AUTH_FAILED
+import com.android.taskmanager.service.AdbShellServer.STATUS_CHALLENGE
 import com.android.taskmanager.service.AdbShellServer.STATUS_EOF
 import com.android.taskmanager.service.AdbShellServer.STATUS_ERROR
 import com.android.taskmanager.service.AdbShellServer.STATUS_OK
@@ -28,9 +29,13 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * 当前 ADB Shell 通道的状态。
@@ -62,8 +67,15 @@ object AdbShellManager {
     private const val KEY_TOKEN = "token"
 
     private const val CONNECT_TIMEOUT_MS = 1_500
+    private const val HANDSHAKE_TIMEOUT_MS = 3_000
     private const val RESPONSE_TIMEOUT_MS = 3_000
     private const val STATUS_TTL_MS = 2_000L
+
+    private const val NONCE_BYTES = 16
+    private const val HMAC_BYTES = 32
+    private const val HMAC_ALGORITHM = "HmacSHA256"
+    private val SERVER_DOMAIN = "TM-ADB-SERVER".toByteArray(StandardCharsets.UTF_8)
+    private val CLIENT_DOMAIN = "TM-ADB-CLIENT".toByteArray(StandardCharsets.UTF_8)
 
     private val lock = Any()
 
@@ -171,8 +183,6 @@ object AdbShellManager {
 
         if (command.isEmpty()) return null
 
-        val currentToken = tokenOrNull() ?: return null
-
         return try {
 
             openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
@@ -180,7 +190,6 @@ object AdbShellManager {
                 val input = DataInputStream(socket.getInputStream())
                 val output = DataOutputStream(socket.getOutputStream())
 
-                output.writeUTF(currentToken)
                 output.writeInt(OP_OPEN)
                 output.writeInt(command.size)
 
@@ -217,8 +226,6 @@ object AdbShellManager {
      */
     fun stopServer(): Boolean {
 
-        val currentToken = tokenOrNull() ?: return false
-
         val acknowledged = try {
 
             openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
@@ -226,7 +233,6 @@ object AdbShellManager {
                 val input = DataInputStream(socket.getInputStream())
                 val output = DataOutputStream(socket.getOutputStream())
 
-                output.writeUTF(currentToken)
                 output.writeInt(OP_STOP)
                 output.flush()
 
@@ -250,7 +256,7 @@ object AdbShellManager {
         // 这样用户点“停止”时不会因为服务端是旧版本而被弹回手动命令弹窗。
         if (!acknowledged && stillRunning) {
 
-            forceStopLegacyServer(currentToken)
+            forceStopLegacyServer()
 
             for (attempt in 0 until 6) {
 
@@ -279,7 +285,7 @@ object AdbShellManager {
      *
      * 服务端可能在回包前就被杀掉，所以读应答失败不算异常；最终是否停止以随后的 ping 为准。
      */
-    private fun forceStopLegacyServer(currentToken: String): Boolean {
+    private fun forceStopLegacyServer(): Boolean {
 
         return try {
 
@@ -288,7 +294,6 @@ object AdbShellManager {
                 val input = DataInputStream(socket.getInputStream())
                 val output = DataOutputStream(socket.getOutputStream())
 
-                output.writeUTF(currentToken)
                 output.writeInt(OP_OPEN)
                 output.writeInt(3)
                 output.writeUTF("/system/bin/sh")
@@ -320,6 +325,8 @@ object AdbShellManager {
 
         val currentToken = token
 
+        val appUid = android.os.Process.myUid()
+
         val className = AdbShellServer::class.java.name
 
         return buildString {
@@ -327,7 +334,7 @@ object AdbShellManager {
             appendLine("adb shell")
             appendLine(
                 "CLASSPATH=\$(pm path ${context.packageName} | head -n1 | sed 's/^package://') " +
-                    "nohup app_process /system/bin $className $currentToken >/dev/null 2>&1 &"
+                    "nohup app_process /system/bin $className $currentToken $appUid >/dev/null 2>&1 &"
             )
             // 服务端起好后再把主界面带到前台，用户执行完命令就能直接在手机上看到应用。
             appendLine(
@@ -340,14 +347,11 @@ object AdbShellManager {
     /** 内部：读一段数据；null 表示 EOF。 */
     internal fun read(handle: Int, stream: Int, maxBytes: Int): ByteArray? {
 
-        val currentToken = tokenOrNull() ?: throw IOException("ADB Shell token 未初始化")
-
         return openSocket(0).use { socket ->
 
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
 
-            output.writeUTF(currentToken)
             output.writeInt(OP_READ)
             output.writeInt(handle)
             output.writeInt(stream)
@@ -378,14 +382,11 @@ object AdbShellManager {
     /** 内部：写一段 stdin；失败抛 IOException。 */
     internal fun write(handle: Int, bytes: ByteArray) {
 
-        val currentToken = tokenOrNull() ?: throw IOException("ADB Shell token 未初始化")
-
         openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
 
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
 
-            output.writeUTF(currentToken)
             output.writeInt(OP_WRITE)
             output.writeInt(handle)
             output.writeInt(bytes.size)
@@ -401,14 +402,11 @@ object AdbShellManager {
     /** 内部：等待进程退出；timeoutMs <= 0 表示无限等待。null = 超时。 */
     internal fun waitFor(handle: Int, timeoutMs: Long): Int? {
 
-        val currentToken = tokenOrNull() ?: throw IOException("ADB Shell token 未初始化")
-
         openSocket(0).use { socket ->
 
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
 
-            output.writeUTF(currentToken)
             output.writeInt(OP_WAIT)
             output.writeInt(handle)
             output.writeLong(timeoutMs)
@@ -430,14 +428,11 @@ object AdbShellManager {
     /** 内部：非阻塞读取退出码；进程还在跑时抛 IllegalThreadStateException。 */
     internal fun exitValue(handle: Int): Int {
 
-        val currentToken = tokenOrNull() ?: throw IOException("ADB Shell token 未初始化")
-
         openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
 
             val input = DataInputStream(socket.getInputStream())
             val output = DataOutputStream(socket.getOutputStream())
 
-            output.writeUTF(currentToken)
             output.writeInt(OP_EXIT_VALUE)
             output.writeInt(handle)
             output.flush()
@@ -455,15 +450,12 @@ object AdbShellManager {
     /** 内部：销毁远程子进程。 */
     internal fun destroy(handle: Int) {
 
-        val currentToken = tokenOrNull() ?: return
-
         runCatching {
 
             openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
 
                 val output = DataOutputStream(socket.getOutputStream())
 
-                output.writeUTF(currentToken)
                 output.writeInt(OP_DESTROY)
                 output.writeInt(handle)
                 output.flush()
@@ -479,8 +471,6 @@ object AdbShellManager {
 
     private fun ping(): AdbShellStatus {
 
-        val currentToken = tokenOrNull() ?: return AdbShellStatus()
-
         return try {
 
             openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
@@ -488,7 +478,6 @@ object AdbShellManager {
                 val input = DataInputStream(socket.getInputStream())
                 val output = DataOutputStream(socket.getOutputStream())
 
-                output.writeUTF(currentToken)
                 output.writeInt(OP_PING)
                 output.flush()
 
@@ -514,18 +503,80 @@ object AdbShellManager {
         }
     }
 
+    /**
+     * 连接并完成双向握手，返回已经认证的 socket。
+     *
+     * 服务端先发 nonce + HMAC；客户端验证通过后才回自己的 HMAC。这样固定端口被别的
+     * 应用抢先监听时，对方拿不到 token（它没有 token，算不出服务端证明）。
+     */
     private fun openSocket(readTimeoutMs: Int): Socket {
+
+        val currentToken = tokenOrNull()
+            ?: throw IOException("ADB Shell token 未初始化")
 
         val socket = Socket()
 
-        socket.tcpNoDelay = true
-        socket.connect(
-            InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT),
-            CONNECT_TIMEOUT_MS
-        )
-        socket.soTimeout = readTimeoutMs
+        try {
 
-        return socket
+            socket.tcpNoDelay = true
+            socket.connect(
+                InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT),
+                CONNECT_TIMEOUT_MS
+            )
+
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+
+            val input = DataInputStream(socket.getInputStream())
+            val output = DataOutputStream(socket.getOutputStream())
+
+            val status = input.readInt()
+
+            if (status != STATUS_CHALLENGE) {
+                throw IOException("ADB Shell 握手失败：status=$status")
+            }
+
+            val nonce = ByteArray(NONCE_BYTES)
+            input.readFully(nonce)
+
+            val serverProof = ByteArray(HMAC_BYTES)
+            input.readFully(serverProof)
+
+            val expectedServerProof = hmac(currentToken, SERVER_DOMAIN, nonce)
+
+            if (!MessageDigest.isEqual(serverProof, expectedServerProof)) {
+                throw IOException("ADB Shell 服务端身份校验失败")
+            }
+
+            output.write(hmac(currentToken, CLIENT_DOMAIN, nonce))
+            output.flush()
+
+            if (input.readInt() != STATUS_OK) {
+                throw IOException("ADB Shell 客户端认证失败")
+            }
+
+            socket.soTimeout = readTimeoutMs
+
+            return socket
+
+        } catch (e: Throwable) {
+
+            runCatching { socket.close() }
+
+            throw e
+        }
+    }
+
+    private fun hmac(token: String, domain: ByteArray, nonce: ByteArray): ByteArray {
+
+        val mac = Mac.getInstance(HMAC_ALGORITHM)
+
+        mac.init(SecretKeySpec(token.toByteArray(StandardCharsets.UTF_8), HMAC_ALGORITHM))
+
+        mac.update(domain)
+        mac.update(0.toByte())
+        mac.update(nonce)
+
+        return mac.doFinal()
     }
 
     private fun tokenOrNull(): String? {

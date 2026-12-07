@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    Android 12+ 的云备份 / 设备迁移规则：当前不做 include / exclude，
-    沿用系统默认（可备份的应用数据整体走云备份）。
-    项目配置在 filesDir/config/；凭据文件 credential.json 含提权令牌，
-    若要排除，在 <cloud-backup> 里加对应的 <exclude> 规则，并同步 backup_rules.xml。
-    设备迁移仍保持关闭（下面 <device-transfer> 整段未启用）。
+    Android 12+ 的云备份 / 设备迁移规则。
+    项目配置在 filesDir/config/；ADB Shell 的 token 位于
+    shared_prefs/adb_shell_bridge.xml，属于可提权凭据，禁止进入云备份。
+    设备迁移保持关闭。
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <exclude domain="sharedpref" path="adb_shell_bridge.xml" />
     </cloud-backup>
     <!--
     <device-transfer>

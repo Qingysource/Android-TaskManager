@@ -633,7 +633,7 @@
     <string name="setting_root_via_shizuku">已通过 Shizuku（root 身份）获得 root 能力，可直接选用「root」</string>
 
     <string name="setting_selinux">SELinux</string>
-    <string name="setting_selinux_desc">控制 SELinux 安全策略的执行方式。切换需要 Root 权限；禁用模式通常会持续到重启。</string>
+    <string name="setting_selinux_desc">控制 SELinux 安全策略的执行方式。切换需要 Root 权限；禁用或宽容模式会明显削弱系统访问控制，使用完毕后请立即切回“强制”模式，或至少重启设备。长期保持禁用/宽容会让设备处于不安全状态。</string>
     <string name="setting_selinux_need_root">需要 Root 能力，并将用户身份切换为 root 后才能修改 SELinux 状态。</string>
     <string name="setting_selinux_mode_enforcing">强制</string>
     <string name="setting_selinux_mode_permissive">宽容</string>

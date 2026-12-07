@@ -1,128 +1,237 @@
-# 📱 Android TaskManager
+# Android TaskManager
 
 [English](#english-version) | [简体中文](#简体中文版)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)](#)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?logo=kotlin&logoColor=white)](#)
-[![Compose](https://img.shields.io/badge/Compose-BOM%202026.02.01-4285F4?logo=jetpackcompose&logoColor=white)](#)
+Android 7.0（API 24）及以上的设备监控与进程管理应用。界面使用 Jetpack Compose（Material 3），数据由独立的 C 后端读取 `/proc`、`/sys`、`/proc/iomem` 等内核接口，而不是只依赖 `ActivityManager` 的摘要数据。
 
----
+应用支持 Root、Shizuku、ADB Shell 三种提权通道；没有提权条件时仍可运行，但只能看到应用自身 UID 可见的数据。
+
+应用不联网：不访问互联网、不连接远程服务器，也不包含广告、统计、遥测、崩溃上报或在线检查更新。唯一使用套接字的地方是 ADB Shell 的本机回环通道（`127.0.0.1`），数据不会离开设备。
 
 ## 简体中文版
 
-> 一个把「Windows 任务管理器」的思路搬上 Android 的硬核设备监控与进程管理应用。
-> 界面是 **Jetpack Compose (Material 3)**，数据来自**自研的 C 后端**，直接读 `/proc`、`/sys`、`/proc/iomem` 这些真实内核数据，而不是 ActivityManager 之类的二手摘要。
+### 功能状态
 
-### 它和普通任务管理器有什么不同
+当前导航中的页面均已接入数据，没有占位页。
 
-普通任务管理器看到的是 `ActivityManager.getRunningAppProcesses()` 给的进程列表——没有线程数、没有内核时间、没有 OOM 分数、没有逐核频率，很多字段本身就是系统 API 的裁剪结果。
+| 页面 | 状态 | 当前能力 |
+|---|---|---|
+| 性能 | 已实现 | CPU、内存、磁盘、WLAN、手机网络、以太网/VPN、GPU 的统计、曲线与明细；设备按实际实例列出，磁盘/网卡/GPU 支持多实例 |
+| 进程 | 已实现 | 名称、状态、CPU、内存、读写字节的轻量快照；搜索、排序、按 PID 或整包结束任务 |
+| 详细信息 | 已实现 | 43 列进程属性表；列显隐、按列排序、行选中、结束任务、属性查看、等待链与内存转储入口 |
+| 应用历史 | 已实现 | 按应用查看历史记录；打开应用、切换应用；按 UID 统计网络流量 |
+| 启动应用 | 已实现 | 开机组件启用/禁用、属性查看、在线搜索；禁用结果在本地覆盖，避免 `PackageManager` 缓存回显旧状态 |
+| 用户 | 已实现 | 系统用户与进程聚合；切换、断开、管理账户、打开文件位置 |
+| 服务 | 已实现 | 系统服务列表；启动、停止、重启、跳转到承载进程 |
+| 设置 | 已实现 | 主题、动态取色、默认起始页、刷新频率、利用率精度、窗口与置顶、内存转储、身份与提权通道、SELinux 模式、重置 |
+| 调试 | 已实现 | 设备快照字段转储、复制、注入空设备用于版式验证 |
 
-这个应用选择绕开那一层：
+置顶窗口有两条路径，界面一致：
 
-- **43 列进程属性**：PID / PPID、UID、状态、CPU 占用、内存（PSS/USS/交换）、线程数、句柄数、命令行、OOM 分数、启动时刻……
-- **CPU**：总利用率、内核时间、逐逻辑核利用率与内核时间（两条堆叠曲线）、型号名、插槽 / 核心 / 逻辑核、L1 / L2 / L3 缓存、当前频率、虚拟化与 AVF 组件状态
-- **内存**：物理 / 可用 / 已用 / 缓存 / 交换，以及**「为硬件保留的内存」**——在 C 侧用 `/proc/iomem` + DT `reserved-memory` + 标称容量与 `MemTotal` 的差额算好再上报，不是 UI 猜的
-- **磁盘**：多实例（`磁盘 0 (sda)` 这种标题），活动时间占比、读写吞吐、平均响应时间，各自独立量程
-- **网络**：WLAN、手机网络、以太网 / VPN，速率曲线 + 累计流量
-- **GPU**：多厂商发现（高通 kgsl → 联发科 Mali misc/platform → 通用 DRM），3D 利用率、专用 / 共享显存、温度、驱动版本与日期、Vulkan / OpenGL 分开上报、PCI 位置
+1. 悬浮窗：使用 `SYSTEM_ALERT_WINDOW`，由用户在系统设置中授权；
+2. 无障碍置顶：使用 `TYPE_ACCESSIBILITY_OVERLAY`，在设置页启用无障碍服务。
 
-代价是**需要特权**。没有 Root 也没有 Shizuku 时应用照样能装能开，但只能看到应用自身 UID 可见的数据，多数字段会显示 `-` 或 `不支持`。
+`UIService` 是常驻前台服务。界面只是它的视图；服务不随 Activity 销毁，被系统回收后会重建，浮窗也由它维护。
 
-### 为什么 `libtask_backend.so` 不是 JNI 库
+### 原理
 
-文件名叫 `.so`，但它不是被 `System.loadLibrary()` 加载的动态库，而是**被 `/system/bin/linker64` 当作普通可执行文件拉起的常驻进程**，和 Kotlin 侧用一套很小的行协议通信：
+#### 为什么后端不是 JNI 库
+
+`libtask_backend.so` 文件名像动态库，但它不是通过 `System.loadLibrary()` 加载的，而是由 `/system/bin/linker64` 作为普通 ELF 进程启动：
 
 ```text
-P 行   进程快照（每行一个进程，字段用 空白 / '=' 分隔）
-I 行   设备信息 / 快照结果
-D 行   设备明细（曲线、逐核数据等）
+Kotlin LinuxService  --stdin/stdout-->  libtask_backend.so
 ```
 
-这样做的理由很直接：**读 `/proc`、`/sys` 时的权限取决于进程 uid**。JNI 代码永远跑在应用自己的 uid 里，而独立进程可以由 `su`（uid 0）或 Shizuku（shell，uid 2000）启动——同一份 C 代码，换个身份运行，Kotlin 侧完全不用关心权限是从哪条通道来的。
+这样做的原因是可读范围由进程 UID 决定。JNI 代码始终运行在应用 UID 内；独立进程可以按用户选择以 uid 0（Root）、uid 2000（Shell）或应用自身 UID 启动。C 代码不关心权限来自哪条通道，只负责按当前 UID 读取和报告。
 
-几条贯穿全局的约定：
+#### 协议
 
-- **后端只陈述事实**：读到了什么、为什么读不到。命名、过滤、合并、排序都在 Kotlin 的 manager 层，UI 只负责渲染。
-- **数据缺失必须有语义**：字段前缀 `!` 携带状态（`UNSUPPORTED` / `ACCESS_DENIED` / `NOT_AVAILABLE` / `READ_FAILED` / `NO_BASELINE` / `TRUNCATED`）。UI 据此区分「有这东西但这次没读到（多半是权限，显示 `-`）」和「平台确实没有 / 算不出（显示 `不支持`）」。
-- **协议带字段掩码**：页面只显示 8 列时，C 侧就只回 8 列，不把 43 列全推过来。
+Kotlin 侧写入一行请求，C 侧逐行返回：
 
-### 功能
+```text
+REQ <seq> <typeCode> <mask> [arg]
+PKG <seq> <typeCode> <mask> <status> <count>
+P <pid> <字段...>          进程行
+I <key=value...>           设备信息 / 结果
+D <id=... type=...>        设备头
+F <key=value>              设备字段
+```
 
-| 页面 | 状态 | 说明 |
+当前请求类型：
+
+| typeCode | 名称 | 用途 |
 |---|---|---|
-| **性能** | ✅ | 左侧设备列表 + 右侧统计 / 曲线 / 明细；CPU、内存、磁盘、WLAN、手机网络、以太网(VPN)、GPU |
-| **详细信息** | ✅ | 43 列进程属性二维表：列显隐可自选、点表头按该统计值降序、点格选中整行、长按格打开测试对话框；顶栏「结束任务」/「属性」作用在当前选中进程上（结束任务按 pid + 启动时刻双重确认） |
-| **应用历史** | ✅ | 按应用列出历史记录；单击选中，右上角「打开应用」、长按「切换到」；支持按应用统计网络流量 |
-| **启动应用** | ✅ | 开机启动项 / 组件的启用与禁用、属性、在线搜索；禁用成功后本地覆盖一层状态，避开 `PackageManager` 的旧缓存 |
-| **用户** | ✅ | 系统用户与各自进程；断开连接、管理账户、打开文件所在位置、在线搜索 |
-| **服务** | ✅ | 系统服务列表；启动 / 停止 / 重启、在线搜索、跳转到承载进程的详细信息页 |
-| **设置** | ✅ | 外观（主题 / 动态取色）、常规（默认起始页、实时更新速度、利用率精确度、窗口管理、置顶浮窗）、高级（内存转储、用户身份、Shizuku / Root 状态）、重置、反馈；含「退出后不再后台统计」的省电选项 |
-| **调试** | ✅ | 整包设备快照字段转储（可滚动、可复制）、注入空设备验证版式 |
-| **进程** | 🚧 骨架 | UI 壳已就位，数据未接入，路由会显示占位。计划：PID / PPID / 名称 / UID / CPU / 内存 / 状态，支持排序、搜索、结束进程 |
+| 1 | `QUERY_PROCESS` | 按字段掩码查询进程快照 |
+| 2 | `QUERY_INFO` | 协议版本、字段数、支持掩码、自身 uid 等能力 |
+| 3 | `CONTROL` | 结束进程、结束进程树、优先级、亲和性、等待链、内存转储、SELinux 模式等 |
+| 4 | `PING` | 心跳 |
+| 5 | `DEVICE_SNAPSHOT` | 整机设备快照（CPU/内存/磁盘/网卡/GPU） |
+| 6 | `DEVICE_EXTENDED_SNAPSHOT` | CPU 逐集群/逐核扩展数据 |
+| 7 | `PROCESS_OVERVIEW` | 进程页轻量快照，只采名称/状态/CPU/内存/读写字节 |
+| 8 | `DEVICE_NETWORK_DETAIL` | 网络页按需拉取的 SSID、802.11 代际、信号、协商速率等慢字段 |
 
-**置顶能力**有两条实现路径，界面完全一致：
+协议版本为 3，后端实现版本为 7。字段缺失时 C 侧返回状态标记（`UNSUPPORTED`、`ACCESS_DENIED`、`NOT_AVAILABLE`、`READ_FAILED`、`NO_BASELINE`、`TRUNCATED`），Kotlin 侧再决定显示 `-` 还是“不支持”，不会把读取失败伪装成 0。
 
-1. **悬浮窗**：`SYSTEM_ALERT_WINDOW`，普通应用权限，需要用户去系统设置里手动开；
-2. **无障碍置顶**：`TYPE_ACCESSIBILITY_OVERLAY`，在设置页引导用户启用无障碍服务。
+#### 设备字段
 
-`UIService` 是常驻前台服务——界面只是它的视图，服务本身不跟随 Activity 生死，被系统回收后会自动重建。这也是浮窗能一直挂着的原因。
+设备快照按“设备实例”建模，而不是把同类设备平铺成全局字段。每个实例有稳定 id（`cpu0`、`disk1`、`network0` 等），同类型多实例通过 id 区分。CPU、内存、磁盘、网卡、GPU 的实例序号字段与 D 行 id 后缀保持一致。
 
-### 架构
+### 架构与模块分工
 
 ```mermaid
 flowchart TB
-  A["UI 层<br/>MainActivity / ui/*.kt<br/>只绘制：不取数、不计时、不排序"]
-  B["页面管理器<br/>PageManagers（性能 / 详细信息 / 应用历史 / 启动应用 / 用户 / 服务）<br/>选中行、列布局、菜单状态"]
-  C["UIService<br/>常驻前台数据中枢<br/>轮询节拍 + 快照发布 + 浮窗"]
-  D["data 层<br/>LinuxService 起进程收 P/I/D 行<br/>PerformanceSnapshot 解析字段"]
-  E{"特权通道"}
-  F["Root<br/>uid 0"]
-  G["Shizuku<br/>uid 2000"]
-  H["应用自身 uid<br/>沙盒视图"]
-  I["libtask_backend.so<br/>独立 ELF 进程<br/>请求-应答循环"]
+  UI["UI 层<br/>MainActivity / ui/*<br/>只负责绘制与交互"]
+  MGR["页面管理器<br/>manager/*<br/>选中项、列布局、过滤、排序、缓存"]
+  HUB["UIService<br/>常驻前台数据中枢<br/>轮询节拍、快照发布、浮窗"]
+  DATA["数据层<br/>LinuxService / AndroidService<br/>进程管理、协议解析、系统数据"]
+  CH{"提权通道"}
+  ROOT["Root<br/>uid 0"]
+  SHIZUKU["Shizuku<br/>uid 2000 或 0"]
+  ADB["ADB Shell 服务端<br/>uid 2000 或 0"]
+  APP["应用自身 UID<br/>受限视图"]
+  ELF["libtask_backend.so<br/>独立 ELF 进程<br/>请求-应答循环"]
 
-  A --> B --> C --> D --> E
-  E --> F
-  E --> G
-  E --> H
-  F --> I
-  G --> I
-  H --> I
-  I -->|"P / I / D 行"| D
+  UI --> MGR --> HUB --> DATA --> CH
+  CH --> ROOT
+  CH --> SHIZUKU
+  CH --> ADB
+  CH --> APP
+  ROOT --> ELF
+  SHIZUKU --> ELF
+  ADB --> ELF
+  APP --> ELF
+  ELF -->|"P / I / D / F 行"| DATA
 ```
 
-几条设计约定：
+各层职责：
 
-- **依赖方向单向**：`Screen -> Manager -> UIService`，反过来不存在。管理器是**进程级**的，数据能活过横竖屏切换、浮窗、切页，甚至活过 `UIService` 重建。
-- **请求类型**：`QUERY_PROCESS`(1) / `QUERY_INFO`(2) / `CONTROL`(3) / `PING`(4) / `DEVICE_SNAPSHOT`(5) / `DEVICE_EXTENDED_SNAPSHOT`(6)。
-- **单 Activity + Compose 导航**：宽屏用侧栏，窄屏用 `TopAppBar`；每个页面自己上报 `PageState`，未实现的页面由 `MainActivity` 统一渲染「此页面不受支持」占位。
+- **UI 层**：Compose 页面与通用表格组件，只渲染传入的数据，不直接启动后端、不直接读 `/proc`。
+- **页面管理器**：把 `UIService` 的原始快照整理成页面需要的行、列、排序和选择状态；页面切换、横竖屏和浮窗切换不会丢状态。
+- **UIService**：应用级数据中枢。负责轮询节拍、快照发布、身份状态、前台通知、悬浮窗和无障碍置顶窗口；`exported=false`。
+- **data 层**：`LinuxService` 持有 ELF 进程与协议解析；`AndroidService` 负责包归属、使用统计、用户与系统服务等 Android 侧数据。
+- **service 层**：Shizuku、Root、ADB Shell 三条凭据通道，设置持久化，浮窗与无障碍窗口，通知桥接。
+- **cpp/Backend**：按设备类型拆分采集模块。`ProcessSnapshot` 负责进程与增量结算，`ProcessControl` 负责控制动作，`DeviceSnapshot` 负责设备注册与装配，`NetworkDetailSnapshot` 负责网络扩展快照。
 
-### 权限说明
+### 通信与安全边界
+
+这一节说明当前代码实际使用的通信方式，以及哪些边界是刻意设计的。
+
+#### 网络行为
+
+- 应用不访问互联网，不连接任何远程服务器，不包含广告、统计、遥测、崩溃上报、远程配置或在线检查更新。
+- 除用户主动启动的 ADB Shell 回环通道外，应用不发起任何网络请求。该通道只连接 `127.0.0.1:38901`，数据不离开设备。
+- 进程、设备、设置等数据全部在本地采集和处理；应用不会上传、同步或分享这些数据。
+- Manifest 中的 `INTERNET` 权限仅用于上述回环套接字。严格来说，应用不是“零套接字”；但它没有任何外网通信。
+
+#### Kotlin 与 C 后端
+
+- `LinuxService` 启动 ELF 后，只通过进程的 `stdin` / `stdout` 收发文本行；没有 TCP、UDP、Unix 域套接字，也没有 Binder/AIDL 接口。
+- `LinuxService` 在 Manifest 中 `exported=false`。其他应用不能绑定它，也不能向它发送请求；管道只存在于本应用与它的子进程之间。
+- ELF 位于应用私有 `nativeLibraryDir`。其他应用无法读取或执行它；即使复制出去，也只会在对方自己的 UID 下运行，不会继承本应用的 Root/Shizuku 身份。
+
+#### ADB Shell 通道
+
+ADB Shell 是一条由用户主动通过 `adb` 拉起的本地通道：
+
+```text
+PC adb shell
+  └─ app_process com.android.taskmanager.service.AdbShellServer <token> <appUid>
+       └─ 监听 127.0.0.1:38901
+应用进程 ──回环 TCP──> AdbShellServer ──启动子进程──> 目标命令
+```
+
+它是本项目中唯一的高权限网络监听点，因此做了以下限制：
+
+1. **只绑定回环地址**：`127.0.0.1:38901`，不监听局域网或公网；`INTERNET` 权限只用于这条回环连接。
+2. **先校验对端 UID**：服务端从 `/proc/net/tcp` 或 `/proc/net/tcp6` 查连接对应的 socket owner，只接受本应用 UID。普通应用、低权限 shell、其他软件包即使知道端口和 token，也会在读取 token 前被拒绝；这条边界要求安装包不是 debuggable，debug 包的限制见下文残余风险。
+3. **HMAC-SHA256 双向握手**：服务端先发随机 nonce 和自己的 HMAC，客户端验证服务端确实持有 token 后才回自己的 HMAC。这样固定端口被其他应用抢先监听时，对方拿不到 token；它没有 token，也算不出服务端证明。
+4. **token 不是唯一门槛**：token 为 192 位随机值，保存在应用私有 `SharedPreferences`；启动命令中会带 token，shell 进程可从 argv 读到，但 UID 不符仍然连不上。token 只作为第二道因子。
+5. **认证超时与连接上限**：未认证连接 3 秒内必须完成握手；同时最多处理 16 条连接，超出直接关闭，避免本地端口被无成本刷满。
+
+需要明确的残余风险：
+
+- 端口在回环上，其他应用可以尝试连接或抢占监听端口。抢占会造成“ADB Shell 不可用”的可用性问题，但不会拿到 token，也不能借本应用提权。
+- 如果应用自身 UID 已被攻破，或设备本身已被 Root/植入，以上边界不再成立；这时应视为整机失守。
+- 启动命令包含 token 和应用 UID。不要把命令、截图或日志发到公开渠道；不用时在设置页停止服务端。
+- `backup_rules.xml`（Android 11 及以下）和 `data_extraction_rules.xml`（Android 12+）已把 `shared_prefs/adb_shell_bridge.xml` 排除在云备份之外；发布构建仍建议关闭 `allowBackup` 或继续保持该排除项，避免凭据随备份带出。
+- **debug 构建不构成安全边界**：`debug` 变体 `android:debuggable=true`，本地 adb shell 可用 `run-as com.android.taskmanager` 切到本应用 UID（已实测 uid=10431），从而满足服务端的 UID 校验，并可读取应用私有目录里的 token。debug APK 仅用于开发，不能作为发布包分发；发布必须使用 `debuggable=false` 的 release 构建，并限制 adb 访问。
+
+#### Manifest 暴露面
+
+| 组件 | exported | 保护 |
+|---|---|---|
+| `MainActivity` | true | 唯一 launcher 入口；只处理导航类 extras（起始页、强制普通窗口、打开设置），不执行提权命令 |
+| `UIService` | false | 仅本应用可启动/绑定 |
+| `AndroidService` | false | 仅本应用可绑定 |
+| `LinuxService` | false | 仅本应用可绑定 |
+| `A11yTopWindowService` | true | 受 `BIND_ACCESSIBILITY_SERVICE` 保护，只有系统能绑定；`canRetrieveWindowContent=false` |
+| `ShizukuProvider` | true | 受 `INTERACT_ACROSS_USERS_FULL` 保护，普通应用无权访问 |
+| `FileProvider` | false | 仅对单次 Intent 拿到读权限的应用开放，不做全局可读 |
+
+没有导出广播接收器、命令 Provider 或深层链接入口。
+
+#### Root 能力边界
+
+应用取得 Root 后可以执行的操作包括：
+
+- 读取 `/proc`、`/sys`、`/proc/iomem` 等内核数据；
+- 结束进程或进程树、调整 nice/CPU 亲和性；
+- 读取调度状态、等待链；
+- 把进程内存转储到外部存储；
+- 切换 SELinux 运行时模式；
+- 通过 `appops` / `settings` 修改应用相关配置。
+
+当前代码不包含分区、格式化、刷写系统镜像或写入永久系统分区的行为。内存转储写到 `/storage/emulated/<用户 id>/dump/`；SELinux 模式切换是运行时操作，通常重启后恢复；部分 `appops` / `settings` 修改可能持久化。正常使用不会破坏系统，但 Root 本身是高权限能力，安全性取决于设备环境、授权对象和安装包来源，不能把它当成普通应用权限。
+
+> **SELinux 警告**：禁用或宽容模式会放宽系统访问控制。完成调试或临时切换的操作后，应立即切回“强制”模式；若无法立即切换，至少重启设备。不要在日常使用中让设备长期停留在禁用/宽容模式，否则设备可能处于危险或不安全的环境。
+
+建议：只安装自己构建或可信来源的包；不需要时撤销 Root/Shizuku 授权；ADB Shell 服务端用完即停；不要在不可信设备上长期保留高权限通道。
+
+### 权限
 
 | 权限 | 用途 |
 |---|---|
-| `moe.shizuku.manager.permission.API_V23` | 走 Shizuku 通道（配合 `ShizukuProvider`，缺一不可） |
-| `SYSTEM_ALERT_WINDOW` | 悬浮窗置顶 |
-| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | 数据中枢常驻前台（targetSdk 34+ 必须声明类型） |
-| `POST_NOTIFICATIONS` | 前台服务通知（Android 13+，拒绝也不影响服务本身） |
-| `QUERY_ALL_PACKAGES` | 应用历史页要列出全部已安装应用（含系统应用） |
-| `PACKAGE_USAGE_STATS` | 应用历史页按 uid 统计网络流量，由 root / shell 用 `appops set ... GET_USAGE_STATS allow` 授予 |
-| `MANAGE_EXTERNAL_STORAGE` | 内存转储写 `/storage/emulated/<用户 id>/dump/`；仅在后端写入被拒（EACCES）时才引导授权 |
+| `INTERNET` | 仅用于 `127.0.0.1` 的 ADB Shell 回环连接，不访问外网 |
+| `SYSTEM_ALERT_WINDOW` | 普通悬浮窗置顶 |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | `UIService` 常驻前台（targetSdk 34+ 要求声明类型） |
+| `POST_NOTIFICATIONS` | 前台服务通知；Android 13+ 拒绝通知不影响服务本身 |
+| `QUERY_ALL_PACKAGES` | 应用历史页列出全部已安装应用（含系统应用） |
+| `PACKAGE_USAGE_STATS` | 应用历史页按 UID 统计网络流量，需通过 `appops` 授予 |
+| `MANAGE_EXTERNAL_STORAGE` | 内存转储写入外部存储；只在普通权限后端写入被拒时引导授权 |
+| `moe.shizuku.manager.permission.API_V23` | Shizuku 通道，与 `ShizukuProvider` 配合使用 |
 
-### 前置要求与使用
+### 前置条件与使用
 
 1. Android 7.0（API 24）及以上，`arm64-v8a` 或 `x86_64`。
-2. 想看到全量数据，至少满足其一：
-   - **Root**：Magisk / KernelSU 等，应用探测 `su -c id` 成功后以 uid 0 执行后端；
-   - **Shizuku**：安装 [Shizuku](https://shizuku.rikka.app/)，通过无线调试或 Root 启动服务，再在应用设置页授予权限。
-3. 两者都没有也能装、能开，但只能读应用自身可见的数据。
-4. 打开应用 → 设置页确认 Shizuku / Root 状态 → 进入「性能」或「详细信息」。
+2. 需要全量数据时，至少满足以下一条：
+   - **Root**：设备已 Root，并允许本应用提权；应用通过 `su -c id` 探测，后端以 uid 0 运行；
+   - **Shizuku**：安装 Shizuku，启动服务并在应用设置页授权；后端以 uid 2000 或 Shizuku 的 root 身份运行；
+   - **ADB Shell**：在设置页打开「ADB Shell → 查看操作」，把命令复制到电脑执行。服务端由 `adb shell app_process` 拉起，身份为 uid 2000；如果 adb 本身是 root，则为 uid 0。
+3. 三条都没有时，应用仍可运行，但只能读取应用自身 UID 可见的数据，多数字段显示 `-` 或“不支持”。
+4. 打开应用后，在设置页确认身份状态，再进入性能、进程或详细信息页。
+
+### 启用调试页
+
+调试页默认隐藏，入口由应用外部私有目录里的一个标记文件控制：
+
+1. 用任意文件管理器打开 `/storage/emulated/0/Android/data/com.android.taskmanager/files/`；
+2. 在该目录下新建一个**文件名正好是 `Debug`、没有扩展名**的普通文件（区分大小写，不能写成 `Debug.txt`），内容留空即可；
+3. 回到应用，导航中会出现“调试”入口；删除这个文件后入口消失，已停在调试页的界面会退回进程页。
+
+Android 11 及以上的系统文件选择器可能限制浏览 `Android/data`。如果文件管理器看不到该目录，可以用 adb 完成同样的操作：
+
+```bash
+adb shell mkdir -p /storage/emulated/0/Android/data/com.android.taskmanager/files
+adb shell touch /storage/emulated/0/Android/data/com.android.taskmanager/files/Debug
+```
+
+工作资料、多用户或外置存储的路径可能不同，以应用实际的外部私有目录为准。这个文件只是开关，不读取内容；不要把它当成配置文件。
 
 ### 构建
 
 ```bash
-# 克隆（注意仓库名是 Qingysource，不是 Qingsource）
+# 克隆（仓库所有者是 Qingysource，不是 Qingsource）
 git clone https://github.com/Qingysource/Android-TaskManager.git
 cd Android-TaskManager
 
@@ -133,50 +242,51 @@ gradlew.bat :app:assembleDebug --offline      # Windows
 # 产物
 # app/build/outputs/apk/debug/app-debug.apk
 
-# 命令行构建完务必收尾，否则下次 Android Studio 点 Build 会起不来子进程
+# 命令行构建完建议停止 daemon，避免下一次 Android Studio 构建无法启动子进程
 gradlew.bat --stop
 ```
 
-运行单元测试（协议解析等）：
+运行单元测试：
 
 ```bash
 gradlew.bat :app:testDebugUnitTest
 ```
 
-> ⚠️ **改 C 代码时必读**：CMake 直接把 ELF 输出到 `src/main/jniLibs/<abi>/`，而 AGP 的 `merge*JniLibFolders` 在构建早期按「上次构建结束时的内容」做快照。所以只改 C 的构建，APK 里仍是旧 ELF。
-> 做法：**连续构建两次**，或先删 `app/build/intermediates/{merged_native_libs,stripped_native_libs,merged_jni_libs}` 再构建；验证方式是比对 APK 内 `lib/<abi>/libtask_backend.so` 与 `jniLibs` 下同名文件的哈希。
+修改 C 代码时的构建注意事项：
 
-> ⚠️ **Android Studio「一键构建」2~3 秒即 BUILD FAILED** 的两个根因（都已在 `app/build.gradle.kts` 里修掉，勿回退）：
-> 1. `generate<Variant>ComposePreviewRunfiles` 在配置阶段就要求变体带单元测试组件——靠 `android.onlyEnableUnitTestForTheTestedBuildType=false` + `unitTests.isIncludeAndroidResources = true` 解决；
-> 2. AAPT2 / ninja「启动即退出」其实是 Gradle daemon 吃满提交内存，命令行构建后执行 `gradlew.bat --stop` 即可。
+- CMake 直接把 ELF 输出到 `src/main/jniLibs/<abi>/`，而 AGP 的 `merge*JniLibFolders` 在构建早期对该目录做快照。只改 C 的构建可能把旧 ELF 打进 APK。
+- 处理方式：连续构建两次，或先删除 `app/build/intermediates/{merged_native_libs,stripped_native_libs,merged_jni_libs}` 再构建。
+- 验证方式：比较 APK 内 `lib/<abi>/libtask_backend.so` 与 `jniLibs` 下同名文件的哈希。
+
+如果 Android Studio 一键构建在 2–3 秒内失败，通常是 Gradle daemon 占用内存或 Compose 预览任务在配置阶段要求单元测试组件；相关配置已在 `app/build.gradle.kts` 中处理，命令行构建后执行 `gradlew.bat --stop` 即可。
 
 ### 目录
 
 ```text
 app/src/main/
 ├── cpp/
-│   ├── CMakeLists.txt                # 输出 libtask_backend.so 到 jniLibs；只编 C
+│   ├── CMakeLists.txt
 │   └── Backend/
-│       ├── main.c                    # 服务入口 / 消息循环 / 命令分发
-│       ├── Protocol.c/.h             # 协议层：P/I/D 行、状态映射、应答包
-│       ├── Common.c/.h               # 文本与数字工具
-│       ├── ProcessSnapshot.c/.h      # 进程快照采集与增量结算（43 字段）
-│       ├── ProcessControl.c/.h       # 结束任务等控制命令
-│       ├── DeviceSnapshot.c/.h       # 设备注册表 + 各类设备装配
-│       ├── DeviceExtendedSnapshot.c/.h  # 扩展快照（按集群 / 逐核）
+│       ├── main.c / Protocol.c/.h        # 入口、消息循环、协议编解码
+│       ├── ProcessSnapshot.c/.h          # 进程快照与增量结算
+│       ├── ProcessControl.c/.h           # 结束进程、优先级、亲和性、等待链、转储
+│       ├── DeviceSnapshot.c/.h           # 设备注册表与装配
+│       ├── DeviceExtendedSnapshot.c/.h   # CPU 逐集群/逐核扩展
+│       ├── NetworkDetailSnapshot.c/.h    # 网络扩展快照
 │       ├── CPUDevice.c / CPUExtended.c / MemoryDevice.c
 │       ├── Disk.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
-│       └── Header.h                  # 公共结构与模块组织说明
+│       ├── SelinuxControl.c/.h
+│       └── Header.h
 ├── java/com/android/taskmanager/
-│   ├── MainActivity.kt               # 单 Activity、导航、响应式布局、页面路由
-│   ├── Interfaces.kt                 # IShizukuApi / IRootApi / IPageDataApi / IOverlayApi
-│   ├── AppStrings.kt                 # 非 Composable 层的字符串入口
-│   ├── data/                         # LinuxService、PerformanceSnapshot、AndroidService、图标缓存
-│   ├── manager/                      # PageManagers 及各页 Manager（选中行 / 菜单状态）
-│   ├── service/                      # UIService、Shizuku / Root、浮窗、无障碍置顶、设置存储
-│   └── ui/                           # 各页面 + Theme + PageShell + 表格列宽拖动
-├── jniLibs/                          # CMake 产物 libtask_backend.so（构建产物，勿手改）
-└── assets/CPUNAME.txt                # CPU 型号名映射表
+│   ├── MainActivity.kt                   # 单 Activity、导航、响应式布局、路由
+│   ├── Interfaces.kt                     # 服务与页面接口定义
+│   ├── AppStrings.kt                     # 非 Composable 层字符串入口
+│   ├── data/                             # LinuxService、AndroidService、快照模型、协议解析
+│   ├── manager/                          # PageManagers、DebugManager、各页状态
+│   ├── service/                          # UIService、AdbShell、Shizuku、Root、设置、浮窗
+│   └── ui/                               # Page / Table / Theme 与各页面
+├── jniLibs/                              # CMake 产物 libtask_backend.so（构建产物，勿手改）
+└── assets/CPUNAME.txt                    # CPU 型号名映射表
 ```
 
 ### 技术栈
@@ -186,139 +296,241 @@ app/src/main/
 | 语言 | Kotlin 2.2.10 + C11 |
 | UI | Jetpack Compose（BOM 2026.02.01）、Material 3、Material Icons Extended |
 | 构建 | AGP 9.5.1，compileSdk / targetSdk 37，minSdk 24 |
-| ABI | `arm64-v8a` + `x86_64`（两种 native 库都会打进 APK） |
-| 后端 | CMake 3.22，`-Os -g0 -Wl,--gc-sections`，arm64 下约 104 KB ELF，零第三方依赖 |
-| 特权 | Root（`su -c id` 探测，带超时）+ Shizuku 13.1.5（`api` / `provider` / `aidl`） |
-| 发布 | R8 全量优化开启（注意：不要设置 `packageScope`，会触发实验性的 gradual shrinking） |
+| ABI | `arm64-v8a` + `x86_64` |
+| 后端 | CMake 3.22，`-Os -g0 -Wl,--gc-sections`，零第三方依赖 |
+| 提权 | Root（`su -c id` 探测，带超时）、Shizuku 13.1.5、ADB Shell 回环通道 |
+| 发布 | R8 全量优化开启；不要设置 `packageScope`，它会启用实验性的 gradual shrinking |
 
-### 路线图
+### 后续工作
 
-- [ ] **进程页**接入 `/proc` 数据源（唯一的骨架页）
-- [ ] 详细信息页大进程数下的虚拟化渲染（`LazyColumn` + 稳定行模型）
-- [ ] 应用历史 / 启动应用的网络与耗电统计细化
-- [ ] 更多设备类型（传感器、电池、温控）
-
-### 界面预览
-
-> 📷 截图待补充：把截图放进 `docs/screenshots/` 后，取消下面这段注释即可。
->
-> ```markdown
-> | 性能 | 详细信息 | 设置 |
-> |---|---|---|
-> | ![](docs/screenshots/performance.png) | ![](docs/screenshots/details.png) | ![](docs/screenshots/settings.png) |
-> ```
-
-### 许可
-
-MIT License，见 [LICENSE](LICENSE)。
+- 详细信息表在大进程数下的虚拟化渲染（`LazyColumn` + 稳定行模型）。
+- 应用历史与启动应用的网络、耗电统计细化。
+- 更多设备类型（传感器、电池、温控）。
+- 进程页与网络详情页的刷新开销继续收敛。
 
 ---
 
 ## English Version
 
-> An Android device monitor and process manager built the way Windows Task Manager is built.
-> The UI is **Jetpack Compose (Material 3)**; the data comes from a **hand-written C backend** that reads `/proc`, `/sys` and `/proc/iomem` directly — not the sanitized summaries the Android framework hands out.
+Android 7.0 (API 24) and above device monitor and process manager. The UI is Jetpack Compose (Material 3); data comes from a standalone C backend that reads `/proc`, `/sys`, `/proc/iomem` and related kernel interfaces instead of relying only on `ActivityManager` summaries.
 
-### Why it is different
+The app supports three privilege channels: Root, Shizuku and ADB Shell. Without any of them it still runs, but only sees data visible to its own UID.
 
-A regular task manager sees what `ActivityManager.getRunningAppProcesses()` is willing to show: no thread counts, no kernel time, no OOM score, no per-core frequencies. This app bypasses that layer:
+It does not use the internet: no remote servers, ads, analytics, telemetry, crash reporting or online update checks. The only socket is the ADB Shell loopback channel on `127.0.0.1`; data stays on the device.
 
-- **43 process properties**: PID / PPID, UID, state, CPU%, memory (PSS/USS/swap), threads, file descriptors, cmdline, OOM score, start time…
-- **CPU**: total utilization, kernel time, per-logical-core utilization and kernel time (stacked charts), model name, sockets / cores / logical cores, L1 / L2 / L3 caches, current frequency, virtualization and AVF component status
-- **Memory**: total / available / used / cached / swap, plus **memory reserved for hardware**, computed in C from `/proc/iomem`, the DT `reserved-memory` nodes and the gap between nominal DRAM size and `MemTotal` — not guessed in the UI
-- **Disk**: multiple instances (`磁盘 0 (sda)` style titles), activity-time ratio, read/write throughput, average response time, each with its own scale
-- **Network**: WLAN, mobile data, Ethernet / VPN — rate curves and cumulative traffic
-- **GPU**: multi-vendor discovery (Qualcomm kgsl → MediaTek Mali misc/platform → generic DRM), 3D utilization, dedicated/shared memory, temperature, driver version and date, Vulkan and OpenGL reported separately, PCI location
+### Feature status
 
-The price is privilege. Without Root or Shizuku the app still installs and runs, but only sees data visible to its own UID; most fields then read `-` or "not supported".
+All navigation pages are wired to data; there are no placeholder pages.
 
-### Why `libtask_backend.so` is not a JNI library
+| Page | Status | Current capabilities |
+|---|---|---|
+| Performance | Implemented | CPU, memory, disk, WLAN, mobile data, Ethernet/VPN and GPU stats, charts and details; multiple instances for disks, NICs and GPUs |
+| Processes | Implemented | Lightweight snapshot of name, state, CPU, memory and I/O bytes; search, sort, end a PID or a whole package |
+| Details | Implemented | 43-column process table; column visibility, sorting, row selection, end task, properties, wait chain and memory dump entry points |
+| App History | Implemented | Per-app history, open/switch app, per-UID network traffic |
+| Startup Apps | Implemented | Enable/disable boot components, properties, online search; local overlay avoids stale `PackageManager` cache |
+| Users | Implemented | System users and their processes; switch, disconnect, manage accounts, open file location |
+| Services | Implemented | System service list; start, stop, restart, jump to hosting process |
+| Settings | Implemented | Theme, dynamic color, start page, refresh rate, utilization precision, window/always-on-top, memory dump, identity channels, SELinux mode, reset |
+| Debug | Implemented | Full device snapshot dump, copy, injected empty devices for layout testing |
 
-The name looks like a JNI library, but it is **a long-running executable started through `/system/bin/linker64`**, talking to Kotlin over a tiny line protocol:
+Always-on-top has two paths with the same UI:
+
+1. Overlay window using `SYSTEM_ALERT_WINDOW`, granted in system settings;
+2. Accessibility overlay using `TYPE_ACCESSIBILITY_OVERLAY`, enabled from Settings.
+
+`UIService` is a foreground data hub. The UI is a view of it; the service survives the activity, is recreated if killed, and owns the overlay.
+
+### How it works
+
+#### Why the backend is not a JNI library
+
+`libtask_backend.so` looks like a shared library, but it is started as a normal ELF process by `/system/bin/linker64`, not loaded with `System.loadLibrary()`:
 
 ```text
-P lines   process snapshot (one process per line, fields split on whitespace / '=')
-I lines   device information / snapshot results
-D lines   device detail (curves, per-core data, …)
+Kotlin LinuxService  --stdin/stdout-->  libtask_backend.so
 ```
 
-The reason is simple: **what you can read from `/proc` and `/sys` depends on the process UID**. JNI code always runs as the app itself; a standalone process can be launched by `su` (uid 0) or Shizuku (shell, uid 2000). Same C code, different identity, and the Kotlin side never needs to know which channel granted the privilege.
+The reason is that readable data depends on the process UID. JNI code always runs as the app UID; a standalone process can run as uid 0 (Root), uid 2000 (Shell), or the app UID, depending on the user's channel. The C code does not need to know where the privilege came from.
 
-Conventions that run through the whole codebase:
+#### Protocol
 
-- **The backend states facts** — what it read, and why it could not. Naming, filtering, merging and sorting belong to the manager layer; the UI only renders.
-- **Missing data always carries a reason** — fields prefixed with `!` carry `UNSUPPORTED` / `ACCESS_DENIED` / `NOT_AVAILABLE` / `READ_FAILED` / `NO_BASELINE` / `TRUNCATED`. The UI distinguishes "exists but not readable now (usually permission) → `-`" from "this platform has no such value → not supported".
-- **The protocol is field-masked** — show 8 columns and the C side sends 8, not all 43.
+Kotlin writes one request line; C replies line by line:
 
-### Features
+```text
+REQ <seq> <typeCode> <mask> [arg]
+PKG <seq> <typeCode> <mask> <status> <count>
+P <pid> <fields...>        process row
+I <key=value...>           device info / result
+D <id=... type=...>        device header
+F <key=value>              device field
+```
 
-| Page | Status | Notes |
+Request types:
+
+| typeCode | Name | Purpose |
 |---|---|---|
-| **Performance** | ✅ | Device list on the left, stats / charts / details on the right; CPU, memory, disk, WLAN, mobile data, Ethernet/VPN, GPU |
-| **Details** | ✅ | 43-column process table: show/hide columns, tap a header to sort, tap a cell to select the row, long-press for the test dialog; toolbar actions End task / Properties act on the selected process (end task requires matching both PID and start time) |
-| **App History** | ✅ | Per-app history; select a row, then "Open app" from the toolbar or "Switch to" on long-press; per-app network traffic |
-| **Startup Apps** | ✅ | Enable / disable boot components, properties, online search; successful changes are overlaid locally to dodge `PackageManager`'s stale cache |
-| **Users** | ✅ | System users and their processes; disconnect, manage accounts, open file location, online search |
-| **Services** | ✅ | System services; start / stop / restart, online search, jump to the hosting process in Details |
-| **Settings** | ✅ | Appearance (theme / dynamic color), general (start page, live update interval, precision, window management, always-on-top overlay), advanced (memory dump, identity, Shizuku / Root status), reset, feedback; includes a battery-saving "stop collecting in background" switch |
-| **Debug** | ✅ | Full device-snapshot field dump (scrollable, copyable) and injected empty devices for layout testing |
-| **Processes** | 🚧 Skeleton | UI shell only, data not wired up; the route renders a placeholder. Planned: PID / PPID / name / UID / CPU / memory / state with sorting, search and kill |
+| 1 | `QUERY_PROCESS` | Process snapshot by field mask |
+| 2 | `QUERY_INFO` | Protocol version, field count, supported masks, own uid |
+| 3 | `CONTROL` | Kill process/tree, priority, affinity, wait chain, memory dump, SELinux mode |
+| 4 | `PING` | Heartbeat |
+| 5 | `DEVICE_SNAPSHOT` | Whole-device snapshot (CPU/memory/disk/NIC/GPU) |
+| 6 | `DEVICE_EXTENDED_SNAPSHOT` | CPU per-cluster/per-core extended data |
+| 7 | `PROCESS_OVERVIEW` | Lightweight process page snapshot |
+| 8 | `DEVICE_NETWORK_DETAIL` | On-demand SSID, 802.11 generation, signal, negotiated rate |
 
-**Always-on-top** has two implementations with identical UI:
+Protocol version is 3; backend implementation version is 7. Missing fields carry a status (`UNSUPPORTED`, `ACCESS_DENIED`, `NOT_AVAILABLE`, `READ_FAILED`, `NO_BASELINE`, `TRUNCATED`); Kotlin decides whether to show `-` or "not supported" and never turns a read failure into 0.
 
-1. **Overlay window** — `SYSTEM_ALERT_WINDOW`, a special app permission the user must grant in system settings;
-2. **Accessibility overlay** — `TYPE_ACCESSIBILITY_OVERLAY`, enabled by turning on the accessibility service from Settings.
+#### Device model
 
-`UIService` is a foreground data hub: the UI is just a view of it. The service survives the activity, is recreated if killed, and keeps the overlay alive.
+Device snapshots are modeled per instance, not as flat global fields. Each instance has a stable id (`cpu0`, `disk1`, `network0`); multiple instances of the same type are distinguished by id. The per-type instance index fields match the D-line id suffix.
 
-### Architecture
+### Architecture and module responsibilities
 
 ```mermaid
 flowchart TB
-  A["UI layer<br/>MainActivity / ui/*.kt<br/>draws only"]
-  B["Page managers<br/>PageManagers (performance / details / history / startup / users / services)<br/>selection, column layout, menu state"]
-  C["UIService<br/>foreground data hub<br/>polling tick + snapshot publishing + overlay"]
-  D["data layer<br/>LinuxService spawns the process, reads P/I/D lines<br/>PerformanceSnapshot parses fields"]
-  E{"Privilege channels"}
-  F["Root<br/>uid 0"]
-  G["Shizuku<br/>uid 2000"]
-  H["App UID<br/>sandboxed view"]
-  I["libtask_backend.so<br/>standalone ELF process<br/>request/response loop"]
+  UI["UI layer<br/>MainActivity / ui/*<br/>rendering and interaction only"]
+  MGR["Page managers<br/>manager/*<br/>selection, columns, filtering, sorting, caches"]
+  HUB["UIService<br/>foreground data hub<br/>polling, snapshot publishing, overlay"]
+  DATA["Data layer<br/>LinuxService / AndroidService<br/>process management, protocol parsing, system data"]
+  CH{"Privilege channel"}
+  ROOT["Root<br/>uid 0"]
+  SHIZUKU["Shizuku<br/>uid 2000 or 0"]
+  ADB["ADB Shell server<br/>uid 2000 or 0"]
+  APP["App UID<br/>restricted view"]
+  ELF["libtask_backend.so<br/>standalone ELF process<br/>request/response loop"]
 
-  A --> B --> C --> D --> E
-  E --> F
-  E --> G
-  E --> H
-  F --> I
-  G --> I
-  H --> I
-  I -->|"P / I / D lines"| D
+  UI --> MGR --> HUB --> DATA --> CH
+  CH --> ROOT
+  CH --> SHIZUKU
+  CH --> ADB
+  CH --> APP
+  ROOT --> ELF
+  SHIZUKU --> ELF
+  ADB --> ELF
+  APP --> ELF
+  ELF -->|"P / I / D / F lines"| DATA
 ```
 
-- **One-way dependencies**: `Screen -> Manager -> UIService`, never the reverse. Managers are process-level, so their state survives rotation, overlays, page switches and even a `UIService` restart.
-- **Request types**: `QUERY_PROCESS`(1) / `QUERY_INFO`(2) / `CONTROL`(3) / `PING`(4) / `DEVICE_SNAPSHOT`(5) / `DEVICE_EXTENDED_SNAPSHOT`(6).
-- **Single activity + Compose navigation**: navigation rail on wide screens, `TopAppBar` on compact ones. Each page reports its own `PageState`; unimplemented pages are replaced by a shared "unsupported" placeholder.
+- **UI layer**: Compose pages and shared table components; it renders data and does not spawn the backend or read `/proc` directly.
+- **Page managers**: turn raw `UIService` snapshots into rows, columns, sort order and selection; state survives rotation, overlays and page switches.
+- **UIService**: app-level data hub; polling cadence, snapshot publishing, identity state, foreground notification, overlay and accessibility overlay. `exported=false`.
+- **data layer**: `LinuxService` owns the ELF process and protocol; `AndroidService` handles package attribution, usage stats, users and system services.
+- **service layer**: Shizuku/Root/ADB Shell credential channels, settings persistence, overlay/accessibility window, notification bridge.
+- **cpp/Backend**: collection modules by device type. `ProcessSnapshot` handles process snapshots and delta accounting, `ProcessControl` handles control actions, `DeviceSnapshot` handles device registration/assembly, `NetworkDetailSnapshot` handles the network extended snapshot.
+
+### Communication and security boundaries
+
+#### Network behavior
+
+- The app does not access the internet, connect to any remote server, or include ads, analytics, telemetry, crash reporting, remote configuration or online update checks.
+- Apart from the user-started ADB Shell loopback channel, the app makes no network requests. That channel connects only to `127.0.0.1:38901`; data does not leave the device.
+- Process, device and settings data are collected and processed locally; the app does not upload, sync or share them.
+- The `INTERNET` permission in the manifest is used only for that loopback socket. Strictly speaking, the app is not socket-free, but it has no external network communication.
+
+#### Kotlin and the C backend
+
+- `LinuxService` starts the ELF and communicates only through the process `stdin` / `stdout`; there is no TCP, UDP, Unix domain socket, Binder or AIDL interface.
+- `LinuxService` is `exported=false`. Other apps cannot bind it or send requests; the pipes exist only between this app and its child process.
+- The ELF lives in the app-private `nativeLibraryDir`. Other apps cannot read or execute it; even if copied, it runs under their own UID and does not inherit this app's Root/Shizuku identity.
+
+#### ADB Shell channel
+
+ADB Shell is a local channel explicitly started by the user through `adb`:
+
+```text
+PC adb shell
+  └─ app_process com.android.taskmanager.service.AdbShellServer <token> <appUid>
+       └─ listens on 127.0.0.1:38901
+App process ──loopback TCP──> AdbShellServer ──spawns child──> target command
+```
+
+It is the only privileged network listener in the project and is constrained as follows:
+
+1. **Loopback only**: `127.0.0.1:38901`; it never listens on LAN or the public network. The `INTERNET` permission is used only for this loopback connection.
+2. **Peer UID check first**: the server reads `/proc/net/tcp` or `/proc/net/tcp6` to find the socket owner and accepts only this app's UID. A normal app, a low-privilege shell, or another package is rejected before any token is read, even if it knows the port and token. This boundary requires a non-debuggable package; see the debug-build caveat below.
+3. **HMAC-SHA256 mutual handshake**: the server sends a random nonce and its HMAC first; the client verifies that the server actually holds the token, then returns its own HMAC. If another app squats on the fixed port, it cannot obtain the token because it cannot compute the server proof.
+4. **Token is not the only gate**: the token is a 192-bit random value stored in app-private `SharedPreferences`. The start command contains it, so a shell process can read it from argv, but the UID check still rejects that shell. The token is a second factor, not the sole boundary.
+5. **Auth timeout and connection cap**: an unauthenticated connection must finish the handshake within 3 seconds; at most 16 connections are handled at once, and excess connections are closed.
+
+Residual risks:
+
+- Other apps can attempt to connect to or squat on the loopback port. Squatting causes an availability problem ("ADB Shell unavailable"), but does not reveal the token and cannot be used to escalate through this app.
+- If the app's own UID is compromised, or the device is already rooted/tampered with, these boundaries no longer hold; treat the device as compromised.
+- The start command contains the token and app UID. Do not publish commands, screenshots or logs; stop the server from Settings when not needed.
+- `backup_rules.xml` (Android 11 and below) and `data_extraction_rules.xml` (Android 12+) now exclude `shared_prefs/adb_shell_bridge.xml` from cloud backup. Release builds should still disable `allowBackup` or keep that exclusion so the credential cannot leave through backup.
+- **Debug builds are not a security boundary**: the `debug` variant is `android:debuggable=true`, and a local adb shell can use `run-as com.android.taskmanager` to switch to the app UID (measured uid=10431), satisfying the server's UID check and reading the app-private token. Debug APKs are for development only and must not be distributed; releases must be non-debuggable and adb access should be restricted.
+
+#### Manifest surface
+
+| Component | exported | Protection |
+|---|---|---|
+| `MainActivity` | true | Only launcher entry; handles navigation extras (start page, force-normal window, open settings), never executes privileged commands |
+| `UIService` | false | Only this app can start/bind |
+| `AndroidService` | false | Only this app can bind |
+| `LinuxService` | false | Only this app can bind |
+| `A11yTopWindowService` | true | Protected by `BIND_ACCESSIBILITY_SERVICE`; only the system can bind; `canRetrieveWindowContent=false` |
+| `ShizukuProvider` | true | Protected by `INTERACT_ACROSS_USERS_FULL`; normal apps have no access |
+| `FileProvider` | false | Grants read access per Intent only, not global readability |
+
+There are no exported broadcast receivers, command providers or deep-link entry points.
+
+#### Root capability boundary
+
+With Root, the app can:
+
+- read `/proc`, `/sys`, `/proc/iomem` and related kernel data;
+- kill processes or process trees, adjust nice/CPU affinity;
+- read scheduler state and wait chains;
+- dump process memory to external storage;
+- switch the SELinux runtime mode;
+- modify app-related configuration through `appops` / `settings`.
+
+The current code does not partition, format, flash system images, or write to permanent system partitions. Memory dumps go to `/storage/emulated/<user id>/dump/`; SELinux mode changes are runtime operations and normally reset after reboot; some `appops` / `settings` changes may persist. Normal use does not damage the system, but Root is inherently a high-privilege capability. Safety depends on the device environment, what is authorized, and where the APK came from; it is not equivalent to a normal app permission.
+
+> **SELinux warning**: Disabled or permissive mode weakens system access control. After finishing the debug or temporary operation, switch back to enforced mode immediately; if that is not possible, reboot the device. Do not leave the device in disabled/permissive mode during normal use, or it may be in a dangerous or insecure state.
+
+Recommendations: install only your own build or a trusted source; revoke Root/Shizuku grants when not needed; stop the ADB Shell server after use; do not keep privileged channels on untrusted devices.
 
 ### Permissions
 
 | Permission | Purpose |
 |---|---|
-| `moe.shizuku.manager.permission.API_V23` | Shizuku channel (together with the `ShizukuProvider` declaration) |
-| `SYSTEM_ALERT_WINDOW` | Always-on-top overlay window |
-| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | The data hub runs in the foreground (type required on targetSdk 34+) |
-| `POST_NOTIFICATIONS` | Foreground-service notification (Android 13+; denying it does not stop the service) |
+| `INTERNET` | Loopback connection to the ADB Shell server at `127.0.0.1` only; no external network access |
+| `SYSTEM_ALERT_WINDOW` | Normal overlay window |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | `UIService` foreground hub (type required on targetSdk 34+) |
+| `POST_NOTIFICATIONS` | Foreground-service notification; denial does not stop the service |
 | `QUERY_ALL_PACKAGES` | App History lists every installed package, including system apps |
-| `PACKAGE_USAGE_STATS` | Per-UID network traffic in App History, granted by root/shell via `appops set ... GET_USAGE_STATS allow` |
-| `MANAGE_EXTERNAL_STORAGE` | Memory dumps to `/storage/emulated/<user id>/dump/`; only requested when the backend hits `EACCES` |
+| `PACKAGE_USAGE_STATS` | Per-UID network traffic in App History, granted through `appops` |
+| `MANAGE_EXTERNAL_STORAGE` | Memory dumps to external storage; requested only when the normal backend gets `EACCES` |
+| `moe.shizuku.manager.permission.API_V23` | Shizuku channel, together with `ShizukuProvider` |
 
-### Prerequisites & usage
+### Prerequisites and usage
 
 1. Android 7.0 (API 24) or newer, `arm64-v8a` or `x86_64`.
-2. For the full dataset, have at least one of:
-   - **Root** (Magisk / KernelSU etc.) — the app probes `su -c id` and runs the backend as uid 0;
-   - **Shizuku** — install [Shizuku](https://shizuku.rikka.app/), start it via wireless debugging or Root, then grant permission in the app's Settings.
-3. Without either, the app still runs but only sees data visible to its own UID.
-4. Open the app → check Shizuku / Root status in Settings → go to Performance or Details.
+2. For the full dataset, at least one of:
+   - **Root**: device rooted and the app allowed to elevate; the app probes `su -c id` and runs the backend as uid 0;
+   - **Shizuku**: install Shizuku, start its service, then grant permission in Settings; the backend runs as uid 2000 or Shizuku's root identity;
+   - **ADB Shell**: open Settings → ADB Shell → View operations, copy the command and run it on a computer. The server is started by `adb shell app_process` as uid 2000, or uid 0 if adb itself is root.
+3. Without any channel the app still runs, but only sees data visible to its own UID; most fields show `-` or "not supported".
+4. Open the app, confirm the identity state in Settings, then use Performance, Processes or Details.
+
+### Enabling the Debug page
+
+The Debug page is hidden by default; its entry is controlled by a marker file in the app's external private directory:
+
+1. Open `/storage/emulated/0/Android/data/com.android.taskmanager/files/` with any file manager;
+2. Create a normal file named exactly `Debug`, with no extension (case-sensitive; not `Debug.txt`). Empty content is fine;
+3. Return to the app; a Debug entry appears in navigation. Delete the file and the entry disappears; an open Debug page falls back to Processes.
+
+Android 11+ system file pickers may restrict browsing `Android/data`. If the file manager cannot see that directory, use adb:
+
+```bash
+adb shell mkdir -p /storage/emulated/0/Android/data/com.android.taskmanager/files
+adb shell touch /storage/emulated/0/Android/data/com.android.taskmanager/files/Debug
+```
+
+Work profiles, multi-user devices or different external-storage mounts may use another path; use the app's actual external private directory. The file is only a switch, not a configuration file.
 
 ### Build
 
@@ -334,50 +546,51 @@ gradlew.bat :app:assembleDebug --offline      # Windows
 # Output
 # app/build/outputs/apk/debug/app-debug.apk
 
-# Always stop the daemon after a CLI build, or the next Android Studio build may fail to spawn tools
+# Stop the daemon after a CLI build to avoid the next Android Studio build failing to spawn tools
 gradlew.bat --stop
 ```
 
-Run the unit tests (protocol parsing and friends):
+Run unit tests:
 
 ```bash
 gradlew.bat :app:testDebugUnitTest
 ```
 
-> ⚠️ **If you touch C code**: CMake writes the ELF straight into `src/main/jniLibs/<abi>/`, while AGP's `merge*JniLibFolders` snapshots that folder early in a build. A C-only change therefore ships the *previous* ELF.
-> Build **twice** in a row, or delete `app/build/intermediates/{merged_native_libs,stripped_native_libs,merged_jni_libs}` first. Verify by comparing the hash of `lib/<abi>/libtask_backend.so` inside the APK with the file under `jniLibs`.
+Notes for C changes:
 
-> ⚠️ **Android Studio "Build" failing after 2–3 seconds** has two root causes, both already fixed in `app/build.gradle.kts` (do not revert):
-> 1. `generate<Variant>ComposePreviewRunfiles` needs a unit-test component at configuration time — solved with `android.onlyEnableUnitTestForTheTestedBuildType=false` plus `unitTests.isIncludeAndroidResources = true`;
-> 2. AAPT2 / ninja "started and exited immediately" is really the Gradle daemon eating all commit memory — run `gradlew.bat --stop` after CLI builds.
+- CMake writes the ELF directly into `src/main/jniLibs/<abi>/`, while AGP's `merge*JniLibFolders` snapshots that folder early in the build. A C-only change may ship the previous ELF.
+- Build twice in a row, or delete `app/build/intermediates/{merged_native_libs,stripped_native_libs,merged_jni_libs}` first.
+- Verify by comparing the hash of `lib/<abi>/libtask_backend.so` inside the APK with the file under `jniLibs`.
+
+If Android Studio's Build fails after 2–3 seconds, the usual causes are the Gradle daemon consuming memory or the Compose preview task requiring a unit-test component at configuration time. The relevant settings are already handled in `app/build.gradle.kts`; run `gradlew.bat --stop` after CLI builds.
 
 ### Layout
 
 ```text
 app/src/main/
 ├── cpp/
-│   ├── CMakeLists.txt                # emits libtask_backend.so into jniLibs; C only
+│   ├── CMakeLists.txt
 │   └── Backend/
-│       ├── main.c                    # entry, message loop, command dispatch
-│       ├── Protocol.c/.h             # P/I/D lines, status mapping, reply packets
-│       ├── Common.c/.h               # text and number helpers
-│       ├── ProcessSnapshot.c/.h      # process snapshots and delta accounting (43 fields)
-│       ├── ProcessControl.c/.h       # control commands such as end-task
-│       ├── DeviceSnapshot.c/.h       # registry + device assembly
-│       ├── DeviceExtendedSnapshot.c/.h  # extended snapshot (clusters / per-core)
+│       ├── main.c / Protocol.c/.h        # entry, message loop, protocol codec
+│       ├── ProcessSnapshot.c/.h          # process snapshot and delta accounting
+│       ├── ProcessControl.c/.h           # kill, priority, affinity, wait chain, dump
+│       ├── DeviceSnapshot.c/.h           # device registry and assembly
+│       ├── DeviceExtendedSnapshot.c/.h   # CPU per-cluster/per-core
+│       ├── NetworkDetailSnapshot.c/.h    # network extended snapshot
 │       ├── CPUDevice.c / CPUExtended.c / MemoryDevice.c
 │       ├── Disk.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
-│       └── Header.h                  # shared structures and module layout notes
+│       ├── SelinuxControl.c/.h
+│       └── Header.h
 ├── java/com/android/taskmanager/
-│   ├── MainActivity.kt               # single activity, navigation, responsive layout, routing
-│   ├── Interfaces.kt                 # IShizukuApi / IRootApi / IPageDataApi / IOverlayApi
-│   ├── AppStrings.kt                 # string access outside composables
-│   ├── data/                         # LinuxService, PerformanceSnapshot, AndroidService, icon cache
-│   ├── manager/                      # PageManagers and per-page managers
-│   ├── service/                      # UIService, Shizuku / Root, overlay, accessibility top window, settings
-│   └── ui/                           # screens + Theme + PageShell + column resizing
-├── jniLibs/                          # CMake output, libtask_backend.so (build artifact, do not edit)
-└── assets/CPUNAME.txt                # CPU model-name table
+│   ├── MainActivity.kt                   # single activity, navigation, responsive layout, routing
+│   ├── Interfaces.kt                     # service and page interfaces
+│   ├── AppStrings.kt                     # string access outside composables
+│   ├── data/                             # LinuxService, AndroidService, snapshot models, protocol parsing
+│   ├── manager/                          # PageManagers, DebugManager, page state
+│   ├── service/                          # UIService, AdbShell, Shizuku, Root, settings, overlay
+│   └── ui/                               # Page / Table / Theme and screens
+├── jniLibs/                              # CMake output libtask_backend.so (build artifact, do not edit)
+└── assets/CPUNAME.txt                    # CPU model-name table
 ```
 
 ### Tech stack
@@ -387,40 +600,48 @@ app/src/main/
 | Languages | Kotlin 2.2.10 + C11 |
 | UI | Jetpack Compose (BOM 2026.02.01), Material 3, Material Icons Extended |
 | Build | AGP 9.5.1, compileSdk / targetSdk 37, minSdk 24 |
-| ABIs | `arm64-v8a` + `x86_64` (both native libraries ship in the APK) |
-| Backend | CMake 3.22, `-Os -g0 -Wl,--gc-sections`, ~104 KB ELF on arm64, no third-party dependencies |
-| Privilege | Root (`su -c id` probe with timeout) + Shizuku 13.1.5 (`api` / `provider` / `aidl`) |
-| Release | R8 full optimization enabled (do not set `packageScope`; it enables experimental gradual shrinking) |
+| ABIs | `arm64-v8a` + `x86_64` |
+| Backend | CMake 3.22, `-Os -g0 -Wl,--gc-sections`, no third-party dependencies |
+| Privilege | Root (`su -c id` probe with timeout), Shizuku 13.1.5, ADB Shell loopback channel |
+| Release | R8 full optimization enabled; do not set `packageScope`, which enables experimental gradual shrinking |
 
 ### Roadmap
 
-- [ ] Wire the Processes page to the `/proc` data source (the last skeleton page)
-- [ ] Virtualized rendering for the Details table with large process counts (`LazyColumn` + stable rows)
-- [ ] Richer network and power statistics for App History / Startup Apps
-- [ ] More device kinds (sensors, battery, thermal)
+- Virtualized rendering for the Details table with large process counts (`LazyColumn` + stable rows).
+- Richer network and power statistics for App History / Startup Apps.
+- More device kinds (sensors, battery, thermal).
+- Further reduce refresh overhead in Processes and network detail.
 
-### Screenshots
+## 引用与开源许可 / References and open-source licenses
 
-> 📷 Placeholder: drop screenshots into `docs/screenshots/` and uncomment the block below.
->
-> ```markdown
-> | Performance | Details | Settings |
-> |---|---|---|
-> | ![](docs/screenshots/performance.png) | ![](docs/screenshots/details.png) | ![](docs/screenshots/settings.png) |
-> ```
+本项目使用或参考了以下开源项目。它们分别提供了运行时库、系统接口说明或开发资料；标注为运行时库的项目会随 APK 分发，AOSP 与 Linux 内核只作为接口和平台行为参考，JUnit/AndroidX Test 仅用于测试。
 
-### License
+| 项目 | 用途 | 许可 |
+|---|---|---|
+| [Shizuku API](https://github.com/RikkaApps/Shizuku-API)（`dev.rikka.shizuku:api/provider/aidl` 13.1.5） | 通过 Shizuku 服务启动远程进程、申请权限；本项目 Shizuku 通道的关键支持 | MIT |
+| [Shizuku](https://github.com/RikkaApps/Shizuku)（可选外部应用，不随包分发） | 用户自行安装的提权服务；本项目仅通过其公开 API/Provider 调用，不重新分发其 APK 或资源 | Apache-2.0 |
+| [AndroidX / Jetpack Compose](https://developer.android.com/jetpack/androidx)（Activity Compose、Compose UI、Material 3、Material Icons、Lifecycle） | 应用界面、生命周期与 Compose 运行时 | Apache-2.0 |
+| [Kotlin](https://github.com/JetBrains/kotlin) 2.2.10 / [kotlinx.coroutines](https://github.com/Kotlin/kotlinx.coroutines) | 应用语言、协程与并发运行时 | Apache-2.0 |
+| [Android Open Source Project](https://source.android.com/) | `app_process`、`ActivityManager`、`PackageManager`、`/proc` 访问方式等平台行为参考 | Apache-2.0（个别组件另有许可） |
+| [Linux kernel](https://www.kernel.org/) | 运行时使用 `/proc`、`/sys` 等内核接口；不打包或分发内核代码 | GPL-2.0 |
+| [JUnit 4](https://junit.org/junit4/) / [AndroidX Test](https://developer.android.com/training/testing) | 单元测试与仪器测试，仅测试使用，不进入发布 APK | EPL-1.0 / Apache-2.0 |
+
+以上版权归各项目作者所有；完整许可文本、版权声明和 NOTICE 以其仓库为准，本表只用于归属说明。分发 APK 或修改版时，请保留对应的版权、许可与 NOTICE；本项目自身以 MIT 许可发布。
+
+Root 通道不集成、也不依赖任何特定的 root 管理器。它只调用设备环境中已有的标准 `su` 命令获取 Linux root 身份；`su` 是否可用、如何授权由设备本身决定，本项目不随包分发 root 管理器。
+
+除上表项目外，C 后端 `libtask_backend.so` 没有链接第三方库，只链接 Android 平台自带的 `libdl`；其余采集、协议、UI 和进程控制逻辑为本项目实现。Shizuku 是独立应用，需要用户自行安装；本项目只集成其客户端 API。
+
+感谢上述项目的作者与维护者，特别是 Shizuku 作者 Rikka 对 Android 远程进程与权限通道的公开实现，以及 AndroidX、Kotlin 和 AOSP 社区提供的文档与运行时支持。
+
+### References and acknowledgements (English)
+
+The project uses or references the open-source projects above. Shizuku API (MIT) provides the Shizuku remote-process and permission path; the optional Shizuku app itself is Apache-2.0 and is installed by the user, not redistributed with this project. AndroidX/Compose (Apache-2.0), Kotlin and kotlinx.coroutines (Apache-2.0) provide the UI and runtime; AOSP (Apache-2.0, with some components under other licenses) and the Linux kernel (GPL-2.0) are references for platform and `/proc` behavior, not bundled kernel code. JUnit 4 and AndroidX Test are test-only.
+
+Copyrights remain with their respective authors; the full license texts, copyright notices and NOTICE files are in each upstream repository, and the table above is attribution only. When distributing the APK or a modified version, retain the corresponding copyright, license and NOTICE material. This project itself is released under MIT.
+
+The Root channel does not integrate or depend on any specific root manager. It invokes the device's existing standard `su` to obtain Linux root identity; whether `su` exists and how it is authorized is determined by the device. No root manager is distributed with this project. Apart from the libraries listed above, the C backend `libtask_backend.so` links no third-party libraries; it only links the platform-provided `libdl`.
+
+## License
 
 MIT License — see [LICENSE](LICENSE).
-
----
-
-## ⭐ Support
-
-If you find this project helpful, please give it a star!
-
-MIT License — see [LICENSE](LICENSE).
-
-## ⭐ Support
-
-If you find this project helpful, please give it a star!

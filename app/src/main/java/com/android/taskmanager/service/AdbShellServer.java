@@ -3,9 +3,11 @@ package com.android.taskmanager.service;
 import android.os.Build;
 import android.os.Process;
 
+import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -13,10 +15,16 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 由 ADB 拉起的常驻 Shell/Root 服务端。
@@ -35,13 +43,27 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>为什么不是 Shizuku：本进程的 UID 由 adb shell 决定。普通 adb 是 uid 2000（shell），
  * `adb root` 后是 uid 0。主应用仍然以自身 UID 运行，但所有需要提权的命令都通过本服务执行。
  *
- * <p>通信：只绑定 127.0.0.1，使用一个随机 token 做握手。协议是长度明确的小型二进制协议，
+ * <p>通信：只绑定 127.0.0.1，使用一个随机 token 做双向握手。协议是长度明确的小型二进制协议，
  * 不依赖 AIDL / Binder，也不要求 shell 进程向 servicemanager 注册服务。
+ *
+ * <p>安全边界：端口在回环上，任何应用都能连；因此接受连接后先读
+ * {@code /proc/net/tcp} 核对对端 socket 的 UID，只允许本应用 UID 继续。握手由服务端
+ * 先发 nonce 和 HMAC，客户端验证服务端确实持有 token 后才回自己的 HMAC——避免固定端口
+ * 被其他应用抢占时把 token 骗走。token 仍在启动参数里，但 shell 进程即使读到也因 UID
+ * 不符而无法连接；token 只作为第二道因子，不是唯一门槛。
  */
 public final class AdbShellServer {
 
     /** 与客户端 AdbShellManager 保持一致。 */
     public static final int PORT = 38901;
+
+    /** 握手阶段最长阻塞时间；未认证连接不能长期占线程。 */
+    private static final int AUTH_TIMEOUT_MS = 3_000;
+
+    /** 最多同时处理多少条连接；超出的直接关闭，避免本地端口被无成本刷满。 */
+    private static final int MAX_CONNECTIONS = 16;
+
+    private static final AtomicInteger ACTIVE_CONNECTIONS = new AtomicInteger(0);
 
     public static final int OP_PING = 1;
     public static final int OP_OPEN = 2;
@@ -57,6 +79,13 @@ public final class AdbShellServer {
     public static final int STATUS_TIMEOUT = 2;
     public static final int STATUS_ERROR = 3;
     public static final int STATUS_AUTH_FAILED = 4;
+    public static final int STATUS_CHALLENGE = 5;
+
+    private static final int NONCE_BYTES = 16;
+    private static final int HMAC_BYTES = 32;
+    private static final String HMAC_ALGORITHM = "HmacSHA256";
+    private static final byte[] SERVER_DOMAIN = "TM-ADB-SERVER".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] CLIENT_DOMAIN = "TM-ADB-CLIENT".getBytes(StandardCharsets.UTF_8);
 
     private static final Map<Integer, Child> CHILDREN = new ConcurrentHashMap<>();
     private static final AtomicInteger NEXT_HANDLE = new AtomicInteger(1);
@@ -68,12 +97,20 @@ public final class AdbShellServer {
 
     public static void main(String[] args) {
 
-        if (args.length < 1 || args[0].isEmpty()) {
-            System.err.println("AdbShellServer: missing token");
+        if (args.length < 2 || args[0].isEmpty()) {
+            System.err.println("AdbShellServer: missing token or expected uid");
             return;
         }
 
         String token = args[0];
+        int expectedUid;
+
+        try {
+            expectedUid = Integer.parseInt(args[1]);
+        } catch (Throwable t) {
+            System.err.println("AdbShellServer: bad expected uid " + args[1]);
+            return;
+        }
 
         try {
 
@@ -83,11 +120,28 @@ public final class AdbShellServer {
             SERVER = server;
 
             // 这一行只在 adb shell 前台运行时看得到；正常后台启动会被 nohup 重定向。
-            System.out.println("AdbShellServer ready uid=" + Process.myUid());
+            System.out.println("AdbShellServer ready uid=" + Process.myUid() + " appUid=" + expectedUid);
 
             while (true) {
                 Socket socket = server.accept();
-                Thread worker = new Thread(() -> handle(socket, token), "AdbShellClient");
+
+                // 未认证连接不能无限开线程：超过上限直接拒绝。
+                if (ACTIVE_CONNECTIONS.incrementAndGet() > MAX_CONNECTIONS) {
+                    ACTIVE_CONNECTIONS.decrementAndGet();
+                    try {
+                        socket.close();
+                    } catch (Throwable ignored) {
+                    }
+                    continue;
+                }
+
+                Thread worker = new Thread(() -> {
+                    try {
+                        handle(socket, token, expectedUid);
+                    } finally {
+                        ACTIVE_CONNECTIONS.decrementAndGet();
+                    }
+                }, "AdbShellClient");
                 worker.setDaemon(true);
                 worker.start();
             }
@@ -97,22 +151,47 @@ public final class AdbShellServer {
         }
     }
 
-    private static void handle(Socket socket, String expectedToken) {
+    private static void handle(Socket socket, String expectedToken, int expectedUid) {
 
         try (Socket s = socket) {
 
             s.setTcpNoDelay(true);
+            s.setSoTimeout(AUTH_TIMEOUT_MS);
 
             DataInputStream in = new DataInputStream(s.getInputStream());
             DataOutputStream out = new DataOutputStream(s.getOutputStream());
 
-            String token = in.readUTF();
-
-            if (!expectedToken.equals(token)) {
+            // 先看对端 UID，再看 token。这样即使固定端口被其他应用抢先监听，
+            // 或者 shell 进程从 /proc 读到了启动参数里的 token，也连不进来。
+            if (findPeerUid(s.getLocalPort(), s.getPort()) != expectedUid) {
                 out.writeInt(STATUS_AUTH_FAILED);
                 out.flush();
                 return;
             }
+
+            byte[] nonce = new byte[NONCE_BYTES];
+            new SecureRandom().nextBytes(nonce);
+
+            byte[] serverProof = hmac(expectedToken, SERVER_DOMAIN, nonce);
+
+            out.writeInt(STATUS_CHALLENGE);
+            out.write(nonce);
+            out.write(serverProof);
+            out.flush();
+
+            byte[] clientProof = new byte[HMAC_BYTES];
+            in.readFully(clientProof);
+
+            byte[] expectedClientProof = hmac(expectedToken, CLIENT_DOMAIN, nonce);
+
+            if (!MessageDigest.isEqual(clientProof, expectedClientProof)) {
+                out.writeInt(STATUS_AUTH_FAILED);
+                out.flush();
+                return;
+            }
+
+            out.writeInt(STATUS_OK);
+            out.flush();
 
             int op = in.readInt();
 
@@ -171,6 +250,95 @@ public final class AdbShellServer {
             } catch (Throwable ignoredError) {
                 // 对端已经没了
             }
+        }
+    }
+
+    /**
+     * 从 /proc/net/tcp 查出这条回环连接的客户端 socket 属于哪个 UID。
+     *
+     * <p>TCP 没有 SO_PEERCRED，但 /proc/net/tcp 的每一行都带 socket owner uid。
+     * 客户端连接在本机的条目形如：
+     * <pre>0100007F:&lt;clientPort&gt; 0100007F:&lt;serverPort&gt; 01 ... &lt;uid&gt; ...</pre>
+     * 服务端是 shell/root，能读这张表；普通应用读不到，因此这个判断不可被应用侧伪造。
+     */
+    private static int findPeerUid(int serverPort, int clientPort) {
+
+        for (int attempt = 0; attempt < 8; attempt++) {
+
+            // Java 的 ServerSocket 在双栈设备上可能把 127.0.0.1 绑成 ::ffff:127.0.0.1，
+            // 客户端连接也就落在 tcp6 表里；两张表都要查。
+            int uid = findPeerUidIn("/proc/net/tcp", serverPort, clientPort);
+
+            if (uid >= 0) return uid;
+
+            uid = findPeerUidIn("/proc/net/tcp6", serverPort, clientPort);
+
+            if (uid >= 0) return uid;
+
+            try {
+                Thread.sleep(10L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return -1;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int findPeerUidIn(String table, int serverPort, int clientPort) {
+
+        try (BufferedReader reader = new BufferedReader(new FileReader(table))) {
+
+            String line;
+
+            while ((line = reader.readLine()) != null) {
+
+                String[] parts = line.trim().split("\\s+");
+
+                // sl local_address rem_address st ... uid ...
+                if (parts.length < 8 || !"01".equals(parts[3])) continue;
+
+                int localPort = parsePort(parts[1]);
+                int remotePort = parsePort(parts[2]);
+
+                // 客户端 socket：本地端口是客户端的临时端口，远端端口是服务端监听端口。
+                if (localPort == clientPort && remotePort == serverPort) {
+                    return Integer.parseInt(parts[7]);
+                }
+            }
+
+        } catch (Throwable ignored) {
+            // 表可能正好在更新，交给外层重试
+        }
+
+        return -1;
+    }
+
+    private static int parsePort(String address) {
+
+        int colon = address.lastIndexOf(':');
+
+        if (colon < 0 || colon + 1 >= address.length()) return -1;
+
+        return Integer.parseInt(address.substring(colon + 1), 16);
+    }
+
+    private static byte[] hmac(String token, byte[] domain, byte[] nonce) throws IOException {
+
+        try {
+
+            Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+            mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), HMAC_ALGORITHM));
+
+            mac.update(domain);
+            mac.update((byte) 0);
+            mac.update(nonce);
+
+            return mac.doFinal();
+
+        } catch (Throwable t) {
+            throw new IOException("HMAC unavailable: " + t.getMessage(), t);
         }
     }
 
