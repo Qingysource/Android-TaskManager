@@ -42,23 +42,49 @@ import androidx.core.content.ContextCompat
 
 import android.content.ActivityNotFoundException
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.Adb
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
@@ -68,17 +94,24 @@ import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Percent
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.TableChart
 
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 
@@ -92,10 +125,19 @@ import androidx.compose.runtime.setValue
 
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.GenericShape
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
@@ -126,6 +168,23 @@ internal const val SETTINGS_FEEDBACK_URL = "https://github.com/Qingysource/Andro
  */
 data class SettingsValues(
     val appTheme: String,
+
+    /**
+     * 应用强调色（见 SettingsCatalog.COLORS）。
+     *
+     * system = 跟随系统（Android 12+ 走壁纸动态取色，低版本回落项目默认色）；
+     * 其它值 = 固定色板，只换强调色，深浅模式仍由 [appTheme] 决定。
+     */
+    val appColor: String,
+
+    /**
+     * 表格强调颜色：是否让进程页 / 用户页的统计热度格使用固定的醒目蓝。
+     *
+     * 默认 false，保持跟随 [appColor] 现行为；打开后只影响这两页的统计格底色，
+     * 不改表头、选中行、文字颜色，也不影响其它页面。
+     */
+    val tableAccentColor: Boolean,
+
     val defaultStartPage: String,
     val updateSpeed: String,
 
@@ -186,6 +245,11 @@ data class SettingsValues(
 val SettingsDefaults = SettingsValues(
     // 默认值写的是**内部标识**，不是界面文案：它们会和 settings.json 里的旧值直接比较
     appTheme = SettingsCatalog.THEME_SYSTEM,
+    appColor = SettingsCatalog.COLOR_SYSTEM,
+
+    // 默认跟随主题色：升级后外观与之前完全一致，想要醒目蓝的用户自己打开
+    tableAccentColor = false,
+
     defaultStartPage = SettingsCatalog.PAGE_PROCESSES,
     updateSpeed = SettingsCatalog.SPEED_NORMAL,
 
@@ -228,6 +292,8 @@ val SettingsDefaults = SettingsValues(
 enum class SettingKey(val storageKey: String) {
 
     APP_THEME("app_theme"),
+    APP_COLOR("app_color"),
+    TABLE_ACCENT_COLOR("table_accent_color"),
     DEFAULT_START_PAGE("default_start_page"),
     UPDATE_SPEED("update_speed"),
     CPU_USAGE_PRECISION("cpu_usage_precision"),
@@ -316,6 +382,8 @@ object SettingsApi : ISettingsApi {
 
         return when (key) {
             SettingKey.APP_THEME -> d.appTheme
+            SettingKey.APP_COLOR -> d.appColor
+            SettingKey.TABLE_ACCENT_COLOR -> d.tableAccentColor
             SettingKey.DEFAULT_START_PAGE -> d.defaultStartPage
             SettingKey.UPDATE_SPEED -> d.updateSpeed
 
@@ -346,6 +414,8 @@ object SettingsApi : ISettingsApi {
      */
     override fun toMap(values: SettingsValues): Map<String, Any> = mapOf(
         SettingKey.APP_THEME.storageKey to values.appTheme,
+        SettingKey.APP_COLOR.storageKey to values.appColor,
+        SettingKey.TABLE_ACCENT_COLOR.storageKey to values.tableAccentColor,
         SettingKey.DEFAULT_START_PAGE.storageKey to values.defaultStartPage,
         SettingKey.UPDATE_SPEED.storageKey to values.updateSpeed,
 
@@ -385,6 +455,8 @@ object SettingsApi : ISettingsApi {
 
         return SettingsValues(
             appTheme = readString(SettingKey.APP_THEME, d.appTheme),
+            appColor = readString(SettingKey.APP_COLOR, d.appColor),
+            tableAccentColor = readBoolean(SettingKey.TABLE_ACCENT_COLOR, d.tableAccentColor),
             defaultStartPage = readString(SettingKey.DEFAULT_START_PAGE, d.defaultStartPage),
             updateSpeed = readString(SettingKey.UPDATE_SPEED, d.updateSpeed),
 
@@ -450,6 +522,8 @@ object SettingsApi : ISettingsApi {
  *        默认直连 UIService.instanceOrNull()：普通界面与浮窗在同一个进程，两处都能拿到；
  *        服务没起来时返回 null，此时"用户身份"不做切换（宁可不动，也不猜权限）。
  *        身份选择与两个授权按钮都只走这个接口，页面不自己判断 Shizuku / Root。
+ * @param selinuxApi 取 SELinux 控制接口（[ISelinuxControlApi]）。
+ *        读写都由 Linux ELF 后端直接操作 selinuxfs，页面不调 setenforce / getenforce。
  */
 /** 页面实现状态：设置页已实现（全部设置项可读写并落盘）。 */
 val SettingsPageState: PageState = PageState.IMPLEMENTED
@@ -460,7 +534,8 @@ fun SettingsScreen(
     onSettingChanged: (SettingKey, Any) -> Unit = { _, _ -> },
     hostedInOverlay: Boolean = false,
     credentialApi: () -> IUserCredentialApi? = { UIService.instanceOrNull() },
-    autoGrantApi: () -> IPermissionAutoGrantApi? = { UIService.instanceOrNull() }
+    autoGrantApi: () -> IPermissionAutoGrantApi? = { UIService.instanceOrNull() },
+    selinuxApi: () -> ISelinuxControlApi? = { UIService.instanceOrNull() }
 ) {
 
     // =====================================================
@@ -485,6 +560,14 @@ fun SettingsScreen(
 
     var appTheme by remember(layoutEpoch, initialValues) {
         mutableStateOf(initialValues.appTheme)
+    }
+
+    var appColor by remember(layoutEpoch, initialValues) {
+        mutableStateOf(initialValues.appColor)
+    }
+
+    var tableAccentColor by remember(layoutEpoch, initialValues) {
+        mutableStateOf(initialValues.tableAccentColor)
     }
 
     // =====================================================
@@ -591,12 +674,24 @@ fun SettingsScreen(
     /** 取特殊权限静默授权接口；服务没起来时是 null（直接回退原有系统页流程）。 */
     val autoGrantApiRef = autoGrantApi()
 
+    /** 取 SELinux 控制接口；服务没起来时是 null，选择会直接按失败处理。 */
+    val selinuxApiRef = selinuxApi()
+
     /** 当前生效身份（服务说了算）。 */
     val credentialIdentity = UserCredentialState.identity.value
 
     /** 两条提权通道的授权状态：决定按钮显示"请求权限"还是灰掉的"已授权"。 */
     val shizukuGranted = UserCredentialState.shizukuGranted.value
     val rootGranted = UserCredentialState.rootGranted.value
+
+    /**
+     * SELinux 只有在"已拿到 root 能力 + 当前上游身份就是 root"时才允许改。
+     *
+     * 只拿到 root 能力、但仍以普通身份运行时，Linux 后端不是 uid 0；
+     * 这时允许选择只会让每次操作都失败。明确要求先切到 root，页面不做越权尝试。
+     */
+    val selinuxEditable = rootGranted &&
+        credentialIdentity == SettingsCatalog.CREDENTIAL_ROOT
 
     /** Shizuku 服务端是不是 root 身份（决定它提供的是 root 能力还是 shell 能力）。 */
     val shizukuRoot = UserCredentialState.shizukuRoot.value
@@ -605,10 +700,46 @@ fun SettingsScreen(
     val shizukuInstalled = UserCredentialState.shizukuInstalled.value
     val shizukuRunning = UserCredentialState.shizukuRunning.value
 
+    /** 本应用自己的 ADB Shell 服务端状态：按钮显示"查看操作"还是"已授权"，以及 uid。 */
+    val adbShellAvailable = UserCredentialState.adbShellAvailable.value
+    val adbShellUid = UserCredentialState.adbShellUid.value
+    val adbShellRoot = UserCredentialState.adbShellRoot.value
+
+    /** SELinux 当前模式；null = 还没读到 / 后端读不到。 */
+    var selinuxMode by remember {
+        mutableStateOf<SelinuxMode?>(null)
+    }
+
+    /** 切换请求正在路上，防止连点重复写 selinuxfs。 */
+    var selinuxChanging by remember {
+        mutableStateOf(false)
+    }
+
+    /** 切换没生效时的提示：复用详细信息页同款"操作失败 + 拒绝访问"弹窗。 */
+    var showSelinuxFailureDialog by rememberSaveable {
+        mutableStateOf(false)
+    }
+
     // 进入页面时主动取一次快照：把真实授权状态从服务拉到界面。
     // 之后服务侧任何一次 credentialSnapshot() 也会推同样的状态，所以按钮能自己变。
     LaunchedEffect(Unit) {
         credentialApiRef?.credentialSnapshot()
+    }
+
+    /**
+     * 进入凭据分组、确实具备 root 身份时，向后端读一次当前 SELinux 模式。
+     *
+     * 只读不写；读不到就显示"未知"，不因为一次查询失败弹窗。
+     */
+    LaunchedEffect(credentialExpanded, selinuxEditable) {
+
+        if (credentialExpanded && selinuxEditable) {
+            selinuxApiRef?.readSelinuxMode { result ->
+                selinuxMode = result.mode
+            }
+        } else if (!selinuxEditable) {
+            selinuxMode = null
+        }
     }
 
     // 身份被拒绝时的提示：只弹框 + 保持原选择，不改任何状态
@@ -618,6 +749,27 @@ fun SettingsScreen(
 
     var identityRejectedNote by rememberSaveable {
         mutableStateOf("")
+    }
+
+    // ADB Shell “查看操作”弹窗：命令由 UIService 生成（包含握手 token），页面只负责展示/复制。
+    var showAdbShellGuideDialog by rememberSaveable {
+        mutableStateOf(false)
+    }
+
+    var adbShellStartCommand by rememberSaveable {
+        mutableStateOf("")
+    }
+
+    var adbShellStopCommand by rememberSaveable {
+        mutableStateOf("")
+    }
+
+    var adbShellCommandCopied by rememberSaveable {
+        mutableStateOf(false)
+    }
+
+    var adbShellStopCommandCopied by rememberSaveable {
+        mutableStateOf(false)
     }
 
     // =====================================================
@@ -962,6 +1114,8 @@ fun SettingsScreen(
 
     val currentSettings = SettingsValues(
         appTheme = appTheme,
+        appColor = appColor,
+        tableAccentColor = tableAccentColor,
         defaultStartPage = defaultStartPage,
         updateSpeed = updateSpeed,
         cpuUsagePrecision = cpuUsagePrecision,
@@ -1012,11 +1166,39 @@ fun SettingsScreen(
     }
 
     /**
+     * 切换强调色：只改色板，不改深浅模式。
+     *
+     * 和主题一样立刻生效：写 ThemeState.color -> TaskManagerTheme 重组。
+     * 固定色板不依赖动态取色，低版本设备也能用。
+     */
+    fun updateAppColor(value: String) {
+        if (appColor == value) return
+
+        appColor = value
+
+        onSettingChanged(SettingKey.APP_COLOR, value)
+    }
+
+    /**
+     * 表格强调颜色：只切进程页 / 用户页统计格的取色方式。
+     *
+     * 打开后两页改用旧版固定醒目蓝，关闭后继续跟随 [appColor]；
+     * 不改变这两个页面的表头、选中行和文字颜色，也不影响其它页面。
+     */
+    fun updateTableAccentColor(value: Boolean) {
+        if (tableAccentColor == value) return
+
+        tableAccentColor = value
+
+        onSettingChanged(SettingKey.TABLE_ACCENT_COLOR, value)
+    }
+
+    /**
      * 切换"用户身份"：先问 UIService 能不能用，能用才生效；不能用就弹框，选项留在原处。
      *
      * 为什么不是"先改再回退"：界面显示的就是状态值，改了再退回会闪一下。
      * 这里干脆不改——下拉里从头到尾还是原来那个选项，视觉上天然就是"回退"。
-     * （身份不落盘，所以这次"回退"没有任何持久化后果，重启也不会记住被拒绝的选择。）
+     * （身份本身由 UIService 落盘；被拒绝的这次选择不会写进存档。）
      */
     fun updateUserIdentity(value: String) {
         if (value == credentialIdentity) return
@@ -1040,6 +1222,15 @@ fun SettingsScreen(
                 CredentialDecision.MISSING_SHIZUKU -> {
                     identityRejectedNote = AppStrings.s(
                         R.string.setting_identity_need_shizuku,
+                        SettingsCatalog.optionLabel(value)
+                    )
+
+                    showIdentityRejectedDialog = true
+                }
+
+                CredentialDecision.MISSING_ADB_SHELL -> {
+                    identityRejectedNote = AppStrings.s(
+                        R.string.setting_identity_need_adb_shell,
                         SettingsCatalog.optionLabel(value)
                     )
 
@@ -1073,6 +1264,46 @@ fun SettingsScreen(
 
                     showIdentityRejectedDialog = true
                 }
+            }
+        }
+    }
+
+    /**
+     * 切换 SELinux 模式。
+     *
+     * 和身份切换同一原则：**先让后端真正切成功，页面才改选项**。
+     * 失败时下拉仍停在原来的模式，并弹出与详细信息页一致的操作失败提示。
+     */
+    fun updateSelinuxMode(value: String) {
+
+        val target = SelinuxMode.fromWire(value) ?: return
+
+        if (selinuxChanging || selinuxMode == target) return
+
+        val api = selinuxApiRef
+
+        if (api == null) {
+            showSelinuxFailureDialog = true
+
+            return
+        }
+
+        selinuxChanging = true
+
+        api.setSelinuxMode(target) { result ->
+
+            selinuxChanging = false
+
+            if (result.ok && result.mode == target) {
+
+                selinuxMode = target
+
+            } else {
+
+                // 失败时只接受后端复核出来的真实状态；拿不到就保持原选项
+                result.mode?.let { selinuxMode = it }
+
+                showSelinuxFailureDialog = true
             }
         }
     }
@@ -1390,6 +1621,8 @@ fun SettingsScreen(
 
     fun resetSettings() {
         updateAppTheme(SettingsDefaults.appTheme)
+        updateAppColor(SettingsDefaults.appColor)
+        updateTableAccentColor(SettingsDefaults.tableAccentColor)
         updateDefaultStartPage(SettingsDefaults.defaultStartPage)
         updateUpdateSpeed(SettingsDefaults.updateSpeed)
 
@@ -1440,6 +1673,24 @@ fun SettingsScreen(
                 options = SettingsCatalog.THEMES,
                 onSelected = ::updateAppTheme,
                 hostedInOverlay = hostedInOverlay
+            )
+
+            SettingsColorPalette(
+                title = AppStrings.s(R.string.setting_color),
+                description = SettingsCatalog.optionLabel(appColor),
+                selected = appColor,
+                onSelected = ::updateAppColor
+            )
+
+            // 只影响进程页 / 用户页的统计格底色：打开后退回旧版固定醒目蓝，
+            // 关闭后跟随上面选择的颜色。
+            // 和参考项目「自动清理」同一套交互：整行可点、左侧表格图标、右侧带勾的 Switch。
+            SettingsSwitchCard(
+                icon = Icons.Outlined.TableChart,
+                title = AppStrings.s(R.string.setting_table_accent_color),
+                description = AppStrings.s(R.string.setting_table_accent_color_desc),
+                checked = tableAccentColor,
+                onCheckedChange = ::updateTableAccentColor
             )
         }
 
@@ -1606,7 +1857,7 @@ fun SettingsScreen(
         // 位置按需求定：夹在"高级"和"重置设置"之间。
         // 这里不再额外加一行分组小标题：卡片自己的标题就是"用户凭据"，
         // 再加一个同名小标题会变成"用户凭据 / 用户凭据"上下重复。
-        // 三项都不落盘（身份是运行时能力，授权状态由服务持有），本组没有任何落盘入口。
+        // 身份选择由 UIService 落盘（包括 ADB(Shell) 的偏好），授权状态由各服务实时探测。
         // =================================================
 
         Column(
@@ -1630,11 +1881,86 @@ fun SettingsScreen(
                     hostedInOverlay = hostedInOverlay
                 )
 
-                // ② Shizuku：右侧按钮按状态变化——
+                // ② ADB Shell：本应用自己的通道，放在 Shizuku 之前。
+                //    未授权时按钮是“查看操作”；已授权时按钮变成“停止”，点了直接关掉服务端。
+                SettingsPermissionRow(
+                    title = AppStrings.s(R.string.setting_adb_shell),
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Filled.Adb,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+
+                    description = when {
+                        adbShellAvailable && adbShellRoot ->
+                            AppStrings.s(R.string.setting_adb_shell_root_ready)
+
+                        adbShellAvailable ->
+                            AppStrings.s(R.string.setting_adb_shell_ready, adbShellUid)
+
+                        else ->
+                            AppStrings.s(R.string.setting_adb_shell_desc)
+                    },
+
+                    granted = adbShellAvailable,
+
+                    onRequest = {
+                        if (adbShellAvailable) {
+
+                            // 已授权：按钮就是“停止”，点了直接让服务端退出
+                            credentialApiRef?.stopAdbShellServer { stopped ->
+
+                                if (!stopped) {
+                                    // 停不掉（比如服务端已经半死）：退回命令弹窗，让用户手动停
+                                    adbShellStartCommand =
+                                        credentialApiRef?.adbShellStartCommand()
+                                            ?: AppStrings.s(R.string.setting_identity_no_service)
+
+                                    adbShellStopCommand =
+                                        credentialApiRef?.adbShellStopCommand().orEmpty()
+
+                                    adbShellCommandCopied = false
+                                    adbShellStopCommandCopied = false
+                                    showAdbShellGuideDialog = true
+                                }
+                            }
+
+                        } else {
+
+                            adbShellStartCommand =
+                                credentialApiRef?.adbShellStartCommand()
+                                    ?: AppStrings.s(R.string.setting_identity_no_service)
+
+                            adbShellStopCommand =
+                                credentialApiRef?.adbShellStopCommand().orEmpty()
+
+                            adbShellCommandCopied = false
+                            adbShellStopCommandCopied = false
+                            showAdbShellGuideDialog = true
+                        }
+                    },
+
+                    actionText = AppStrings.s(R.string.setting_adb_shell_view_ops),
+
+                    buttonEnabled = true,
+
+                    grantedActionText = AppStrings.s(R.string.setting_adb_shell_stop_action)
+                )
+
+                // ③ Shizuku：右侧按钮按状态变化——
                 //    已授权 -> 灰掉的"已授权"；没装 -> "请求权限"（点了失败框会提示去安装）；
                 //    装了但服务没跑 -> "打开 Shizuku"（我们无法替它启动服务，只能把用户送过去）
                 SettingsPermissionRow(
                     title = "Shizuku",
+                    icon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_shizuku_monochrome),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
 
                     description = when {
 
@@ -1672,6 +1998,14 @@ fun SettingsScreen(
                 //    Shizuku 以 root 运行时这里同样是"已授权"（root 能力已经拿到）
                 SettingsPermissionRow(
                     title = "Root",
+                    icon = {
+                        Text(
+                            text = "#",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
                     description = if (shizukuGranted && shizukuRoot && !rootGranted) {
                         AppStrings.s(R.string.setting_root_ready)
                     } else if (shizukuGranted && shizukuRoot) {
@@ -1681,6 +2015,31 @@ fun SettingsScreen(
                     },
                     granted = rootGranted,
                     onRequest = ::requestRootPermission
+                )
+
+                // ④ SELinux：直接读写 selinuxfs，三个模式与 Linux 官方术语一致。
+                //    只有 root 身份真正在跑时才允许改；后端复核成功才更新选项。
+                SettingsDropdown(
+                    icon = Icons.Filled.Security,
+                    title = AppStrings.s(R.string.setting_selinux),
+                    description = if (selinuxEditable) {
+                        AppStrings.s(
+                            R.string.setting_selinux_current,
+                            selinuxModeLabel(selinuxMode)
+                        ) + " " + AppStrings.s(R.string.setting_selinux_desc)
+                    } else {
+                        AppStrings.s(R.string.setting_selinux_need_root)
+                    },
+                    selected = selinuxMode?.wire ?: "unknown",
+                    options = listOf(
+                        SelinuxMode.ENFORCING.wire,
+                        SelinuxMode.PERMISSIVE.wire,
+                        SelinuxMode.DISABLED.wire
+                    ),
+                    onSelected = ::updateSelinuxMode,
+                    hostedInOverlay = hostedInOverlay,
+                    enabled = selinuxEditable && !selinuxChanging,
+                    labelOf = { selinuxModeLabel(SelinuxMode.fromWire(it)) }
                 )
             }
         }
@@ -1798,6 +2157,32 @@ fun SettingsScreen(
     }
 
     // =====================================================
+    // SELinux 切换失败
+    //
+    // 和详细信息页的操作失败弹窗保持一致：标题"操作失败"、正文"拒绝访问"。
+    // 只要后端没有把真实模式切到用户选的这一项就弹，选项保持原值。
+    // =====================================================
+
+    if (showSelinuxFailureDialog) {
+        SettingsDialog(
+            hostedInOverlay = hostedInOverlay,
+            onDismissRequest = {
+                showSelinuxFailureDialog = false
+            },
+            title = AppStrings.s(R.string.details_operation_failed),
+            body = {
+                OperationFailureBody(AppStrings.s(R.string.svc_access_denied))
+            },
+            confirmText = AppStrings.s(R.string.setting_got_it),
+            onConfirm = {
+                showSelinuxFailureDialog = false
+            },
+            dismissText = null,
+            onDismiss = { }
+        )
+    }
+
+    // =====================================================
     // [OVERLAY-v1] 悬浮窗权限说明对话框
     //
     // 为什么必须有这一步：SYSTEM_ALERT_WINDOW 没有运行时申请接口，
@@ -1908,6 +2293,159 @@ fun SettingsScreen(
 
                 pendingEnableA11y = false
             }
+        )
+    }
+
+    // =====================================================
+    // ADB Shell “查看操作”：告诉用户怎么用 adb 拉起本应用自带的服务端
+    // =====================================================
+
+    if (showAdbShellGuideDialog) {
+
+        SettingsDialog(
+            hostedInOverlay = hostedInOverlay,
+            onDismissRequest = {
+                showAdbShellGuideDialog = false
+            },
+            title = AppStrings.s(R.string.setting_adb_shell_guide_title),
+            body = {
+                // 整段说明都放在 SelectionContainer 里：正文和命令都能长按选中，
+                // 两个命令下面各保留一个一键复制按钮。
+                SelectionContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 560.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_guide_intro),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_guide_step1),
+                    style = MaterialTheme.typography.bodySmall
+                )
+
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_guide_step2),
+                    style = MaterialTheme.typography.bodySmall
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = MaterialTheme.shapes.small
+                        )
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = adbShellStartCommand,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                TextButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(
+                            android.content.ClipboardManager::class.java
+                        )
+
+                        clipboard?.setPrimaryClip(
+                            android.content.ClipData.newPlainText(
+                                "ADB Shell command",
+                                adbShellStartCommand
+                            )
+                        )
+
+                        adbShellCommandCopied = true
+                    }
+                ) {
+                    Text(
+                        if (adbShellCommandCopied) {
+                            AppStrings.s(R.string.setting_adb_shell_copied)
+                        } else {
+                            AppStrings.s(R.string.setting_adb_shell_copy)
+                        }
+                    )
+                }
+
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_guide_step3),
+                    style = MaterialTheme.typography.bodySmall
+                )
+
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_guide_root_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_guide_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Text(
+                    text = AppStrings.s(R.string.setting_adb_shell_stop_label),
+                    style = MaterialTheme.typography.bodySmall
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = MaterialTheme.shapes.small
+                        )
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = adbShellStopCommand,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                TextButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(
+                            android.content.ClipboardManager::class.java
+                        )
+
+                        clipboard?.setPrimaryClip(
+                            android.content.ClipData.newPlainText(
+                                "ADB Shell stop command",
+                                adbShellStopCommand
+                            )
+                        )
+
+                        adbShellStopCommandCopied = true
+                    }
+                ) {
+                    Text(
+                        if (adbShellStopCommandCopied) {
+                            AppStrings.s(R.string.setting_adb_shell_copied)
+                        } else {
+                            AppStrings.s(R.string.setting_adb_shell_copy)
+                        }
+                    )
+                }
+                    }
+                }
+            },
+            confirmText = AppStrings.s(R.string.setting_adb_shell_close),
+            onConfirm = {
+                showAdbShellGuideDialog = false
+            },
+            dismissText = null,
+            onDismiss = { }
         )
     }
 
@@ -2132,8 +2670,21 @@ private fun SettingsExpandableGroup(
     onExpandedChange: (Boolean) -> Unit,
     content: @Composable () -> Unit
 ) {
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "settingsGroupArrow"
+    )
+
     Card(
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        )
     ) {
         Column(
             modifier = Modifier.fillMaxWidth()
@@ -2175,19 +2726,36 @@ private fun SettingsExpandableGroup(
                     )
                 }
 
-                // 右侧展开/折叠箭头
+                // 右侧展开/折叠箭头：同一个箭头旋转，不再瞬间换图标
                 Icon(
-                    imageVector = if (expanded) {
-                        Icons.Filled.ExpandLess
-                    } else {
-                        Icons.Filled.ExpandMore
-                    },
+                    imageVector = Icons.Filled.ExpandMore,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.rotate(arrowRotation)
                 )
             }
 
-            if (expanded) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.84f,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    expandFrom = Alignment.Top
+                ) + fadeIn(
+                    animationSpec = tween(durationMillis = 180, delayMillis = 30)
+                ),
+                exit = shrinkVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.9f,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    shrinkTowards = Alignment.Top
+                ) + fadeOut(
+                    animationSpec = tween(durationMillis = 120)
+                )
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2330,6 +2898,19 @@ private fun SettingsDialog(
 // 下拉选择设置卡片
 // =========================================================
 
+/**
+ * SELinux 协议标识 -> 界面文案。
+ *
+ * 中文按 Red Hat 官方术语：强制（enforcing）/ 宽容（permissive）/ 禁用（disabled）。
+ * 这里保留 `unknown` 一个额外状态：读取失败时按钮显示"未知"，但选项仍只有三种模式。
+ */
+private fun selinuxModeLabel(mode: SelinuxMode?): String = when (mode) {
+    SelinuxMode.ENFORCING -> AppStrings.s(R.string.setting_selinux_mode_enforcing)
+    SelinuxMode.PERMISSIVE -> AppStrings.s(R.string.setting_selinux_mode_permissive)
+    SelinuxMode.DISABLED -> AppStrings.s(R.string.setting_selinux_mode_disabled)
+    null -> AppStrings.s(R.string.setting_selinux_mode_unknown)
+}
+
 @Composable
 private fun SettingsDropdown(
     icon: ImageVector,
@@ -2338,14 +2919,22 @@ private fun SettingsDropdown(
     selected: String,
     options: List<String>,
     onSelected: (String) -> Unit,
-    hostedInOverlay: Boolean
+    hostedInOverlay: Boolean,
+    enabled: Boolean = true,
+    labelOf: (String) -> String = { SettingsCatalog.optionLabel(it) }
 ) {
     var expanded by remember {
         mutableStateOf(false)
     }
 
+    val buttonLabel = labelOf(selected)
+
     Card(
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        )
     ) {
         Column(
             modifier = Modifier.fillMaxWidth()
@@ -2387,25 +2976,45 @@ private fun SettingsDropdown(
                 if (hostedInOverlay) {
                     // 浮窗里不弹 DropdownMenu：它也是独立 Popup 窗口，同样要窗口令牌
                     OutlinedButton(
+                        enabled = enabled,
                         onClick = {
                             expanded = !expanded
-                        }
+                        },
+                        modifier = Modifier.animateContentSize(
+                            animationSpec = tween(durationMillis = 180)
+                        )
                     ) {
-                        Text(SettingsCatalog.optionLabel(selected))
+                        Crossfade(
+                            targetState = buttonLabel,
+                            animationSpec = tween(durationMillis = 160),
+                            label = "settingsDropdownLabel"
+                        ) { label ->
+                            Text(label)
+                        }
                     }
                 } else {
                     Box {
                         OutlinedButton(
+                            enabled = enabled,
                             onClick = {
                                 expanded = true
-                            }
+                            },
+                            modifier = Modifier.animateContentSize(
+                                animationSpec = tween(durationMillis = 180)
+                            )
                         ) {
                             // 按钮上显示的是映射后的文案，selected 本身仍是内部标识
-                            Text(SettingsCatalog.optionLabel(selected))
+                            Crossfade(
+                                targetState = buttonLabel,
+                                animationSpec = tween(durationMillis = 160),
+                                label = "settingsDropdownLabel"
+                            ) { label ->
+                                Text(label)
+                            }
                         }
 
                         DropdownMenu(
-                            expanded = expanded,
+                            expanded = expanded && enabled,
                             onDismissRequest = {
                                 expanded = false
                             }
@@ -2413,7 +3022,7 @@ private fun SettingsDropdown(
                             options.forEach { option ->
                                 DropdownMenuItem(
                                     text = {
-                                        Text(SettingsCatalog.optionLabel(option))
+                                        Text(labelOf(option))
                                     },
                                     onClick = {
                                         expanded = false
@@ -2427,7 +3036,27 @@ private fun SettingsDropdown(
             }
 
             // 浮窗模式：就地展开选项列表，不开新窗口
-            if (hostedInOverlay && expanded) {
+            AnimatedVisibility(
+                visible = hostedInOverlay && expanded && enabled,
+                enter = expandVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.84f,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    expandFrom = Alignment.Top
+                ) + fadeIn(
+                    animationSpec = tween(durationMillis = 150, delayMillis = 20)
+                ),
+                exit = shrinkVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.9f,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    shrinkTowards = Alignment.Top
+                ) + fadeOut(
+                    animationSpec = tween(durationMillis = 110)
+                )
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2442,7 +3071,7 @@ private fun SettingsDropdown(
                         val isSelected = option == selected
 
                         Text(
-                            text = SettingsCatalog.optionLabel(option),
+                            text = labelOf(option),
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (isSelected) {
                                 MaterialTheme.colorScheme.primary
@@ -2468,6 +3097,286 @@ private fun SettingsDropdown(
 }
 
 // =========================================================
+// 颜色选择卡片
+// =========================================================
+
+/**
+ * 「颜色」设置卡片：标题行点一下展开一排色板，再点收起。
+ *
+ * 视觉与 Eynnzerr/TelemetryCleaner 的 ThemeSettings 保持一致：
+ * 每个色板是「上 / 左下 / 右下」三色拼块，选中项变成四瓣 Cookie 形，
+ * 中央盖一枚 surface 色圆底 + primary 色勾，标签在下方。
+ *
+ * 不做 DropdownMenu：这是横向色板，而且浮窗里不能弹 Popup，
+ * 就地展开对两种承载方式都成立。色板顺序、显示名、持久化 code 全部来自 SettingsCatalog。
+ */
+/**
+ * Material 3 Expressive 的 Cookie4Sided 形状。
+ *
+ * 参考项目直接调用 MaterialShapes.Cookie4Sided.toShape()，当前工程 Material3 1.4.0
+ * 没有该 API，因此按参考形状的 8 个锚点（4 个外瓣 + 4 个收腰）加圆角绘制。
+ */
+private val Cookie4SidedShape = GenericShape { size, _ ->
+    val anchors = listOf(
+        Offset(1.000f, 1.000f),
+        Offset(0.500f, 0.784f),
+        Offset(0.000f, 1.000f),
+        Offset(0.216f, 0.500f),
+        Offset(0.000f, 0.000f),
+        Offset(0.500f, 0.216f),
+        Offset(1.000f, 0.000f),
+        Offset(0.784f, 0.500f)
+    )
+    val count = anchors.size
+    val tangent = 0.46f
+
+    fun point(index: Int): Offset {
+        val anchor = anchors[(index + count) % count]
+        return Offset(anchor.x * size.width, anchor.y * size.height)
+    }
+
+    fun tangentPoint(anchor: Offset, neighbor: Offset): Offset {
+        return Offset(
+            (anchor.x + (neighbor.x - anchor.x) * tangent) * size.width,
+            (anchor.y + (neighbor.y - anchor.y) * tangent) * size.height
+        )
+    }
+
+    val starts = anchors.indices.map { index ->
+        tangentPoint(anchors[index], anchors[(index - 1 + count) % count])
+    }
+    val ends = anchors.indices.map { index ->
+        tangentPoint(anchors[index], anchors[(index + 1) % count])
+    }
+
+    moveTo(starts[0].x, starts[0].y)
+    for (index in 0 until count) {
+        quadraticTo(
+            point(index).x, point(index).y,
+            ends[index].x, ends[index].y
+        )
+        val nextStart = starts[(index + 1) % count]
+        lineTo(nextStart.x, nextStart.y)
+    }
+    close()
+}
+
+@Composable
+private fun SettingsColorPalette(
+    title: String,
+    description: String,
+    selected: String,
+    onSelected: (String) -> Unit
+) {
+    var expanded by rememberSaveable {
+        mutableStateOf(false)
+    }
+
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "colorChevronRotation"
+    )
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            ListItem(
+                headlineContent = {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                },
+                supportingContent = {
+                    Text(text = description)
+                },
+                leadingContent = {
+                    Icon(
+                        imageVector = Icons.Outlined.Palette,
+                        contentDescription = null
+                    )
+                },
+                trailingContent = {
+                    Icon(
+                        imageVector = Icons.Filled.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.rotate(chevronRotation)
+                    )
+                },
+                modifier = Modifier.clickable {
+                    expanded = !expanded
+                },
+                colors = ListItemDefaults.colors(
+                    containerColor = Color.Transparent
+                )
+            )
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.84f,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    expandFrom = Alignment.Top
+                ) + fadeIn(
+                    animationSpec = tween(durationMillis = 180, delayMillis = 30)
+                ),
+                exit = shrinkVertically(
+                    animationSpec = spring(
+                        dampingRatio = 0.9f,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    shrinkTowards = Alignment.Top
+                ) + fadeOut(
+                    animationSpec = tween(durationMillis = 120)
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectableGroup()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 4.dp,
+                            bottom = 14.dp
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SettingsCatalog.COLORS.forEach { code ->
+                        ColorSwatch(
+                            code = code,
+                            label = SettingsCatalog.optionLabel(code),
+                            selected = code == selected,
+                            onClick = {
+                                onSelected(code)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 单个三色色板 + 下方标签。
+ *
+ * 颜色直接取该色板在当前系统深浅下的 primary / primaryContainer / tertiaryContainer，
+ * 因此设置页看到的色块和选中后实际界面完全同源。
+ */
+@Composable
+private fun ColorSwatch(
+    code: String,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val (primary, primaryContainer, tertiaryContainer) = palettePreviewColors(code)
+    val swatchShape = if (selected) {
+        Cookie4SidedShape
+    } else {
+        CircleShape
+    }
+
+    Column(
+        modifier = Modifier
+            .widthIn(min = 60.dp)
+            .clip(MaterialTheme.shapes.large)
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = onClick
+            )
+            .padding(
+                horizontal = 4.dp,
+                vertical = 6.dp
+            ),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(swatchShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val halfH = size.height / 2f
+                val halfW = size.width / 2f
+
+                // 上：主色；左下：主色容器；右下：三级色容器
+                drawRect(
+                    color = primary,
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, halfH)
+                )
+                drawRect(
+                    color = primaryContainer,
+                    topLeft = Offset(0f, halfH),
+                    size = Size(halfW, halfH)
+                )
+                drawRect(
+                    color = tertiaryContainer,
+                    topLeft = Offset(halfW, halfH),
+                    size = Size(halfW, halfH)
+                )
+            }
+
+            Crossfade(
+                targetState = selected,
+                animationSpec = tween(durationMillis = 150),
+                label = "colorSelectionCheck"
+            ) { isSelected ->
+                if (isSelected) {
+                    Surface(
+                        modifier = Modifier.size(22.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        contentColor = primary
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            textAlign = TextAlign.Center,
+            maxLines = 1
+        )
+    }
+}
+
+// =========================================================
 // 权限申请行（用户凭据：Shizuku / Root）
 // =========================================================
 
@@ -2488,20 +3397,47 @@ private fun SettingsPermissionRow(
     description: String,
     granted: Boolean,
     onRequest: () -> Unit,
+    /** 行首图标槽：ADB Shell 用 Android 调试图标，Root 用 #；不传就不占位。 */
+    icon: (@Composable () -> Unit)? = null,
     /**
      * 未授权时的按钮文案。
      *
      * 默认"请求权限"；Shizuku 服务没在跑时改成"打开 Shizuku" ——
      * 因为那种情况下点"请求权限"只会立刻失败，先让用户去启动服务才是正路。
      */
-    actionText: String = AppStrings.s(R.string.setting_request_perm)
+    actionText: String = AppStrings.s(R.string.setting_request_perm),
+    /** 已授权时是否仍允许点击（ADB Shell 的“查看操作”需要授权后也能打开）。 */
+    buttonEnabled: Boolean = !granted,
+    /** 已授权但按钮仍可点时显示的文案；null = 沿用原来的灰字“已授权”。 */
+    grantedActionText: String? = null
 ) {
+    val buttonLabel = when {
+        granted && grantedActionText != null -> grantedActionText
+        granted -> AppStrings.s(R.string.setting_granted)
+        else -> actionText
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .padding(
+                horizontal = 16.dp,
+                vertical = 8.dp
+            ),
         verticalAlignment = Alignment.CenterVertically
     ) {
+
+        if (icon != null) {
+            Box(
+                modifier = Modifier.size(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                icon()
+            }
+
+            Spacer(Modifier.width(12.dp))
+        }
+
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -2521,24 +3457,34 @@ private fun SettingsPermissionRow(
 
         OutlinedButton(
             onClick = onRequest,
-            enabled = !granted,
-            modifier = Modifier.padding(start = 12.dp),
+            enabled = buttonEnabled,
+            modifier = Modifier
+                .padding(start = 12.dp)
+                .animateContentSize(
+                    animationSpec = tween(durationMillis = 180)
+                ),
             colors = ButtonDefaults.outlinedButtonColors(
                 contentColor = MaterialTheme.colorScheme.onSurface
             ),
             border = BorderStroke(
                 width = 1.dp,
-                color = if (granted) {
+                color = if (!buttonEnabled) {
                     MaterialTheme.colorScheme.outline.copy(alpha = 0.38f)
                 } else {
                     MaterialTheme.colorScheme.outline
                 }
             )
         ) {
-            Text(
-                text = if (granted) AppStrings.s(R.string.setting_granted) else actionText,
-                textAlign = TextAlign.Center
-            )
+            Crossfade(
+                targetState = buttonLabel,
+                animationSpec = tween(durationMillis = 160),
+                label = "permissionButtonLabel"
+            ) { label ->
+                Text(
+                    text = label,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }
@@ -2546,6 +3492,87 @@ private fun SettingsPermissionRow(
 // =========================================================
 // 复选框设置
 // =========================================================
+
+/**
+ * 带图标的整行开关卡片。
+ *
+ * 参考 TelemetryCleaner 设置页「自动清理」的控件结构：
+ * - 整行可点（toggleable，Role.Switch），不是只有右侧小开关能点；
+ * - 左侧 Material 图标，中间标题 + 说明，右侧 Material 3 Switch；
+ * - 开关打开时，拇指里再画一个 Check，状态一眼可见。
+ *
+ * 这里保留本应用设置卡片的外观（20dp 圆角、surfaceContainer 底色），
+ * 只替换交互与内部排版。
+ */
+@Composable
+private fun SettingsSwitchCard(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        )
+    ) {
+        // 不用 ListItem：它在「标题 + 两行说明」时会把左侧图标顶到标题行，
+        // 右侧开关也和整块文字不完全同心，看起来偏上。这里用 Row 明确按整行居中。
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .toggleable(
+                    value = checked,
+                    role = Role.Switch,
+                    onValueChange = onCheckedChange
+                )
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall
+                )
+
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                thumbContent = if (checked) {
+                    {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(SwitchDefaults.IconSize)
+                        )
+                    }
+                } else {
+                    null
+                }
+            )
+        }
+    }
+}
 
 @Composable
 private fun SettingsCheckbox(
@@ -2660,6 +3687,15 @@ internal object UserCredentialState {
     /** Shizuku 服务端是否以 root 运行（决定 Shizuku 一行怎么描述自己的能力）。 */
     val shizukuRoot = mutableStateOf(false)
 
+    /** 本应用自己的 ADB Shell 服务端是否已经由 adb 拉起。 */
+    val adbShellAvailable = mutableStateOf(false)
+
+    /** ADB Shell 服务端上报的 uid（2000 = shell，0 = root，-1 = 未连接）。 */
+    val adbShellUid = mutableStateOf(-1)
+
+    /** ADB Shell 服务端是否以 root 运行（uid == 0）。 */
+    val adbShellRoot = mutableStateOf(false)
+
     /** Shell(adb) 身份是否真的可用（Shizuku 已授权且服务端是 uid 2000）。 */
     val shellAvailable = mutableStateOf(false)
 
@@ -2679,6 +3715,12 @@ internal object UserCredentialState {
         rootGranted.value = snapshot.rootGranted
 
         shizukuRoot.value = snapshot.shizukuRoot
+
+        adbShellAvailable.value = snapshot.adbShellAvailable
+
+        adbShellUid.value = snapshot.adbShellUid
+
+        adbShellRoot.value = snapshot.adbShellRoot
 
         shellAvailable.value = snapshot.shellAvailable
 

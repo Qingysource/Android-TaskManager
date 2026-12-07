@@ -44,8 +44,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.TrafficStats
 import android.net.Uri
@@ -80,11 +82,15 @@ import java.util.concurrent.TimeUnit
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 
 import com.android.taskmanager.AppStrings
 import com.android.taskmanager.PageSearchKeys
 import com.android.taskmanager.R
+import com.android.taskmanager.TableAccentBlue
+import com.android.taskmanager.THEME_MODE_DARK
+import com.android.taskmanager.THEME_MODE_LIGHT
 import com.android.taskmanager.ChannelHealth
 import com.android.taskmanager.CredentialDecision
 import com.android.taskmanager.CredentialRecord
@@ -96,6 +102,9 @@ import com.android.taskmanager.IOverlayApi
 import com.android.taskmanager.IUIServiceApi
 import com.android.taskmanager.IPermissionAutoGrantApi
 import com.android.taskmanager.IUserCredentialApi
+import com.android.taskmanager.ISelinuxControlApi
+import com.android.taskmanager.SelinuxControlResult
+import com.android.taskmanager.SelinuxMode
 import com.android.taskmanager.LinuxCommand
 import com.android.taskmanager.DetailColumn
 import com.android.taskmanager.DetailColumnId
@@ -133,6 +142,7 @@ import com.android.taskmanager.UpstreamOutput
 import com.android.taskmanager.UserCredentialSnapshot
 import com.android.taskmanager.UserCredentialState
 import com.android.taskmanager.normalizeThemeMode
+import com.android.taskmanager.normalizeThemeColor
 
 import com.android.taskmanager.data.AndroidService
 import com.android.taskmanager.data.AppHistoryRow
@@ -155,6 +165,7 @@ import com.android.taskmanager.data.CpuExtendedSnapshot
 import com.android.taskmanager.data.LinuxRequestType
 import com.android.taskmanager.data.PerformanceSnapshot
 import com.android.taskmanager.data.MemorySnapshot
+import com.android.taskmanager.data.NetworkDetailSnapshot
 import com.android.taskmanager.data.DiskSnapshot
 import com.android.taskmanager.data.GpuSnapshot
 import com.android.taskmanager.data.FIELD_STATUS_UNSUPPORTED
@@ -163,7 +174,8 @@ import com.android.taskmanager.data.ProcessScope
 import com.android.taskmanager.manager.PageManagers
 
 class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, IOverlayApi,
-    IUserCredentialApi, IPermissionAutoGrantApi, ILinuxDataApi, IPageSearchApi {
+    IUserCredentialApi, IPermissionAutoGrantApi, ILinuxDataApi, IPageSearchApi,
+    ISelinuxControlApi {
 
     // ============================================================
     // ① 进程内单例
@@ -375,6 +387,16 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     @Volatile
     private var credentialIdentity: String = SettingsCatalog.CREDENTIAL_NORMAL
 
+    /**
+     * 用户希望下次恢复的身份。
+     *
+     * 绝大多数时候跟 [credentialIdentity] 一样；只有 ADB(Shell) 服务端没启动、
+     * 本次被迫降级普通权限时，这里仍保留 adb_shell，下次启动再探测。
+     * 用户主动改选其他身份时，这里跟着改。
+     */
+    private var preferredCredentialIdentity: String? = null
+
+
     /** 上一次成功写进存档的凭据：用来做"没变化就不写盘"的比对（页面每 400ms 轮询也会调快照）。 */
     @Volatile
     private var persistedCredentials: CredentialRecord? = null
@@ -433,6 +455,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         startupPausedWarmup = pollIntervalMs(settingsSnapshot.updateSpeed) <= 0L
 
         // 3.2 凭据存档：恢复上次身份（能力是否还在，等 3.3 的结果回来再对齐）
+        AdbShellManager.initialize(this)
+
         restoreCredentialIdentity()
 
         // 3.3 自动请求 Shizuku / Root：用户不用每次进设置页点"请求权限"。
@@ -507,6 +531,19 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         return START_STICKY
     }
 
+    /**
+     * 系统深浅色切换时，如果应用主题是「跟随系统」，常驻通知的大图标要立刻换配色。
+     *
+     * 固定浅色 / 深色时系统切换不改变图标颜色，但这里仍统一强制刷新：
+     * 通知正文的四个百分比很可能一分钟都不变，普通 [refreshServiceNotification]
+     * 会因“正文没变”直接返回，所以必须绕过这层去重。
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+
+        refreshServiceNotification(force = true)
+    }
+
     override fun onBind(intent: Intent?): IBinder? {
         // 不暴露 Binder：同进程内直接调方法即可；跨进程需求出现时再换成 Binder/AIDL
         return null
@@ -536,6 +573,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         // 采集线程不再需要：有活也派不出去了
         runCatching { linuxPollExecutor.shutdownNow() }
+
+        runCatching { selinuxExecutor.shutdownNow() }
 
         // 列布局的排队写入先让它落完（都是几十字节，不会等太久）
         runCatching { detailViewSaveExecutor.shutdown() }
@@ -620,6 +659,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         SettingsCatalog.CREDENTIAL_SHELL -> UpstreamIdentityMode.SHELL
 
+        SettingsCatalog.CREDENTIAL_ADB_SHELL -> UpstreamIdentityMode.ADB_SHELL
+
         else -> UpstreamIdentityMode.AUTO
     }
 
@@ -664,11 +705,18 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private fun usePrivilegedUpstream(): Boolean = try {
 
-        if (ShizukuManager.status.value.state == ShizukuState.NOT_INITIALIZED) {
-            ShizukuManager.initialize(applicationContext)
-        }
+        if (upstreamIdentityMode() == UpstreamIdentityMode.ADB_SHELL) {
 
-        ShizukuManager.status.value.isAuthorized || RootManager.isAvailable
+            AdbShellManager.cachedStatus().available
+
+        } else {
+
+            if (ShizukuManager.status.value.state == ShizukuState.NOT_INITIALIZED) {
+                ShizukuManager.initialize(applicationContext)
+            }
+
+            ShizukuManager.status.value.isAuthorized || RootManager.isAvailable
+        }
     } catch (e: Throwable) {
         false
     }
@@ -722,13 +770,17 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         persistedCredentials = record
-        credentialIdentity = record.identity
 
-        UserCredentialState.identity.value = record.identity
+        val preferred = record.preferredIdentity ?: record.identity
+
+        preferredCredentialIdentity = preferred
+        credentialIdentity = preferred
+
+        UserCredentialState.identity.value = preferred
 
         Log.i(
             TAG,
-            "凭据存档：上次身份=${record.identity} " +
+            "凭据存档：上次身份=${record.identity} 期望身份=$preferred " +
                 "shizuku=${record.shizukuGranted} root=${record.rootGranted} " +
                 "shizukuRoot=${record.shizukuRoot}"
         )
@@ -772,11 +824,73 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             // 上游服务仍要启动（首次启动的唯一入口在 finish 里，这条路径直接起一次）。
             autoRequestDone = true
 
+            preferredCredentialIdentity = SettingsCatalog.CREDENTIAL_NORMAL
+
             Log.i(TAG, "上次身份为普通权限，不自动索权")
 
             credentialSnapshot()
 
             if (!upstreamStarted) startUpstreamServices()
+
+            return
+        }
+
+        if (restored == SettingsCatalog.CREDENTIAL_ADB_SHELL) {
+
+            // ADB Shell 通道不能由应用自己启动：服务端要么还活着，要么必须用户重新跑一遍 adb 命令。
+            // 所以这里只探测，不发起 Shizuku / Root 授权，也不把用户的选择悄悄换成别的身份。
+            Thread {
+
+                val status = AdbShellManager.refreshStatus(force = true)
+
+                mainHandler.post {
+
+                    autoRequestDone = true
+
+                    val target = if (status.available) {
+                        SettingsCatalog.CREDENTIAL_ADB_SHELL
+                    } else {
+                        SettingsCatalog.CREDENTIAL_NORMAL
+                    }
+
+                    val wasStarted = upstreamStarted
+
+                    credentialIdentity = target
+
+                    preferredCredentialIdentity = if (status.available) {
+                        SettingsCatalog.CREDENTIAL_ADB_SHELL
+                    } else if (preferredCredentialIdentity == SettingsCatalog.CREDENTIAL_ADB_SHELL) {
+                        // 探测失败只是本次降级，别把用户“选过 ADB(Shell)”这件事从存档里删掉
+                        SettingsCatalog.CREDENTIAL_ADB_SHELL
+                    } else {
+                        target
+                    }
+
+                    UserCredentialState.identity.value = target
+
+                    Log.i(
+                        TAG,
+                        if (status.available) {
+                            "ADB Shell 服务端在线（uid=${status.uid}），恢复 ADB(Shell) 身份"
+                        } else {
+                            "ADB Shell 服务端未运行，本次身份回退普通权限"
+                        }
+                    )
+
+                    credentialSnapshot()
+
+                    if (!wasStarted) {
+                        startUpstreamServices()
+                    } else if (target != SettingsCatalog.CREDENTIAL_ADB_SHELL || !upstreamPrivileged) {
+                        stopUpstreamServices()
+                        startUpstreamServices()
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                name = "TMAdbShellRestore"
+                start()
+            }
 
             return
         }
@@ -842,6 +956,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 }
 
                 credentialIdentity = identity
+
+                preferredCredentialIdentity = identity
 
                 UserCredentialState.identity.value = identity
 
@@ -979,6 +1095,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
             SettingsCatalog.CREDENTIAL_SHELL -> snapshot.shellAvailable
 
+            SettingsCatalog.CREDENTIAL_ADB_SHELL -> snapshot.adbShellAvailable
+
             SettingsCatalog.CREDENTIAL_ROOT -> snapshot.rootGranted
 
             else -> false
@@ -989,6 +1107,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         Log.i(TAG, "上次身份「$credentialIdentity」已不可用，降级为普通权限")
+
+        // ADB(Shell) 的“不可用”通常只是服务端没起来，保留偏好下次再探测；
+        // 其他身份是真的丢了能力，期望身份也跟着降级。
+        if (credentialIdentity != SettingsCatalog.CREDENTIAL_ADB_SHELL) {
+            preferredCredentialIdentity = SettingsCatalog.CREDENTIAL_NORMAL
+        }
 
         credentialIdentity = SettingsCatalog.CREDENTIAL_NORMAL
 
@@ -1014,6 +1138,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val record = CredentialRecord(
             identity = credentialIdentity,
+            preferredIdentity = preferredCredentialIdentity,
             shizukuGranted = snapshot.shizukuGranted,
             rootGranted = snapshot.rootGranted,
             shizukuRoot = snapshot.shizukuRoot
@@ -1056,6 +1181,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private fun applySettingsToRuntime(values: SettingsValues) {
         applyTheme(values.appTheme)
+        applyAppColor(values.appColor)
+        ThemeState.tableAccentColor.value = values.tableAccentColor
+
+        // 首次进前台发生在读设置之前，通知大图标用的是默认“跟随系统”。
+        // 设置读完后再强制重画一次：让配色跟「应用主题」一致，
+        // 冷启动时「表格强调颜色」已经打开也能直接出蓝色。
+        refreshServiceNotification(force = true)
 
         val interval = pollIntervalMs(values.updateSpeed)
 
@@ -1253,7 +1385,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             processOverviewPrevNet.clear()
         }
 
+        val overviewStartedAt = SystemClock.elapsedRealtime()
+
         val packet = linux.processOverview(linuxRequestTimeoutMs)
+
+        val packetAt = SystemClock.elapsedRealtime()
 
         if (packet?.isOk != true) {
             if (packet != null) {
@@ -1263,6 +1399,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         val rows = linuxSnapshotToRows(packet)
+
+        val rowsAt = SystemClock.elapsedRealtime()
         val recordByIdentity = packet.processes.associateBy { identityOfRecord(it) }
 
         val now = SystemClock.elapsedRealtime()
@@ -1273,6 +1411,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         // 网络：每个 uid 一个累计值，速率只能到应用组这一层，拆不到同包每个进程
+        val networkStartedAt = SystemClock.elapsedRealtime()
         val networkRates = HashMap<Int, Long?>()
         val netTotals = HashMap<Int, Long>()
 
@@ -1296,6 +1435,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             netTotals[uid] = total
         }
 
+        val networkAt = SystemClock.elapsedRealtime()
+
         // 磁盘：每进程累计读写字节差值；首帧没有基准，返回 null。
         //
         // 后端若是 shell 身份，/proc/<pid>/io 会被 SELinux 挡住，六个字段里唯独 IO 全空，
@@ -1307,11 +1448,15 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             if (read == null || write == null) row.pid else null
         }
 
+        val ioStartedAt = SystemClock.elapsedRealtime()
+
         val rootIo = if (missingIoPids.isNotEmpty()) {
             AndroidService.instanceOrNull()?.processIoSnapshot(missingIoPids).orEmpty()
         } else {
             emptyMap()
         }
+
+        val ioAt = SystemClock.elapsedRealtime()
 
         val ioCountersOf: (ProcessRow) -> Pair<Long, Long>? = { row ->
 
@@ -1521,6 +1666,17 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 processOverviewPrevDisk[row.identity()] = read + write
             }
         }
+
+        val finishedAt = SystemClock.elapsedRealtime()
+        val totalCostMs = finishedAt - overviewStartedAt
+
+        Log.i(
+            TAG,
+            "进程快照耗时：往返=${packetAt - overviewStartedAt}ms " +
+                "解析=${rowsAt - packetAt}ms 网络=${networkAt - rowsAt}ms " +
+                "IO=${ioAt - ioStartedAt}ms 装配=${finishedAt - ioAt}ms " +
+                "合计=${totalCostMs}ms 进程=${rows.size}"
+        )
     }
 
     private fun identityOfRecord(record: com.android.taskmanager.data.LinuxProcessRecord): String {
@@ -2107,8 +2263,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      *
      * 通知约 0.5 秒重建一次，不能每帧都把 VectorDrawable 画成 Bitmap；
      * 缓存后除首次外只是取一张已画好的图。Bitmap 不回收，通知系统可能还持有。
+     * 同一档位在深色/浅色/蓝色强调下是三张不同配色的图，所以键要带颜色。
      */
-    private val notificationCpuIconCache = HashMap<Int, Bitmap>()
+    private val notificationCpuIconCache = HashMap<Pair<Int, Int>, Bitmap>()
 
     /** 上一次真正 notify 出去的正文；正文没变就不重复 notify（约 0.5 秒一帧）。 */
     @Volatile
@@ -2181,14 +2338,16 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 正文没变就跳过 notify：性能帧约 0.5 秒一帧，整数百分比经常连续好几帧一样；
      * 每帧无条件 notify 只会让系统反复重绘通知栏，没有信息增量。
      */
-    private fun refreshServiceNotification() {
+    private fun refreshServiceNotification(force: Boolean = false) {
         // 还没进前台就不必提醒：首次进前台由 ensureForeground 负责，
         // 这里返回而不是回调 ensureForeground，避免两者互相递归。
         if (!foregroundStarted) return
 
         val stats = serviceNotificationStatsText()
 
-        if (stats == lastServiceNotificationStats) return
+        // 只有图标配色变化（系统深浅色 / 表格强调色）时，正文不会变，
+        // 调用方传 force=true 才能让新配色的 Bitmap 真正挂到通知上。
+        if (!force && stats == lastServiceNotificationStats) return
 
         runCatching {
             getSystemService(NotificationManager::class.java)
@@ -2289,8 +2448,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val stats = serviceNotificationStatsText()
 
         builder
-            // 状态栏保留单色剪影；右侧大图标按当前 CPU 档位显示横条数量。
+            // 状态栏剪影和通知左侧小图标跟随同一套黑白蓝；右侧大图标按 CPU 档位显示横条。
             .setSmallIcon(R.drawable.ic_stat_taskmanager)
+            .setColor(notificationCpuIconColor())
             .setLargeIcon(notificationCpuIcon(notificationCpuPercent))
             .setContentTitle(AppStrings.s(R.string.app_name))
             .setContentText(stats)
@@ -2329,7 +2489,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /**
-     * 通知右侧的 CPU 档位图标：透明背景 + 白色横条，从下往上垒。
+     * 通知右侧的 CPU 档位图标：透明背景 + 外框 + 5 条空槽边框 + 5 档横条。
+     *
+     * 配色（跟设置页「应用主题」）：
+     * - 应用主题深色 -> 白色；
+     * - 应用主题浅色 -> 强调蓝；
+     * - 「跟随系统」时再按系统深浅色取白 / 蓝；
+     * - 设置页「表格强调颜色」打开 -> 强调蓝（深色下也会从白切蓝）。
      *
      * 分档：
      * - 0%–19%  1 根
@@ -2347,7 +2513,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val safe = percent?.takeIf { it.isFinite() }?.coerceIn(0f, 100f)
 
         // 先按通知正文同一套“四舍五入到整数百分比”再分档，
-        // 避免正文写 20% 而图标还停在 19% 的绿色档。
+        // 避免正文写 20% 而图标还停在更低一档。
         val rounded = safe?.let { Math.round(it).coerceIn(0, 100) }
 
         val resId = when {
@@ -2359,9 +2525,13 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             else -> R.drawable.ic_notif_cpu_4
         }
 
+        val color = notificationCpuIconColor()
+
         synchronized(notificationCpuIconCache) {
 
-            notificationCpuIconCache[resId]?.let { return it }
+            val key = resId to color
+
+            notificationCpuIconCache[key]?.let { return it }
 
             val size = (resources.displayMetrics.density * 64f).toInt().coerceAtLeast(64)
 
@@ -2369,15 +2539,47 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
             val canvas = Canvas(bitmap)
 
-            ContextCompat.getDrawable(this, resId)?.let { drawable ->
+            ContextCompat.getDrawable(this, resId)?.mutate()?.let { drawable ->
+                // 白色矢量只当“形状模板”：整体染成目标色，原图里的半透明边框
+                // 会通过 alpha 保留下来，不需要再维护三套重复的 XML。
+                drawable.setTint(color)
                 drawable.setBounds(0, 0, size, size)
                 drawable.draw(canvas)
             }
 
-            notificationCpuIconCache[resId] = bitmap
+            notificationCpuIconCache[key] = bitmap
 
             return bitmap
         }
+    }
+
+    /**
+     * 大图标颜色跟设置页「应用主题」走；黑色版本已去掉。
+     *
+     * - 强制深色 -> 白色；
+     * - 强制浅色 -> 强调蓝；
+     * - 跟随系统 -> 系统深色白、浅色蓝；
+     * - 「表格强调颜色」打开 -> 一律强调蓝，深色下也从白切成蓝。
+     *
+     * 浅色不用黑色而用强调蓝，和表格强调色共用 [TableAccentBlue]，
+     * 避免通知蓝与页面蓝出现两套色值；同时缓存键带颜色，切主题不会复用旧图。
+     */
+    private fun notificationCpuIconColor(): Int {
+
+        if (settingsSnapshot.tableAccentColor) {
+            return TableAccentBlue.toArgb()
+        }
+
+        val nightMode = when (normalizeThemeMode(ThemeState.mode.value)) {
+            THEME_MODE_DARK -> true
+
+            THEME_MODE_LIGHT -> false
+
+            else -> (resources.configuration.uiMode and
+                    Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+
+        return if (nightMode) Color.WHITE else TableAccentBlue.toArgb()
     }
 
     /**
@@ -2806,6 +3008,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             Thread(runnable, "ui-linux-poll").apply { isDaemon = true }
         }
 
+    /** SELinux 读写线程：控制请求很短，但要和采集错开，避免阻塞主线程。 */
+    private val selinuxExecutor: ExecutorService =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "ui-selinux").apply { isDaemon = true }
+        }
+
     /**
      * 上一轮采集还在路上吗（true = 本轮直接跳过，避免请求排队堆积）。
      *
@@ -2844,19 +3052,27 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private fun refreshActivePage() {
 
-        // ① 性能页统计：不受 activePage 的"只刷当前页"限制，自己有门禁
-        //    （已暂停 / 后台统计 / 页面是否可见，见 refreshPerformanceStatsIfEnabled）
-        refreshPerformanceStatsIfEnabled()
-
-        // ② 前台页的界面内容：后台/未显示时一概不碰
+        // 先确认当前页可见：后台 / 未显示时一概不碰
         if (!isUiRefreshAllowed()) return
 
         // 进程页有自己的一条轻量通道：它不参与详细信息页的 43 列需求并集，
         // 固定六列的 typeCode=7 快照只在这里采。
+        //
+        // 顺序很关键：这里先发进程快照，再把性能页那一帧放到后面。
+        // deviceSnapshot() 要遍历全部网卡 / 磁盘 / GPU，最近网卡从 25 个接口起
+        // 单帧明显变重；以前它排在最前面，LinuxService 单线程会把进程页请求堵在它后面，
+        // 用户看到的就是"进程页刷新一次要等一大截"（实际进程快照本身并不慢）。
         if (effectiveActivePage() == SettingsCatalog.PAGE_PROCESSES) {
             refreshProcessOverview()
+
+            // 曲线统计照旧每拍都采，只是挪到进程表之后，不再挡住进程页。
+            refreshPerformanceStatsIfEnabled()
             return
         }
+
+        // 性能页统计：不受 activePage 的"只刷当前页"限制，自己有门禁
+        // （已暂停 / 后台统计 / 页面是否可见，见 refreshPerformanceStatsIfEnabled）
+        refreshPerformanceStatsIfEnabled()
 
         if (effectiveActivePage() != PAGE_DETAIL) return
 
@@ -2967,7 +3183,15 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val linux = LinuxService.instanceOrNull() ?: return false
 
+        val deviceStartedAt = SystemClock.elapsedRealtime()
+
         val snapshot = linux.deviceSnapshot(linuxRequestTimeoutMs) ?: return false
+
+        val deviceCostMs = SystemClock.elapsedRealtime() - deviceStartedAt
+
+        if (deviceCostMs >= 1000L) {
+            Log.w(TAG, "设备快照耗时 ${deviceCostMs}ms（含全部网卡/磁盘/GPU 采集）")
+        }
 
         // Android 层的 SYSTEM 数据并进这一帧：AVF 支持只有 Framework 知道，
         // Linux 那一份 SYSTEM 设备里没有这一格。取不到就保持 null —— 页面整行不出现，
@@ -3200,6 +3424,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         ThemeState.mode.value = normalizeThemeMode(theme)
     }
 
+    /** 运行时切换强调色：只写色板，深浅模式保持不变。 */
+    private fun applyAppColor(color: String) {
+        ThemeState.color.value = normalizeThemeColor(color)
+    }
+
     // ---------- IPermissionAutoGrantApi：设置页特殊权限的静默授权 ----------
     //
     // 只做"能拿到就省一次弹窗"的便捷通道：当前凭据是 Shell(adb) / root 时才执行，
@@ -3349,6 +3578,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 用户从 Shizuku 里启动完服务回来时，Sticky 的 OnBinderReceivedListener 会立刻刷新它。
         val shizuku = runCatching { ShizukuManager.status.value }.getOrNull()
 
+        // ADB Shell 是本地回环探测：同样不能在主线程等，交给后台线程按 2s TTL 刷新；
+        // 这里只读缓存，用户跑完命令回来看下一页就会变成已授权。
+        runCatching { AdbShellManager.refreshStatusAsync() }
+
+        val adbShell = AdbShellManager.cachedStatus()
+
         val shizukuGranted = shizuku?.isAuthorized == true
 
         // Shizuku 以 root 身份运行时，它给的就是 uid 0 的进程身份
@@ -3372,6 +3607,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
                 UserCredentialSnapshot(
                     identity = credentialIdentity,
                     shizukuGranted = shizukuGranted,
+                    adbShellAvailable = adbShell.available,
+                    adbShellUid = adbShell.uid,
+                    adbShellRoot = adbShell.root,
                     shizukuRoot = shizukuRoot,
                     rootGranted = rootGranted,
                     shellAvailable = shellAvailable,
@@ -3384,6 +3622,9 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         val snapshot = UserCredentialSnapshot(
             identity = credentialIdentity,
             shizukuGranted = shizukuGranted,
+            adbShellAvailable = adbShell.available,
+            adbShellUid = adbShell.uid,
+            adbShellRoot = adbShell.root,
             shizukuRoot = shizukuRoot,
             rootGranted = rootGranted,
             shellAvailable = shellAvailable,
@@ -3423,6 +3664,31 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         val snapshot = credentialSnapshot()
 
+        // ADB Shell 不是"点一下申请权限"的通道：必须用户从 adb 把服务端拉起来。
+        // 选择时真探测一次，避免缓存里刚好还是 false 把刚启动的服务端判死。
+        if (identity == SettingsCatalog.CREDENTIAL_ADB_SHELL) {
+
+            Thread {
+
+                val status = AdbShellManager.refreshStatus(force = true)
+
+                mainHandler.post {
+
+                    if (!status.available) {
+                        onDecision(CredentialDecision.MISSING_ADB_SHELL)
+                    } else {
+                        commitAllowedIdentity(identity, credentialSnapshot(), onDecision)
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                name = "TMAdbShellSelect"
+                start()
+            }
+
+            return
+        }
+
         val decision = when (identity) {
             SettingsCatalog.CREDENTIAL_NORMAL -> CredentialDecision.ALLOWED
 
@@ -3446,28 +3712,45 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         }
 
         if (decision == CredentialDecision.ALLOWED) {
-
-            // 记下切换前的"优先通路"，用来判断要不要重建上游（进程身份在启动那一刻就定了）
-            val previousMode = upstreamIdentityMode()
-
-            credentialIdentity = identity
-
-            UserCredentialState.identity.value = identity
-
-            // 身份是"用户的选择"，立刻落盘：下次启动先按它恢复
-            persistCredentials(snapshot.copy(identity = identity), force = true)
-
-            // 身份换了通路（比如 shell -> root）：已经在跑的上游仍是旧身份，按新身份重建一遍
-            if (upstreamStarted && previousMode != upstreamIdentityMode()) {
-
-                Log.i(TAG, "用户身份切换为「$identity」：按新身份重建上游服务")
-
-                stopUpstreamServices()
-                startUpstreamServices()
-            }
+            commitAllowedIdentity(identity, snapshot, onDecision)
+            return
         }
 
         onDecision(decision)
+    }
+
+    /**
+     * 身份判定通过后的统一收尾：
+     * 记身份 -> 落盘 -> 如果上游已经在跑且通路变了就按新身份重建。
+     */
+    private fun commitAllowedIdentity(
+        identity: String,
+        snapshot: UserCredentialSnapshot,
+        onDecision: (CredentialDecision) -> Unit
+    ) {
+        // 记下切换前的"优先通路"，用来判断要不要重建上游（进程身份在启动那一刻就定了）
+        val previousMode = upstreamIdentityMode()
+
+        credentialIdentity = identity
+
+        // 用户明确选了这个身份：期望身份跟着变（不再保留旧的 ADB(Shell) 回退目标）
+        preferredCredentialIdentity = identity
+
+        UserCredentialState.identity.value = identity
+
+        // 身份是"用户的选择"，立刻落盘：下次启动先按它恢复
+        persistCredentials(snapshot.copy(identity = identity), force = true)
+
+        // 身份换了通路（比如 shell -> root）：已经在跑的上游仍是旧身份，按新身份重建一遍
+        if (upstreamStarted && previousMode != upstreamIdentityMode()) {
+
+            Log.i(TAG, "用户身份切换为「$identity」：按新身份重建上游服务")
+
+            stopUpstreamServices()
+            startUpstreamServices()
+        }
+
+        onDecision(CredentialDecision.ALLOWED)
     }
 
     /**
@@ -3543,6 +3826,55 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         return started
     }
 
+    override fun adbShellStartCommand(): String =
+        AdbShellManager.startCommand(this)
+
+    override fun adbShellStopCommand(): String =
+        AdbShellManager.stopCommand()
+
+    /**
+     * 应用内“停止 ADB Shell 服务端”。
+     *
+     * 停止成功且当前身份正是 ADB(Shell) 时，本次运行退回普通权限并重建上游；
+     * 同时把“期望身份”也改成普通权限，避免下次启动又去探测一个已经被用户关掉的服务。
+     */
+    override fun stopAdbShellServer(onResult: (Boolean) -> Unit) {
+
+        Thread {
+
+            val stopped = AdbShellManager.stopServer()
+
+            mainHandler.post {
+
+                if (stopped) {
+
+                    if (credentialIdentity == SettingsCatalog.CREDENTIAL_ADB_SHELL) {
+
+                        credentialIdentity = SettingsCatalog.CREDENTIAL_NORMAL
+
+                        preferredCredentialIdentity = SettingsCatalog.CREDENTIAL_NORMAL
+
+                        UserCredentialState.identity.value = SettingsCatalog.CREDENTIAL_NORMAL
+
+                        if (upstreamStarted) {
+                            stopUpstreamServices()
+                            startUpstreamServices()
+                        }
+                    }
+
+                    credentialSnapshot()
+                }
+
+                onResult(stopped)
+            }
+
+        }.apply {
+            isDaemon = true
+            name = "TMAdbShellStop"
+            start()
+        }
+    }
+
     /** 用户点了 Root 一栏的"请求权限"：后台探测 su，拿到就把按钮变灰。 */
     override fun requestRootPermission(onResult: (PermissionRequestResult) -> Unit) {
 
@@ -3600,6 +3932,61 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             credentialSnapshot()
 
             onResult(PermissionRequestResult.DENIED)
+        }
+    }
+
+    // ---------- ISelinuxControlApi：SELinux 模式读取 / 切换 ----------
+
+    override fun readSelinuxMode(onResult: (SelinuxControlResult) -> Unit) {
+        runSelinuxControl("get", onResult)
+    }
+
+    override fun setSelinuxMode(
+        mode: SelinuxMode,
+        onResult: (SelinuxControlResult) -> Unit
+    ) {
+        runSelinuxControl(mode.wire, onResult)
+    }
+
+    /**
+     * 在独立线程上跑一次 SELinux 控制请求。
+     *
+     * 请求走到 Linux ELF 后端，由后端直接读写 selinuxfs。这里只负责：
+     * 后端没起就尝试拉起、把回包里的 selinux_mode 解出来、切回主线程回调。
+     */
+    private fun runSelinuxControl(
+        argument: String,
+        onResult: (SelinuxControlResult) -> Unit
+    ) {
+        selinuxExecutor.execute {
+            val linux = LinuxService.instanceOrNull()
+
+            if (linux == null) {
+                mainHandler.post { onResult(SelinuxControlResult(ok = false)) }
+
+                return@execute
+            }
+
+            if (!linux.isBackendRunning && !linux.startBackend()) {
+                mainHandler.post { onResult(SelinuxControlResult(ok = false)) }
+
+                return@execute
+            }
+
+            val packet = linux.controlPackage(
+                LinuxControlCode.SELINUX_MODE,
+                argument,
+                linuxRequestTimeoutMs
+            )
+
+            val mode = SelinuxMode.fromWire(packet?.infoOf("selinux_mode"))
+
+            // 查询只要收到完整回包就算完成（mode=null 表示后端读不到）；
+            // 切换必须以"后端复核后的真实模式 == 请求模式"为准。
+            val ok = packet != null && packet.isOk &&
+                (argument == "get" || mode?.wire == argument)
+
+            mainHandler.post { onResult(SelinuxControlResult(ok = ok, mode = mode)) }
         }
     }
 
@@ -4078,6 +4465,19 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         CpuExtendedSnapshot.from(linuxExtendedDeviceSnapshot())
 
     /**
+     * 网络扩展快照（typeCode=8）：网络页 / 网络详细信息页打开时才取。
+     *
+     * 与 [linuxDeviceSnapshot] 分开：那个每帧都跑；这个只补 SSID / 信号 /
+     * 802.11 代际 / 无线协商速率，取一次由页面管理器缓存，关闭页面就停止。
+     */
+    fun linuxNetworkDetailSnapshot(): Map<String, NetworkDetailSnapshot>? {
+
+        val linux = LinuxService.instanceOrNull() ?: return null
+
+        return linux.networkDetailSnapshot(linuxRequestTimeoutMs)
+    }
+
+    /**
      * 刷新一次快照（幂等入口：轮询与页面"刷新"按钮都走这里，避免各自发请求）。
      *
      * 并集为 0 表示"现在没有任何页需要 Linux 数据"，直接返回缓存，不打扰后端。
@@ -4178,7 +4578,22 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         settingsSnapshot = next
 
         when (key) {
-            SettingKey.APP_THEME -> applyTheme(next.appTheme)
+            SettingKey.APP_THEME -> {
+                applyTheme(next.appTheme)
+
+                // 大图标配色跟应用主题走：深色白、浅色蓝。
+                // 正文不变也要强制重画，否则设置页切完主题通知还留着旧颜色。
+                refreshServiceNotification(force = true)
+            }
+
+            SettingKey.APP_COLOR -> applyAppColor(next.appColor)
+
+            SettingKey.TABLE_ACCENT_COLOR -> {
+                ThemeState.tableAccentColor.value = next.tableAccentColor
+
+                // 通知大图标在“黑/白”和“强调蓝”之间切；正文不变也要强制重画。
+                refreshServiceNotification(force = true)
+            }
 
             SettingKey.UPDATE_SPEED -> {
                 // 用户一旦在运行中改过速度，本次启动的两帧预热就作废；
@@ -6322,7 +6737,8 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 跑一条提权命令，只使用设置页当前选中的权限凭据，不做任何跨通道回退。
      *
-     * 普通权限直接拒绝；Shell(adb) 只走 Shizuku shell；root 只走 RootManager 的长驻 shell。
+     * 普通权限直接拒绝；ADB(Shell) 走应用自己的 ADB 服务端；
+     * Shell(adb) 只走 Shizuku shell；root 只走 RootManager 的长驻 shell。
      * root 不再用 `new ProcessBuilder("su","-c",...)` 起一次性进程：那会让 Magisk 每条命令
      * 都当成新进程再弹一次授权框。
      */
@@ -6337,11 +6753,48 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
             SettingsCatalog.CREDENTIAL_SHELL -> runShizukuPrivilegedCommand(command, timeoutSeconds)
 
+            SettingsCatalog.CREDENTIAL_ADB_SHELL -> runAdbShellPrivilegedCommand(command, timeoutSeconds)
+
             else -> {
                 Log.i(USER_ACTION_TAG, "当前凭据为普通权限，拒绝提权命令：${command.joinToString(" ")}")
                 null
             }
         }
+    }
+
+    /**
+     * 走用户从 adb 拉起的本应用服务端（uid 2000 / 0）。
+     *
+     * 这条通道和 Shizuku 的 shell 是两套东西：它不需要 Shizuku 在跑，
+     * 只看 AdbShellManager 能不能连上本机端口。连不上就返回 false，
+     * 由设置页回退到系统权限页，而不是假装成功。
+     */
+    private fun runAdbShellPrivilegedCommand(
+        command: List<String>,
+        timeoutSeconds: Long
+    ): PrivilegedCommandResult {
+
+        val process = try {
+
+            AdbShellManager.newShellProcess(command)
+
+        } catch (error: Throwable) {
+
+            Log.i(
+                USER_ACTION_TAG,
+                "ADB(Shell) 起进程异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+
+            return PrivilegedCommandResult(
+                ok = false,
+                reason = "ADB(Shell) 执行异常：${error.javaClass.simpleName} ${error.message ?: ""}"
+            )
+        } ?: return PrivilegedCommandResult(
+            ok = false,
+            reason = "ADB(Shell) 服务端未运行"
+        )
+
+        return awaitPrivilegedCommand(process, timeoutSeconds)
     }
 
     private fun runShizukuPrivilegedCommand(

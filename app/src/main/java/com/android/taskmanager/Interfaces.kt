@@ -575,6 +575,9 @@ enum class CredentialDecision {
     /** 不可用：需要先获得 Shizuku 授权（服务以 shell / adb 身份运行）。 */
     MISSING_SHIZUKU,
 
+    /** 不可用：需要先通过 ADB 拉起本应用自己的 ADB Shell 服务端。 */
+    MISSING_ADB_SHELL,
+
     /**
      * 不可用：Shizuku 已授权，但它的服务端是以 root（uid 0）运行的。
      *
@@ -601,6 +604,17 @@ enum class CredentialDecision {
 data class UserCredentialSnapshot(
     val identity: String = SettingsCatalog.CREDENTIAL_NORMAL,
     val shizukuGranted: Boolean = false,
+    /**
+     * 本应用自己的 ADB Shell 服务端是否已经由用户通过 adb 拉起。
+     *
+     * 这是与 Shizuku 完全独立的第四条身份通道：服务端进程的 UID 由 adb shell 决定，
+     * 普通 adb 是 2000，`adb root` 是 0；主应用仍然以自身 UID 运行。
+     */
+    val adbShellAvailable: Boolean = false,
+    /** ADB Shell 服务端上报的 UID：2000 = shell，0 = root，-1 = 未连接。 */
+    val adbShellUid: Int = -1,
+    /** ADB Shell 服务端是否以 root 身份运行（等价于 uid == 0）。 */
+    val adbShellRoot: Boolean = false,
     /**
      * Shizuku 服务端是不是以 root（uid 0）运行。
      *
@@ -638,6 +652,7 @@ data class UserCredentialSnapshot(
  * 由 UIService 按"上次恢复的身份"下发给 AndroidService / LinuxService：
  * - [AUTO]：能力优先（Shizuku → root → 应用自身），也是默认行为；
  * - [SHELL]：只走 Shizuku 的 uid 2000；
+ * - [ADB_SHELL]：只走本应用自己的 ADB Shell 服务端（uid 2000，adb root 时为 0）；
  * - [ROOT]：只走 su 的 uid 0。
  *
  * 为什么不让服务自己按能力瞎挑：用户明确选了「root」时，
@@ -648,6 +663,8 @@ object UpstreamIdentityMode {
     const val AUTO = "auto"
 
     const val SHELL = "shell"
+
+    const val ADB_SHELL = "adb_shell"
 
     const val ROOT = "root"
 }
@@ -666,6 +683,11 @@ object UpstreamIdentityMode {
 data class CredentialRecord(
     /** 上次退出时正在使用的身份（[SettingsCatalog.CREDENTIAL_IDENTITIES] 之一）。 */
     val identity: String = SettingsCatalog.CREDENTIAL_NORMAL,
+    /**
+     * 用户希望下次恢复的身份。正常与 [identity] 相同；
+     * ADB(Shell) 服务端临时没启动时，[identity] 会降级普通权限，但这里仍保留 ADB(Shell)。
+     */
+    val preferredIdentity: String? = null,
     /** 上次 Shizuku 是否已授权（用于启动时先尝试静默复用，避免每次弹窗）。 */
     val shizukuGranted: Boolean = false,
     /** 上次是否拿到过 Root 能力（su 或 Shizuku 以 root 运行）。 */
@@ -757,6 +779,63 @@ interface IPermissionAutoGrantApi {
     fun tryAutoGrantAccessibility(onResult: (Boolean) -> Unit)
 }
 
+/**
+ * SELinux 的三种运行模式（协议里的稳定标识，不随界面语言变化）。
+ *
+ * 中文显示按 Red Hat 官方译法：强制（Enforcing）/ 宽容（Permissive）/ 禁用（Disabled）。
+ */
+enum class SelinuxMode(val wire: String) {
+
+    ENFORCING("enforcing"),
+
+    PERMISSIVE("permissive"),
+
+    DISABLED("disabled");
+
+    companion object {
+
+        fun fromWire(value: String?): SelinuxMode? {
+            val text = value?.trim()
+
+            return values().firstOrNull { it.wire == text }
+        }
+    }
+}
+
+/**
+ * 一次 SELinux 读取 / 切换的结果。
+ *
+ * @param ok      切换是否成功；读取（get）时只要后端回了包就为 true，mode=null 表示未知
+ * @param mode    后端复核后的当前模式；null = 读不到
+ */
+data class SelinuxControlResult(
+    val ok: Boolean,
+    val mode: SelinuxMode? = null
+)
+
+/**
+ * SELinux 控制入口（实现：UIService）。
+ *
+ * 页面只调这里，真正的读写由 Linux ELF 后端直接操作 selinuxfs：
+ * - 读：/sys/fs/selinux/enforce + /sys/fs/selinux/disable
+ * - 写：enforcing/permissive 写 enforce；disabled 写 disable
+ *
+ * 不用 setenforce / getenforce：Android 镜像不保证有这些命令，
+ * 后端自己就是 ELF，直接打开文件系统节点即可，少一层依赖。
+ */
+interface ISelinuxControlApi {
+
+    /** 读取当前 SELinux 模式；回调已切回主线程。 */
+    fun readSelinuxMode(onResult: (SelinuxControlResult) -> Unit)
+
+    /**
+     * 切换 SELinux 模式；回调已切回主线程。
+     *
+     * 只有后端复核后的真实模式等于 [mode] 才算成功；否则页面保持原选项并弹操作失败。
+     */
+    fun setSelinuxMode(mode: SelinuxMode, onResult: (SelinuxControlResult) -> Unit)
+}
+
 interface IUserCredentialApi {
 
     /**
@@ -810,6 +889,25 @@ interface IUserCredentialApi {
      *         false = 没装 / 打不开
      */
     fun openShizukuManager(): Boolean
+
+    /**
+     * 生成“ADB Shell 查看操作”弹窗里要展示的启动命令。
+     *
+     * 命令由本应用生成，包含一次性的握手 token；用户把整段粘到 adb shell 里执行即可。
+     * 页面不自己拼命令，避免 UI 与协议细节（token / 类名 / 端口）脱节。
+     */
+    fun adbShellStartCommand(): String
+
+    /** “ADB Shell 查看操作”里附带的重启命令：先停止旧服务端。 */
+    fun adbShellStopCommand(): String
+
+    /**
+     * 应用内停止 ADB Shell 服务端。
+     *
+     * 通过本地回环协议通知服务端退出；成功后设置页的按钮会从“停止”变回“查看操作”，
+     * 如果当前身份正是 ADB(Shell)，UIService 会把身份退回普通权限并重建上游。
+     */
+    fun stopAdbShellServer(onResult: (Boolean) -> Unit)
 }
 
 // ============================================================
@@ -832,6 +930,37 @@ object SettingsCatalog {
     const val THEME_DARK: String = "dark"
 
     val THEMES: List<String> = listOf(THEME_SYSTEM, THEME_LIGHT, THEME_DARK)
+
+    /**
+     * 应用强调色（内部持久化标识，显示走 [optionLabel]）。
+     *
+     * system = 跟随系统：Android 12+ 用壁纸动态取色；低版本回落项目默认 M3 色板。
+     * 其余值都是固定色板，与深浅模式相互独立。
+     * 顺序就是设置页颜色选择器的顺序，也是存储校验白名单。
+     */
+    const val COLOR_SYSTEM: String = "system"
+    const val COLOR_TEAL: String = "teal"
+    const val COLOR_BLUE: String = "blue"
+    const val COLOR_PURPLE: String = "purple"
+    const val COLOR_AMBER: String = "amber"
+    const val COLOR_GREEN: String = "green"
+    const val COLOR_CYAN: String = "cyan"
+    const val COLOR_ROSE: String = "rose"
+    const val COLOR_ORANGE: String = "orange"
+    const val COLOR_SLATE: String = "slate"
+
+    val COLORS: List<String> = listOf(
+        COLOR_SYSTEM,
+        COLOR_TEAL,
+        COLOR_BLUE,
+        COLOR_PURPLE,
+        COLOR_AMBER,
+        COLOR_GREEN,
+        COLOR_CYAN,
+        COLOR_ROSE,
+        COLOR_ORANGE,
+        COLOR_SLATE
+    )
 
     /**
      * 默认起始页的可选值（顺序与 MainActivity 的 TaskPage 声明顺序一致）。
@@ -905,14 +1034,15 @@ object SettingsCatalog {
     /**
      * "用户凭据"里"用户身份"的可选值。
      *
-     * 这三个值**刻意不落盘**：它们不在 SettingKey / SettingsValues 里，也不进 settings.json。
-     * 身份是"这次运行以什么权限干活"的运行时能力，不是用户偏好——
-     * 重启后一律回到 [CREDENTIAL_NORMAL]，由 UIService 按当前实际授权重新判定。
+     * 这些值会写进 credential.json（[CredentialRecord]），用于下次启动恢复用户的选择；
+     * 但"能不能用"每次启动都要重新探测，不能只信存档。
      *
-     * 顺序就是设置页下拉里的顺序（权限由低到高）。
+     * 顺序就是设置页下拉里的顺序：普通权限 / ADB(Shell) / Shizuku / root。
+     * ADB(Shell) 排在 Shizuku 之前，因为它是本应用自己的通道，不依赖外部管理器。
      */
     val CREDENTIAL_IDENTITIES: List<String> = listOf(
         CREDENTIAL_NORMAL,
+        CREDENTIAL_ADB_SHELL,
         CREDENTIAL_SHELL,
         CREDENTIAL_ROOT
     )
@@ -920,7 +1050,10 @@ object SettingsCatalog {
     /** 普通权限：只用应用自身权限，不需要任何提权（恒可用）。 */
     const val CREDENTIAL_NORMAL: String = "normal"
 
-    /** Shell 身份：需要 Shizuku 已授权（服务以 adb / shell 身份运行）。 */
+    /** ADB Shell 身份：需要用户通过 adb 拉起本应用自己的 AdbShellServer。 */
+    const val CREDENTIAL_ADB_SHELL: String = "adb_shell"
+
+    /** Shizuku 身份：需要 Shizuku 已授权（服务以 adb / shell 身份运行）。 */
     const val CREDENTIAL_SHELL: String = "shell"
 
     /** Root 身份：需要设备具备 Root（或 Shizuku 服务以 root 身份运行）。 */
@@ -950,6 +1083,17 @@ object SettingsCatalog {
         THEME_LIGHT -> AppStrings.s(R.string.theme_light)
         THEME_DARK -> AppStrings.s(R.string.theme_dark)
 
+        COLOR_SYSTEM -> AppStrings.s(R.string.setting_color_system)
+        COLOR_TEAL -> AppStrings.s(R.string.setting_color_teal)
+        COLOR_BLUE -> AppStrings.s(R.string.setting_color_blue)
+        COLOR_PURPLE -> AppStrings.s(R.string.setting_color_purple)
+        COLOR_AMBER -> AppStrings.s(R.string.setting_color_amber)
+        COLOR_GREEN -> AppStrings.s(R.string.setting_color_green)
+        COLOR_CYAN -> AppStrings.s(R.string.setting_color_cyan)
+        COLOR_ROSE -> AppStrings.s(R.string.setting_color_rose)
+        COLOR_ORANGE -> AppStrings.s(R.string.setting_color_orange)
+        COLOR_SLATE -> AppStrings.s(R.string.setting_color_slate)
+
         PAGE_PROCESSES -> AppStrings.s(R.string.main_processes)
         PAGE_PERFORMANCE -> AppStrings.s(R.string.main_performance)
         PAGE_APP_HISTORY -> AppStrings.s(R.string.main_app_history)
@@ -970,6 +1114,7 @@ object SettingsCatalog {
         PRECISION_TWO -> AppStrings.s(R.string.setting_option_precision_two)
 
         CREDENTIAL_NORMAL -> AppStrings.s(R.string.setting_option_identity_normal)
+        CREDENTIAL_ADB_SHELL -> AppStrings.s(R.string.setting_option_identity_adb_shell)
         CREDENTIAL_SHELL -> AppStrings.s(R.string.setting_option_identity_shell)
         CREDENTIAL_ROOT -> AppStrings.s(R.string.setting_option_identity_root)
 

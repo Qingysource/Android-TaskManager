@@ -289,7 +289,7 @@ fun ApphistoryScreen() {
     // 启动失败静默吞掉，不弹错误。
     switchTarget?.let { target ->
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { switchTarget = null },
 
             title = null,
@@ -927,7 +927,7 @@ private fun AppHistoryColumnsDialog(
     onToggle: (AppHistoryColumn) -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -1122,3 +1122,4 @@ private fun formatBytes(bytes: Long): String = when {
 
     else -> String.format(Locale.US, "%d B", bytes)
 }
+

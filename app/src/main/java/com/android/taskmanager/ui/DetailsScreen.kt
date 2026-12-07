@@ -463,24 +463,35 @@ fun DetailsScreen(
 
             var warmup = false
 
-            if (api != null && api.isUiRefreshAllowed()) {
+            if (api != null) {
 
-                // 冷启动就是「已暂停」时，本页第一次进入放行两帧：
-                // 第一帧先把表建起来，第二帧在一秒后补上真实值。
-                warmup = api.consumeStartupWarmupFrame(SettingsCatalog.PAGE_DETAILS)
+                val allowed = api.isUiRefreshAllowed()
 
-                if (!firstRefreshDone || warmup) {
-                    // 只有真的排上了才记为"采过一次"；如果刚好撞上别的页在采，
-                    // 这里会拿到 false，下一轮空闲间隔再补，别让表格一直是旧范围的行。
-                    firstRefreshDone = api.refreshDetailNow()
+                // 浮窗建窗时，Compose 内容会先挂上、overlayVisible 后置位；
+                // 如果这一步只认 isUiRefreshAllowed()，第一轮就会被判成"没人看见"而跳过。
+                // 浮窗内容只要还在组合树上就是看得见的：允许首帧补采，也允许持续读快照
+                // （读快照不发采集请求）。这样暂停更新时首帧仍能填一次，和普通界面一致。
+                val canUsePage = allowed || hostedInOverlay
+
+                if (canUsePage) {
+
+                    // 冷启动就是「已暂停」时，本页第一次进入放行两帧：
+                    // 第一帧先把表建起来，第二帧在一秒后补上真实值。
+                    warmup = api.consumeStartupWarmupFrame(SettingsCatalog.PAGE_DETAILS)
+
+                    if (!firstRefreshDone || (allowed && warmup)) {
+                        // 只有真的排上了才记为"采过一次"；如果刚好撞上别的页在采，
+                        // 这里会拿到 false，下一轮空闲间隔再补，别让表格一直是旧范围的行。
+                        firstRefreshDone = api.refreshDetailNow()
+                    }
+
+                    table = api.detailTable()
+
+                    PageDataCache.put(PageDataKey.DETAILS, table)
+
+                    // 服务侧已经记下了选中状态，本地草稿可以退场（之后以快照为准）
+                    pendingSelectedIdentity = null
                 }
-
-                table = api.detailTable()
-
-                PageDataCache.put(PageDataKey.DETAILS, table)
-
-                // 服务侧已经记下了选中状态，本地草稿可以退场（之后以快照为准）
-                pendingSelectedIdentity = null
             }
 
             val interval = if (warmup) {
@@ -1558,7 +1569,7 @@ internal fun DetailActionDialog(
 
     if (!hostedInOverlay) {
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = onDismissRequest,
 
             title = {
@@ -1688,7 +1699,7 @@ private fun DetailSurfaceDialog(
 
     if (!hostedInOverlay) {
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = onDismissRequest,
 
             title = titleSlot,
@@ -1737,7 +1748,14 @@ private fun DetailSurfaceDialog(
 
                 body()
 
-                if (footer != null) footer() else okSlot()
+                // 普通界面里这是 AlertDialog 的 confirm 槽，天然靠右；
+                // 浮窗里自绘时必须自己靠右，否则单个「确定」会落在卡片左边。
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.CenterEnd
+                ) {
+                    if (footer != null) footer() else okSlot()
+                }
             }
         }
     }
@@ -3439,7 +3457,7 @@ private fun DetailColumnPickerDialog(
     // 草稿：对话框每次打开都会重新进入组合，remember 从这里重新取初始值
     var draft by remember { mutableStateOf(visibleIds) }
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
 
         title = {
@@ -3640,3 +3658,4 @@ private fun DetailsOverflowMenu(
         }
     }
 }
+

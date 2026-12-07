@@ -84,6 +84,41 @@
     <string name="perf_title">任务管理器</string>
     <string name="perf_network_details">网络详细信息</string>
     <string name="perf_back">返回性能页</string>
+
+    <!-- 网络详细信息：大表格 -->
+    <string name="netdetail_property">属性</string>
+    <string name="netdetail_adapter_count">%1$s 个适配器</string>
+    <string name="netdetail_usage">网络使用率</string>
+    <string name="netdetail_link_speed">链接速度</string>
+    <string name="netdetail_state">状态</string>
+    <string name="netdetail_tx_throughput">发送字节吞吐量</string>
+    <string name="netdetail_rx_throughput">接收字节吞吐量</string>
+    <string name="netdetail_total_throughput">字节吞吐量</string>
+    <string name="netdetail_tx_bytes">已发送的字节</string>
+    <string name="netdetail_rx_bytes">已接收的字节</string>
+    <string name="netdetail_total_bytes">字节</string>
+    <string name="netdetail_tx_bytes_interval">每个间隔发送的字节</string>
+    <string name="netdetail_rx_bytes_interval">每个间隔接收的字节</string>
+    <string name="netdetail_total_bytes_interval">每个间隔的字节</string>
+    <string name="netdetail_tx_unicast">已发送的单播</string>
+    <string name="netdetail_rx_unicast">已接收的单播</string>
+    <string name="netdetail_unicast">单播</string>
+    <string name="netdetail_tx_unicast_interval">每个间隔发送的单播</string>
+    <string name="netdetail_rx_unicast_interval">每个间隔接收的单播</string>
+    <string name="netdetail_unicast_interval">每个间隔的单播</string>
+    <string name="netdetail_tx_non_unicast">已发送的非单播</string>
+    <string name="netdetail_rx_non_unicast">已接收的非单播</string>
+    <string name="netdetail_non_unicast">非单播</string>
+    <string name="netdetail_tx_non_unicast_interval">每个间隔发送的非单播</string>
+    <string name="netdetail_rx_non_unicast_interval">每个间隔接收的非单播</string>
+    <string name="netdetail_non_unicast_interval">每个间隔的非单播</string>
+    <string name="netdetail_note">Android 未暴露单播 / 非单播拆分，相关行显示“-”。</string>
+    <string name="netdetail_state_connected">已连接</string>
+    <string name="netdetail_state_disconnected">已断开连接</string>
+    <string name="netdetail_state_dormant">已连接（休眠）</string>
+    <string name="netdetail_state_unknown">未知</string>
+    <string name="netdetail_speed_gbps">%1$s Gbps</string>
+    <string name="netdetail_speed_mbps">%1$s Mbps</string>
     <string name="perf_seconds_count">%1$s 秒</string>
     <string name="perf_send_receive">发送: %1$s  接收: %2$s</string>
     <string name="perf_seconds_short">%1$s 秒</string>
@@ -517,6 +552,19 @@
     <string name="setting_appearance">外观</string>
     <string name="setting_theme">应用主题</string>
     <string name="setting_theme_desc">选择应用使用的颜色主题</string>
+    <string name="setting_color">颜色</string>
+    <string name="setting_color_system">跟随系统</string>
+    <string name="setting_color_teal">青绿</string>
+    <string name="setting_color_blue">靛蓝</string>
+    <string name="setting_color_purple">紫色</string>
+    <string name="setting_color_amber">琥珀</string>
+    <string name="setting_color_green">绿色</string>
+    <string name="setting_color_cyan">青色</string>
+    <string name="setting_color_rose">玫瑰</string>
+    <string name="setting_color_orange">橙色</string>
+    <string name="setting_color_slate">灰蓝</string>
+    <string name="setting_table_accent_color">表格强调颜色</string>
+    <string name="setting_table_accent_color_desc">进程页和用户页的色块改用固定醒目蓝，方便快速扫读对比；关闭后跟随主题色。</string>
     <string name="setting_general">常规</string>
     <string name="setting_start_page">默认起始页</string>
     <string name="setting_start_page_desc">启动应用时默认打开的页面</string>
@@ -555,6 +603,25 @@
     <string name="setting_credentials_desc">决定任务管理器运行的身份与可管理的资源</string>
     <string name="setting_identity">用户身份</string>
     <string name="setting_identity_desc">以哪个身份读取与管理系统资源；权限不足的身份会被拒绝，并保留原来的选择</string>
+    <string name="setting_adb_shell">ADB Shell</string>
+    <string name="setting_adb_shell_desc">以 ADB Shell 的身份运行；如果 adb shell 本身是 root，则以 root 身份运行</string>
+    <string name="setting_adb_shell_ready">已授权（uid=%1$d）</string>
+    <string name="setting_adb_shell_root_ready">已授权（uid 0 / root）</string>
+    <string name="setting_adb_shell_available">已授权</string>
+    <string name="setting_adb_shell_stop_action">停止</string>
+    <string name="setting_adb_shell_view_ops">查看操作</string>
+    <string name="setting_adb_shell_guide_title">通过 ADB 启动 ADB Shell 服务</string>
+    <string name="setting_adb_shell_guide_intro">本应用自带一个由 ADB 拉起的服务端，不依赖 Shizuku 或 Root 管理器。普通 adb shell 下服务端以 uid 2000 运行；执行 adb root 后以 uid 0 运行。主应用仍然以自身权限运行，需要提权的操作会转发给这个服务端。</string>
+    <string name="setting_adb_shell_guide_step1">1. 在电脑终端确认设备已连接：adb devices</string>
+    <string name="setting_adb_shell_guide_step2">2. 进入 adb shell，执行下面的命令（整段复制）：</string>
+    <string name="setting_adb_shell_guide_step3">3. 命令执行完会自动打开本应用：ADB Shell 一栏会变成「已授权」，用户身份里即可选择「ADB(Shell)」。</string>
+    <string name="setting_adb_shell_guide_root_note">需要 root 权限时，先在电脑上执行 adb root，再用同样的命令启动服务端；用户身份仍然选「ADB(Shell)」。</string>
+    <string name="setting_adb_shell_guide_note">服务端会常驻到设备重启或手动停止。若提示端口被占用，先执行停止命令，再重新启动。</string>
+    <string name="setting_adb_shell_stop_label">停止服务端：</string>
+    <string name="setting_adb_shell_copy">复制命令</string>
+    <string name="setting_adb_shell_copied">已复制</string>
+    <string name="setting_adb_shell_close">关闭</string>
+    <string name="setting_identity_need_adb_shell">「%1$s」需要先通过 ADB 拉起本应用的服务端。请点上方「ADB Shell」一栏的「查看操作」，按弹窗里的命令执行后再选择。</string>
     <string name="setting_shizuku_root_only">已授权，但 Shizuku 服务以 root 身份运行：提供的是 root 能力，不提供 Shell(adb)</string>
     <string name="setting_shizuku_ready">以 shell / adb 身份访问受限接口；已授权</string>
     <string name="setting_shizuku_missing">未检测到 Shizuku 应用：需要先安装 Shizuku，本应用才能借用 shell / adb 身份</string>
@@ -564,6 +631,15 @@
     <string name="setting_request_perm">请求权限</string>
     <string name="setting_root_ready">以超级用户身份管理系统资源；需设备已 Root 并允许本应用提权</string>
     <string name="setting_root_via_shizuku">已通过 Shizuku（root 身份）获得 root 能力，可直接选用「root」</string>
+
+    <string name="setting_selinux">SELinux</string>
+    <string name="setting_selinux_desc">控制 SELinux 安全策略的执行方式。切换需要 Root 权限；禁用模式通常会持续到重启。</string>
+    <string name="setting_selinux_need_root">需要 Root 能力，并将用户身份切换为 root 后才能修改 SELinux 状态。</string>
+    <string name="setting_selinux_mode_enforcing">强制</string>
+    <string name="setting_selinux_mode_permissive">宽容</string>
+    <string name="setting_selinux_mode_disabled">禁用</string>
+    <string name="setting_selinux_mode_unknown">未知</string>
+    <string name="setting_selinux_current">当前：%1$s</string>
     <string name="setting_reset">重置设置</string>
     <string name="setting_reset_desc">将所有设置重置为默认设置</string>
     <string name="setting_feedback">反馈</string>
@@ -605,7 +681,8 @@
     <string name="setting_option_precision_one">一位</string>
     <string name="setting_option_precision_two">两位</string>
     <string name="setting_option_identity_normal">普通权限</string>
-    <string name="setting_option_identity_shell">Shell(adb)</string>
+    <string name="setting_option_identity_adb_shell">ADB(Shell)</string>
+    <string name="setting_option_identity_shell">Shizuku</string>
     <string name="setting_option_identity_root">root</string>
     <string name="main_processes">进程</string>
     <string name="data_unsupported">不支持</string>
@@ -796,6 +873,7 @@
     <string name="dbg_upstream_output">上游服务输出</string>
     <string name="dbg_request_line">请求：REQ #%1$d %2$s mask=%3$s</string>
     <string name="dbg_reply">应答：%1$s</string>
+    <string name="dbg_backend_version">后端版本：%1$d</string>
     <string name="dbg_first_row">首行 pid=%1$d，字段 %2$d 个：</string>
     <string name="dbg_no_value_fields">无值字段：</string>
     <string name="dbg_raw_lines">原始行 %1$d 行</string>
@@ -818,6 +896,7 @@
     <string name="perf_type_cellular">手机网络</string>
     <string name="perf_type_ethernet">以太网</string>
     <string name="perf_type_wlan_direct">WLAN Direct</string>
+    <string name="perf_type_bluetooth_pan">蓝牙 PAN</string>
     <string name="perf_ethernet_vpn">以太网（VPN）</string>
     <string name="data_isolated">已隔离</string>
     <string name="data_not_isolated">未隔离</string>
@@ -841,6 +920,9 @@
     <string name="lsvc_shizuku_not_granted">Shizuku 未授权，跳过这条通路</string>
     <string name="lsvc_shizuku_uid_mismatch">目标是 uid=0，但 Shizuku 当前是 uid=2000，跳过这条通路</string>
     <string name="lsvc_shizuku_spawn_failed">Shizuku 起进程失败</string>
+    <string name="lsvc_adb_shell_unavailable">ADB Shell 服务端未运行，跳过这条通路</string>
+    <string name="lsvc_adb_shell_spawn_failed">ADB Shell 服务端起进程失败（%1$s）</string>
+    <string name="lsvc_adb_shell_fallback">ADB Shell 服务端没能起后端，回退应用身份</string>
     <string name="lsvc_root_spawn_failed">Root 起进程失败</string>
     <string name="lsvc_returned_null">"（返回 null）"</string>
     <string name="lsvc_reason_paren">"（%1$s）"</string>
@@ -896,6 +978,8 @@
     <string name="asvc_elevation_selfcheck_error">提权自检异常：%1$s %2$s</string>
     <string name="asvc_shizuku_selfcheck_skipped">Shizuku 自检跳过：未授权</string>
     <string name="asvc_shizuku_selfcheck_error">Shizuku 自检异常：%1$s</string>
+    <string name="asvc_adb_shell_selfcheck_skipped">ADB Shell 自检跳过：服务端未运行</string>
+    <string name="asvc_adb_shell_selfcheck_error">ADB Shell 自检异常：%1$s</string>
     <string name="asvc_root_selfcheck_skipped">Root 自检跳过：没有 su 或未授权</string>
     <string name="asvc_root_selfcheck_error">Root 自检异常：%1$s</string>
     <string name="asvc_selfcheck">自检：%1$s</string>

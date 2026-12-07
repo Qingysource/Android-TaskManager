@@ -59,12 +59,15 @@ import com.android.taskmanager.R
 import com.android.taskmanager.SettingsCatalog
 import com.android.taskmanager.PageActionBar
 import com.android.taskmanager.PageActionBarHost
+import com.android.taskmanager.PageSearchKeys
 import com.android.taskmanager.ApphistoryScreen
 import com.android.taskmanager.DebugScreen
-import com.android.taskmanager.rememberDebugEntryAvailable
+import com.android.taskmanager.manager.rememberDebugEntryAvailable
 import com.android.taskmanager.DetailsScreen
 import com.android.taskmanager.PerformanceScreen
 import com.android.taskmanager.ProcessScreen
+import com.android.taskmanager.data.ProcessScope
+import com.android.taskmanager.ProvideOverlayHost
 import com.android.taskmanager.ServicesScreen
 import com.android.taskmanager.StartupAppScreen
 import com.android.taskmanager.SettingKey
@@ -131,6 +134,7 @@ internal fun OverlayPageFrame(
     // 浮窗与应用主体共用同一套主题（ThemeState 是进程级状态），
     // 所以在设置页里切"应用主题"，浮窗会当场跟着变色，不需要重开窗口。
     TaskManagerTheme {
+        ProvideOverlayHost {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.surface,
@@ -233,11 +237,19 @@ internal fun OverlayPageFrame(
                     }
 
                     // ---------- 页面本体：直接复用 ui/ 下现有的 Composable ----------
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                    // 底部留出 10dp：窗口最下面是一条缩放把手，它晚于页面绘制、会吃掉点击。
+                    // 不留这一条的话，列表最后一行和对话框最末按钮都会正好压在把手下面。
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                    ) {
                         OverlayPageBody(
                             pageName = pageName,
                             settingsProvider = settingsProvider,
-                            onSettingChanged = onSettingChanged
+                            onSettingChanged = onSettingChanged,
+                            onPageSelected = onPageSelected
                         )
                     }
                 }
@@ -267,6 +279,7 @@ internal fun OverlayPageFrame(
                 ) { dx, dy -> actions.resizeBy(dx, dy) }
             }
         }
+        }
     }
 }
 
@@ -280,7 +293,8 @@ internal fun OverlayPageFrame(
 private fun OverlayPageBody(
     pageName: String,
     settingsProvider: () -> SettingsValues,
-    onSettingChanged: (SettingKey, Any) -> Unit
+    onSettingChanged: (SettingKey, Any) -> Unit,
+    onPageSelected: (String) -> Unit
 ) {
     when (pageName) {
         SettingsCatalog.PAGE_PERFORMANCE -> PerformanceScreen(hostedInOverlay = true)
@@ -289,11 +303,19 @@ private fun OverlayPageBody(
 
         SettingsCatalog.PAGE_STARTUP -> StartupAppScreen()
 
-        SettingsCatalog.PAGE_USERS -> UsersScreen()
+        SettingsCatalog.PAGE_USERS -> UsersScreen(
+            onOpenDetails = { pid, startTicks, name ->
+                openDetailsFromOverlay(pid, startTicks, name, onPageSelected)
+            }
+        )
 
         SettingsCatalog.PAGE_DETAILS -> DetailsScreen(hostedInOverlay = true)
 
-        SettingsCatalog.PAGE_SERVICES -> ServicesScreen()
+        SettingsCatalog.PAGE_SERVICES -> ServicesScreen(
+            onOpenDetails = { pid, startTicks, name ->
+                openDetailsFromOverlay(pid, startTicks, name, onPageSelected)
+            }
+        )
 
         SettingsCatalog.PAGE_DEBUG -> DebugScreen()
 
@@ -306,8 +328,35 @@ private fun OverlayPageBody(
         )
 
         // 兜底：一律回进程页，绝不把悬浮窗画成空白
-        else -> ProcessScreen(hostedInOverlay = true)
+        else -> ProcessScreen(
+            hostedInOverlay = true,
+            onOpenDetails = { pid, startTicks, name ->
+                openDetailsFromOverlay(pid, startTicks, name, onPageSelected)
+            }
+        )
     }
+}
+
+/**
+ * 浮窗里的「前往详细信息页」。
+ *
+ * 和 MainActivity.openDetailsFromOtherPage 做同一组准备动作：清搜索、切全部进程、
+ * 选中目标、立即采一帧，然后再切页。顺序不能反，否则目标进程可能不在当前表里。
+ */
+private fun openDetailsFromOverlay(
+    pid: Int,
+    startTicks: Long,
+    name: String?,
+    onPageSelected: (String) -> Unit
+) {
+    UIService.instanceOrNull()?.let { api ->
+        api.setPageSearchQuery(PageSearchKeys.DETAILS, "")
+        api.setDetailProcessScope(ProcessScope.ALL)
+        api.selectDetailRow(pid, startTicks, name)
+        api.refreshDetailNow()
+    }
+
+    onPageSelected(SettingsCatalog.PAGE_DETAILS)
 }
 
 /** 一个可以拖的缩放把手；[onDrag] 收到的是原始位移，方向由调用方决定。 */

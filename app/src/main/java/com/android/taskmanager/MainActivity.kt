@@ -86,6 +86,8 @@ import com.android.taskmanager.service.SettingsStore
 import com.android.taskmanager.service.UIService
 import com.android.taskmanager.service.ShizukuManager
 import com.android.taskmanager.service.RootManager
+import com.android.taskmanager.manager.DebugManager
+import com.android.taskmanager.manager.rememberDebugEntryAvailable
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.manager.StartupAppToolbarAction
 
@@ -516,6 +518,8 @@ class MainActivity : ComponentActivity() {
         //    这样第一帧 setContent 就已经是对的颜色，不会出现"先白一下再变黑"。
         //    走到浮窗分支也好用：浮窗里的 ComposeView 读的是同一个状态，不用再读盘。
         ThemeState.mode.value = normalizeThemeMode(startup.appTheme)
+        ThemeState.color.value = normalizeThemeColor(startup.appColor)
+        ThemeState.tableAccentColor.value = startup.tableAccentColor
 
         // ② [OVERLAY-v1] 顶层窗口模式判定：设置要求置顶，且至少有一条通路能建窗，
         //    且这次不是"建窗失败后的兜底启动"（force_normal）。
@@ -549,7 +553,7 @@ class MainActivity : ComponentActivity() {
         // 调试页默认不出现在导航里；启动这一刻先看外部私有目录有没有 `files/Debug`。
         // 这一步必须在解析首屏之前做：如果上次浮窗停在调试页，而文件已经被删掉，
         // 首屏不能还落到一个入口已经消失的页面上。
-        val debugEntryAvailable = DebugAccess.isAvailable(this)
+        val debugEntryAvailable = DebugManager.isAvailable(this)
 
         val startPage = resolveStartPage(
             name = requestedPageName,
@@ -637,6 +641,14 @@ class MainActivity : ComponentActivity() {
             // 写的是同一个进程级状态（ThemeState），浮窗里的界面会跟着一起变。
             if (key == SettingKey.APP_THEME) {
                 ThemeState.mode.value = normalizeThemeMode(value as? String)
+            }
+
+            if (key == SettingKey.APP_COLOR) {
+                ThemeState.color.value = normalizeThemeColor(value as? String)
+            }
+
+            if (key == SettingKey.TABLE_ACCENT_COLOR) {
+                ThemeState.tableAccentColor.value = value as? Boolean ?: false
             }
 
             // [OVERLAY-v1] 打开"置于顶层"的那一刻，先把用户所在页记下来：

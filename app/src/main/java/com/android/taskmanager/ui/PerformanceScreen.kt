@@ -109,12 +109,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -141,9 +143,11 @@ import com.android.taskmanager.data.PerformanceSnapshot
 import com.android.taskmanager.manager.GpuChartData
 import com.android.taskmanager.manager.NetworkChartData
 import com.android.taskmanager.manager.DiskChartData
+import com.android.taskmanager.manager.PerformanceManager
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.service.UIService
 import kotlinx.coroutines.delay
+import java.util.Locale
 
 /** 页面实现状态：改成 IMPLEMENTED 后，MainActivity 的 PageContent() 才会渲染本页。 */
 val PerformancePageState: PageState = PageState.IMPLEMENTED
@@ -266,7 +270,19 @@ private data class HardwareSlot(
 
     val line2: String,
     val line3: String,
-    val history: List<CpuUsagePoint>
+    val history: List<CpuUsagePoint>,
+
+    /** 网卡小图的第二条曲线（发送）；其它硬件为空。 */
+    val secondaryHistory: List<CpuUsagePoint> = emptyList(),
+
+    /** 网卡小图是否画 60% 预警线；其它硬件不画。 */
+    val showRateMarker: Boolean = false,
+
+    /** 主图上有阴影的曲线，小图也铺同样的淡填充；CPU 保持原样。 */
+    val fillHistory: Boolean = false,
+
+    /** CPU 勾了“内核时间”时，小图也跟着画一条实线内核曲线。 */
+    val showKernelTime: Boolean = false
 )
 
 /** 磁盘页要传给详情区的数据：设备本身 + 两张图的缓存 + 量程。 */
@@ -694,8 +710,9 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
     // 读管理器里可观察的状态：每采到一帧，快照与两条历史都会更新，本页自动重组
     val snapshot = manager.snapshot
 
-    // 历史点：大图与左列迷你图共用这一份，只有取哪些点、画在哪里不同
-    val history = manager.cpuHistory
+    // 历史点：大图与左列迷你图共用这一份“按当前精度量化”的显示副本。
+    // 底层全精度队列留在管理器里，来回改精度不会丢小数。
+    val history = manager.cpuDisplayHistory
 
     // 内存那条曲线有自己的一份队列（纵轴是占总量的百分比），不能拿 CPU 的点顶替
     val memoryHistory = manager.memoryHistory
@@ -721,7 +738,13 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                 line2 = "${snapshot.cpuUsageText(usageDecimals)} ${snapshot.cpuSpeedText()}",
                 // 第三行留空：CPU 没有第二个字段，但入口高度要与磁盘对齐
                 line3 = "",
-                history = history
+                history = history,
+
+                // CPU 总利用率主图有阴影，小图也要有
+                fillHistory = true,
+
+                // CPU 小图要跟随菜单里的“内核时间”开关
+                showKernelTime = manager.showKernelTime
             )
         )
 
@@ -733,7 +756,8 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                 line2 = "${snapshot.memory?.amountText() ?: "—"} " +
                     "(${snapshot.memoryUsageText(usageDecimals)})",
                 line3 = "",
-                history = memoryHistory
+                history = memoryHistory,
+                fillHistory = true
             )
         )
 
@@ -749,7 +773,8 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                     shortTitle = manager.diskTitle(index),
                     line2 = disk.typeText(),
                     line3 = disk.activityText(),
-                    history = manager.diskChart(disks, index)?.activity ?: emptyList()
+                    history = manager.diskChart(disks, index)?.activity ?: emptyList(),
+                    fillHistory = true
                 )
             )
         }
@@ -760,12 +785,14 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
         // 同类多块才从第二块起带 1、2 …（第一块不带序号），竖屏横条用的也是这份名字。
         networks.forEachIndexed { index, network ->
 
+            val networkChart = manager.networkChart(networks, index)
+
             add(
                 HardwareSlot(
                     kind = HardwareKind.NETWORK,
                     diskIndex = index,
                     // 大字是"设备类型名"。列表里统一用短名（tun 隧道也写「以太网」），
-                    // VPN 这层信息只在进入页面后的左上角标题里写「以太网（VPN）」。
+                    // VPN 这层信息只在进入页面后的左上角标题里写「VPN」。
                     title = manager.networkShortTitle(networks, index),
                     // 竖屏底部横条与左栏大字同一份短名，避免窄格子截断
                     shortTitle = manager.networkShortTitle(networks, index),
@@ -776,8 +803,11 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                         network.sendText(),
                         network.receiveText()
                     ),
-                    // 迷你图用接收那一条（与详情页紫色曲线同一个环形缓冲）
-                    history = manager.networkChart(networks, index)?.receive ?: emptyList()
+                    // 小图同时画接收与发送：接收用主色，发送用红色；小图不画虚线
+                    history = networkChart?.receive ?: emptyList(),
+                    secondaryHistory = networkChart?.send ?: emptyList(),
+                    showRateMarker = true,
+                    fillHistory = true
                 )
             )
         }
@@ -795,7 +825,8 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                     line3 = gpu.utilizationText() +
                         (gpu.temperatureC?.let { " ($it °C)" } ?: ""),
                     // 迷你图用 3D 利用率那一条
-                    history = manager.gpuChart(gpus, index)?.utilization ?: emptyList()
+                    history = manager.gpuChart(gpus, index)?.utilization ?: emptyList(),
+                    fillHistory = true
                 )
             )
         }
@@ -1025,11 +1056,28 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
         return
     }
 
+    // 网络慢字段只在「网络详细信息」页真正打开时才取，每 4 秒补一次
+    // （管理器内部还有 3 秒缓存）。回到性能页后这个 effect 取消，
+    // 不再发 typeCode=8；最后一帧留在管理器里，网卡页头继续用缓存。
+    LaunchedEffect(networkDetailVisible) {
+
+        if (!networkDetailVisible) return@LaunchedEffect
+
+        while (true) {
+
+            manager.refreshNetworkDetails()
+
+            delay(4_000)
+        }
+    }
+
     // 网络适配器的「网络详细信息」页：目前是一块可以自由摆放控件的画布（占位）。
     // 它和主界面右上角那个「设备详细信息」入口不是同一个页面，各走各的。
     if (networkDetailVisible) {
 
         NetworkDetailCanvasPage(
+            manager = manager,
+            networks = snapshot.allNetworks.ifEmpty { networks },
             onClose = { networkDetailVisible = false }
         )
 
@@ -1085,6 +1133,14 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                                 line3 = slot.line3,
 
                                 history = slot.history,
+
+                                secondaryHistory = slot.secondaryHistory,
+
+                                showRateMarker = slot.showRateMarker,
+
+                                fillHistory = slot.fillHistory,
+
+                                showKernelTime = slot.showKernelTime,
 
                                 selected = slot.kind == selected && slot.diskIndex == selectedDiskIndex,
 
@@ -1438,6 +1494,10 @@ private fun diskDetailLines(disk: DiskSnapshot?): List<Pair<String, String>> {
  *   有专用显存：利用率 / 专用 GPU 内存 → GPU 内存 / 共享 GPU 内存 → 温度
  *   无专用显存：利用率 / 共享 GPU 内存 → GPU 内存 / 温度
  *
+ * 「温度」也是**可选**的：后端没有给出有效温度（null）时整格不画，
+ * 连“温度”这个标签都不出现；后端确实给出 0 才按数值显示 0。
+ * 有温度时仍按上面的版式占第二列，没有温度时后面的格子自然上移补位。
+ *
  * 字号全部走 CpuStatCell 的"非强调"档（titleMedium + bodySmall 标签），
  * 也就是说这一页每个数值都和内存页的"使用中 / 可用 / 已提交"一样大。
  *
@@ -1465,25 +1525,38 @@ private fun gpuSummaryRows(gpu: GpuSnapshot?): List<List<CpuStat>> {
 
     val shared = cell(AppStrings.s(R.string.perf_shared_gpu), data.sharedUsageText(), 122.dp, 108.dp)
 
-    val temperature = cell(AppStrings.s(R.string.perf_temperature), data.temperatureText(), 72.dp, 62.dp)
+    // 温度缺失时整格（标签 + 数值）都不创建，不是画一个空白格。
+    val temperature = data.temperatureC?.let {
+        cell(AppStrings.s(R.string.perf_temperature), data.temperatureText(), 72.dp, 62.dp)
+    }
 
     return if (hasDedicated) {
-        listOf(
-            listOf(utilization, dedicated),
-            listOf(total, shared),
-            listOf(
-                // 温度是第二列的项目：借一个与上面第一列同宽的空白格把它推过去，
-                // 标题与值都是空串，只占宽不显示任何字
-                CpuStat(label = "", value = "", wideWidth = 122.dp, narrowWidth = 108.dp),
-                temperature
-            )
-        )
+        buildList {
+            add(listOf(utilization, dedicated))
+            add(listOf(total, shared))
+
+            if (temperature != null) {
+                add(
+                    listOf(
+                        // 温度是第二列的项目：借一个与上面第一列同宽的空白格把它推过去，
+                        // 标题与值都是空串，只占宽不显示任何字
+                        CpuStat(label = "", value = "", wideWidth = 122.dp, narrowWidth = 108.dp),
+                        temperature
+                    )
+                )
+            }
+        }
     } else {
-        // 没有专用显存：共享显存补到第一排第二列，温度补到第二排第二列，不留空行
-        listOf(
-            listOf(utilization, shared),
-            listOf(total, temperature)
-        )
+        // 没有专用显存：共享显存补到第一排第二列；有温度才补第二排第二列，不留空行
+        buildList {
+            add(listOf(utilization, shared))
+            add(
+                buildList {
+                    add(total)
+                    if (temperature != null) add(temperature)
+                }
+            )
+        }
     }
 }
 
@@ -1559,6 +1632,8 @@ private fun GpuChartsSection(
 
             logicalGraph = false,
 
+            showCurveShadow = true,
+
             onLongPress = onLongPress,
 
             onDoubleTap = onDoubleTap,
@@ -1584,6 +1659,8 @@ private fun GpuChartsSection(
                 showKernelTime = false,
 
                 logicalGraph = false,
+
+                showCurveShadow = true,
 
                 onLongPress = onLongPress,
 
@@ -1612,6 +1689,8 @@ private fun GpuChartsSection(
                 showKernelTime = false,
 
                 logicalGraph = false,
+
+                showCurveShadow = true,
 
                 onLongPress = onLongPress,
 
@@ -1666,7 +1745,7 @@ private fun GpuChartHeader(label: String, right: String) {
  * （空行）
  * \t名称:\t适配器名
  * \t利用率:\t…
- * …（所有属性一行都不少，读不到的照页面写「不支持」/「-」）
+ * …（有值的属性一行都不少；温度缺失时整行不写，不在剪贴板里留“温度: -”）
  */
 private fun gpuClipboardText(gpu: GpuSnapshot?): String {
 
@@ -1704,7 +1783,9 @@ private fun gpuClipboardText(gpu: GpuSnapshot?): String {
 
         append(AppStrings.s(R.string.copy_gpu_reserved)).appendLine(data.reservedText())
 
-        append(AppStrings.s(R.string.copy_gpu_temp)).appendLine(data.temperatureText())
+        if (data.temperatureC != null) {
+            append(AppStrings.s(R.string.copy_gpu_temp)).appendLine(data.temperatureText())
+        }
     }
 }
 
@@ -1749,6 +1830,10 @@ private fun HardwareTab(
     line2: String,
     line3: String,
     history: List<CpuUsagePoint>,
+    secondaryHistory: List<CpuUsagePoint> = emptyList(),
+    showRateMarker: Boolean = false,
+    fillHistory: Boolean = false,
+    showKernelTime: Boolean = false,
     selected: Boolean,
     onClick: () -> Unit
 ) {
@@ -1795,6 +1880,14 @@ private fun HardwareTab(
                 selected = selected,
 
                 history = history,
+
+                secondaryHistory = secondaryHistory,
+
+                showRateMarker = showRateMarker,
+
+                fillHistory = fillHistory,
+
+                showKernelTime = showKernelTime,
 
                 modifier = Modifier.size(width = 40.dp, height = 22.dp)
             )
@@ -1877,14 +1970,18 @@ private fun HardwareTab(
  *
  * 视觉上仍与小图原有外观一致：圆角底衬、无网格、细线；差别只在取值范围统一了。
  *
- * 这里只画总利用率一条线，不跟大图的内核时间 / 逻辑处理器口径走：小图 40dp 宽，
- * 再叠内核色带或拆成每核一格就什么都看不清了。它要表达的是"和大图看的是同一段
- * 时间里的同一条总量曲线"，细节留给大图。
+ * CPU / 内存 / 磁盘 / GPU 只画一条总量曲线；网卡多画一条红色的发送曲线，
+ * 并叠一条和详情页同一个 0..100% 纵轴的 60% 预警线。网卡两条曲线在小图上都用实线：
+ * 40dp 宽放虚线会糊成一片，虚线只留在详情页的发送曲线上。
  */
 @Composable
 private fun MiniSparkline(
     selected: Boolean,
     history: List<CpuUsagePoint>,
+    secondaryHistory: List<CpuUsagePoint> = emptyList(),
+    showRateMarker: Boolean = false,
+    fillHistory: Boolean = false,
+    showKernelTime: Boolean = false,
     modifier: Modifier = Modifier
 ) {
 
@@ -1900,12 +1997,24 @@ private fun MiniSparkline(
         MaterialTheme.colorScheme.surfaceVariant
     }
 
+    val secondaryColor = MaterialTheme.colorScheme.error
+
+    val markerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+
     // 与大图同一刀切法：多出来的老点丢掉，保证两张图覆盖同一段时间
     val visible = remember(history) {
         if (history.size > PERFORMANCE_CHART_POINTS) {
             history.takeLast(PERFORMANCE_CHART_POINTS)
         } else {
             history
+        }
+    }
+
+    val secondaryVisible = remember(secondaryHistory) {
+        if (secondaryHistory.size > PERFORMANCE_CHART_POINTS) {
+            secondaryHistory.takeLast(PERFORMANCE_CHART_POINTS)
+        } else {
+            secondaryHistory
         }
     }
 
@@ -1917,7 +2026,8 @@ private fun MiniSparkline(
             cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
         )
 
-        val inset = 2.dp.toPx()
+        // 0% 轴贴住圆角底边：只留半个主色线宽，线底刚好压在矩形底边
+        val inset = 0.75.dp.toPx()
 
         val usable = size.height - inset * 2
 
@@ -1928,49 +2038,192 @@ private fun MiniSparkline(
         // 槽宽与大图同比例：59 段正好把宽度分完（0 号贴左、59 号贴右）
         val slotWidth = size.width / (PERFORMANCE_CHART_POINTS - 1).toFloat()
 
-        if (visible.size < 2) {
+        /**
+         * 画一条曲线。点数不足两个时只贴右边点一个点，不拉一条假线。
+         * 网卡发送在小图上用实线，避免 40dp 宽度里虚线糊成一片。
+         */
+        fun drawSeries(
+            points: List<CpuUsagePoint>,
+            color: Color,
+            strokeWidth: Float,
+            dotRadius: Float,
+            fill: Boolean,
+            drawStroke: Boolean = true
+        ) {
+            if (points.size >= 2) {
 
-            // 还没攒够点：贴右边缘点一个点，不拉横贯全宽的线
-            val fraction = (visible.lastOrNull()?.percent ?: 0f).coerceIn(0f, 100f)
+                // 点数不满时，最老的点落在第 (总槽位 - 点数) 个槽上，左边空着等后面长满
+                val startSlot = PERFORMANCE_CHART_POINTS - points.size
 
-            drawCircle(
-                color = lineColor,
+                val path = Path()
 
-                radius = 1.5.dp.toPx(),
+                points.forEachIndexed { index, point ->
 
-                center = Offset(size.width - 2.dp.toPx(), yOf(fraction))
-            )
+                    val x = (startSlot + index) * slotWidth
 
-            return@Canvas
+                    val y = yOf(point.percent)
+
+                    if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+
+                // 主图有阴影的曲线，小图也铺同样的平铺淡填充
+                if (fill) {
+
+                    val fillPath = Path()
+
+                    fillPath.addPath(path)
+
+                    fillPath.lineTo(
+                        (startSlot + points.size - 1) * slotWidth,
+                        size.height - inset
+                    )
+
+                    fillPath.lineTo(startSlot * slotWidth, size.height - inset)
+
+                    fillPath.close()
+
+                    drawPath(fillPath, color = color.copy(alpha = 0.14f))
+                }
+
+                if (drawStroke) {
+                    drawPath(
+                        path = path,
+
+                        color = color,
+
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(
+                            width = strokeWidth,
+
+                            cap = StrokeCap.Round,
+
+                            join = androidx.compose.ui.graphics.StrokeJoin.Round
+                        )
+                    )
+                }
+            } else {
+
+                val fraction = (points.lastOrNull()?.percent ?: 0f).coerceIn(0f, 100f)
+
+                if (drawStroke) {
+                    drawCircle(
+                        color = color,
+
+                        radius = dotRadius,
+
+                        center = Offset(size.width - 2.dp.toPx(), yOf(fraction))
+                    )
+                }
+            }
         }
 
-        // 点数不满时，最老的点落在第 (总槽位 - 点数) 个槽上，左边空着等后面长满
-        val startSlot = PERFORMANCE_CHART_POINTS - visible.size
-
-        val path = Path()
-
-        visible.forEachIndexed { index, point ->
-
-            val x = (startSlot + index) * slotWidth
-
-            val y = yOf(point.percent)
-
-            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-
-        drawPath(
-            path = path,
+        // 先铺所有填充：CPU 总阴影在下，内核色带在上；网卡是接收/发送两层淡填充
+        drawSeries(
+            points = visible,
 
             color = lineColor,
 
-            style = androidx.compose.ui.graphics.drawscope.Stroke(
-                width = 1.5.dp.toPx(),
+            strokeWidth = 1.5.dp.toPx(),
 
-                cap = StrokeCap.Round,
+            dotRadius = 1.5.dp.toPx(),
 
-                join = androidx.compose.ui.graphics.StrokeJoin.Round
-            )
+            fill = fillHistory,
+
+            drawStroke = false
         )
+
+        if (secondaryVisible.isNotEmpty()) {
+            drawSeries(
+                points = secondaryVisible,
+
+                color = secondaryColor,
+
+                strokeWidth = 1.dp.toPx(),
+
+                dotRadius = 1.dp.toPx(),
+
+                fill = fillHistory,
+
+                drawStroke = false
+            )
+        }
+
+        // CPU 勾了“内核时间”时，小图也画内核时间曲线：实线 + 下方淡填充
+        if (showKernelTime && visible.size >= 2) {
+
+            val kernels = visible.map { point ->
+
+                val kernel = point.kernelPercent ?: return@map -1f
+
+                kernel.coerceIn(0f, point.percent.coerceIn(0f, 100f))
+            }
+
+            drawKernelBand(
+                percents = kernels,
+
+                startSlot = PERFORMANCE_CHART_POINTS - visible.size,
+
+                slotWidth = slotWidth,
+
+                left = 0f,
+
+                bottom = size.height - inset,
+
+                yOf = { value -> yOf(value) },
+
+                fill = lineColor.copy(alpha = 0.28f),
+
+                stroke = lineColor.copy(alpha = 0.75f),
+
+                // 小图用实线，避免 40dp 宽度里虚线糊成一片
+                dashed = false
+            )
+        }
+
+        // 填充铺完再画线：发送（红）在下层，接收（主色）在上层，与大图同一次序
+        if (secondaryVisible.isNotEmpty()) {
+            drawSeries(
+                points = secondaryVisible,
+
+                color = secondaryColor,
+
+                strokeWidth = 1.dp.toPx(),
+
+                dotRadius = 1.dp.toPx(),
+
+                fill = false
+            )
+        }
+
+        drawSeries(
+            points = visible,
+
+            color = lineColor,
+
+            strokeWidth = 1.5.dp.toPx(),
+
+            dotRadius = 1.5.dp.toPx(),
+
+            fill = false
+        )
+
+        // 网卡小图的 60% 预警线：与大图同一个 0..100% 纵轴，位置也一致。
+        // 画在曲线与填充之后，避免被半透明色带盖住。
+        if (showRateMarker) {
+
+            val markerY = yOf(60f)
+
+            drawLine(
+                color = markerColor,
+
+                start = Offset(0f, markerY),
+
+                end = Offset(size.width, markerY),
+
+                strokeWidth = 1.dp.toPx(),
+
+                cap = StrokeCap.Butt
+            )
+        }
     }
 }
 
@@ -2293,6 +2546,9 @@ private fun HardwareDetail(
                 showKernelTime = showKernelTime,
 
                 logicalGraph = logicalChart,
+
+                // 内存、磁盘活动时间、CPU 总利用率都铺曲线阴影
+                showCurveShadow = isCpu || isMemory || isDisk,
 
                 onLongPress = onChartLongPress,
 
@@ -2980,7 +3236,7 @@ private fun HardwareCompactBar(
             Box(
                 modifier = Modifier
                     // 宽度只给下限：短标题（CPU / 磁盘 0 / WLAN）仍是 76dp 一格，
-                    // 长标题（「以太网（VPN）」）按文字长度自己撑开，不再被截成「以太网（…」。
+                    // 长标题（「WLAN Direct」）按文字长度自己撑开，不再被截成「WLAN Di…」。
                     // 这一条横滑排列，格子变宽只是往右多占一点，不会压扁其它格。
                     .widthIn(min = PERFORMANCE_COMPACT_TAB_WIDTH)
                     .height(PERFORMANCE_COMPACT_TAB_HEIGHT)
@@ -3686,7 +3942,12 @@ private fun NetworkThroughputChart(
 
                         cap = StrokeCap.Round,
 
-                        join = androidx.compose.ui.graphics.StrokeJoin.Round
+                        join = androidx.compose.ui.graphics.StrokeJoin.Round,
+
+                        // 发送曲线用短虚线，与接收的实线区分开
+                        pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                            floatArrayOf(4.dp.toPx(), 3.dp.toPx())
+                        )
                     )
                 )
             }
@@ -3704,20 +3965,17 @@ private fun NetworkThroughputChart(
                     if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
                 }
 
-                val fillPath = Path()
+                drawCurveShadow(
+                    path = path,
 
-                fillPath.addPath(path)
+                    startX = startSlot * slotWidth,
 
-                fillPath.lineTo(
-                    (startSlot + receiveVisible.size - 1) * slotWidth,
-                    size.height - inset
+                    endX = (startSlot + receiveVisible.size - 1) * slotWidth,
+
+                    bottom = size.height - inset,
+
+                    color = receiveColor
                 )
-
-                fillPath.lineTo(startSlot * slotWidth, size.height - inset)
-
-                fillPath.close()
-
-                drawPath(fillPath, color = receiveColor.copy(alpha = 0.18f))
 
                 drawPath(
                     path = path,
@@ -3802,7 +4060,7 @@ private fun NetworkThroughputChart(
  *
  * 内核时间（[showKernelTime]）只有菜单里勾上才画：在曲线下方再画一条更暗的曲线，
  * 并把它与底边之间的区域填色，就是任务管理器里那层AppStrings.s(R.string.perf_cores)色带。
- * 没勾就一行都不多画，保持原来的纯线条外观。
+ * 没勾就不画内核曲线；CPU 总曲线自己的阴影不受这个开关影响。
  *
  * 长按这里弹出图表菜单（[PerformanceChartDialog]）；快速双击则在图形摘要视图与原版式之间切换。
  */
@@ -3814,6 +4072,7 @@ private fun DetailChartPlaceholder(
     logicalGraph: Boolean,
     onLongPress: () -> Unit,
     onDoubleTap: () -> Unit,
+    showCurveShadow: Boolean = false,
     modifier: Modifier = Modifier
 ) {
 
@@ -3845,6 +4104,7 @@ private fun DetailChartPlaceholder(
                 points = points,
                 fallbackFraction = fallbackFraction,
                 showKernelTime = showKernelTime,
+                showCurveShadow = showCurveShadow,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -3852,7 +4112,7 @@ private fun DetailChartPlaceholder(
 }
 
 /**
- * 内核时间色带：从底边到内核曲线的区域填一层暗色，再描一条细线。
+ * 内核时间色带：从底边到内核曲线的区域填一层暗色，再描一条虚线。
  *
  * 每个槽的值 -1 表示"这一槽没有内核时间"，按 0 画 —— 宁可贴底也不断开，
  * 与"两点之间必须连起来"同一条规矩。
@@ -3872,7 +4132,8 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawKernelBand(
     bottom: Float,
     yOf: (Float) -> Float,
     fill: Color,
-    stroke: Color
+    stroke: Color,
+    dashed: Boolean = true
 ) {
     if (percents.size < 2) {
         return
@@ -3920,7 +4181,56 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawKernelBand(
 
         color = stroke,
 
-        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx())
+        style = androidx.compose.ui.graphics.drawscope.Stroke(
+            width = 1.dp.toPx(),
+
+            // 大图的内核时间曲线用短虚线；小图只有 40dp 宽，改用实线避免糊成一片
+            pathEffect = if (dashed) {
+                androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                    floatArrayOf(4.dp.toPx(), 3.dp.toPx())
+                )
+            } else {
+                null
+            }
+        )
+    )
+}
+
+/**
+ * 曲线下方的平铺淡填充：和网络发送曲线同一套画法，曲线与底边之间铺一层半透明色。
+ *
+ * 只给明确需要阴影的曲线用；逻辑核网格、网络发送、磁盘读写等
+ * 仍保持原来的线条/平铺填充画法。
+ *
+ * @param path      已经连好的曲线
+ * @param startX    曲线第一个点的横坐标
+ * @param endX      曲线最后一个点的横坐标
+ * @param bottom    填充封闭到的底边
+ * @param color     曲线颜色
+ * @param alpha     填充浓度
+ */
+private fun DrawScope.drawCurveShadow(
+    path: Path,
+    startX: Float,
+    endX: Float,
+    bottom: Float,
+    color: Color,
+    alpha: Float = 0.14f
+) {
+    val fillPath = Path()
+
+    fillPath.addPath(path)
+
+    fillPath.lineTo(endX, bottom)
+
+    fillPath.lineTo(startX, bottom)
+
+    fillPath.close()
+
+    drawPath(
+        path = fillPath,
+
+        color = color.copy(alpha = alpha)
     )
 }
 
@@ -3935,6 +4245,7 @@ private fun TotalUsageChart(
     points: List<CpuUsagePoint>,
     fallbackFraction: Float,
     showKernelTime: Boolean,
+    showCurveShadow: Boolean = false,
     modifier: Modifier = Modifier
 ) {
 
@@ -4025,7 +4336,36 @@ private fun TotalUsageChart(
         // 左边那些槽空着，曲线只占右边一段，随时间推移逐步向左长满。
         val startSlot = PERFORMANCE_CHART_POINTS - visible.size
 
-        // 先画内核（下层），再画总曲线（上层）：总曲线不会被色带盖住
+        val path = Path()
+
+        visible.forEachIndexed { index, point ->
+
+            val x = (startSlot + index) * slotWidth
+
+            val y = yOf(point.percent)
+
+            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+
+        val startX = startSlot * slotWidth
+
+        val endX = (startSlot + visible.size - 1) * slotWidth
+
+        // 先画阴影与内核色带（下层），再画总曲线（上层）：曲线本身不会被填充盖住
+        if (showCurveShadow) {
+            drawCurveShadow(
+                path = path,
+
+                startX = startX,
+
+                endX = endX,
+
+                bottom = size.height - inset,
+
+                color = lineColor
+            )
+        }
+
         if (showKernelTime) {
 
             val kernels = visible.map { point ->
@@ -4055,17 +4395,6 @@ private fun TotalUsageChart(
             )
         }
 
-        val path = Path()
-
-        visible.forEachIndexed { index, point ->
-
-            val x = (startSlot + index) * slotWidth
-
-            val y = yOf(point.percent)
-
-            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-
         drawPath(
             path = path,
 
@@ -4089,6 +4418,9 @@ private fun TotalUsageChart(
  * 所以"总体利用率"与AppStrings.s(R.string.perf_logical)两种口径说的是同一段时间，只是拆细了。
  *
  * 核数取最新一帧的长度：热插拔（核数变了）才换网格排布，不会因为历史里老点少一核就重排。
+ *
+ * 每个核的总利用率线同样铺 14% 阴影；[points] 已经是管理器按设置精度量化后的显示副本，
+ * 逐核的 `corePercents` / `coreKernels` 也跟着 0/1/2 位精度一起变。
  *
  * @param showKernelTime 勾了才画每个核自己的内核色带
  */
@@ -4183,6 +4515,44 @@ private fun LogicalCoresChart(
                 point.corePercents.getOrNull(core)?.takeIf { it >= 0f } ?: 0f
             }
 
+            if (visible.size < 2) {
+
+                drawCircle(
+                    color = lineColor,
+
+                    radius = 1.2.dp.toPx(),
+
+                    center = Offset(left + cellWidth - 1.5.dp.toPx(), yOf(percents.lastOrNull() ?: 0f))
+                )
+
+                continue
+            }
+
+            val path = Path()
+
+            percents.forEachIndexed { index, value ->
+
+                val x = left + (startSlot + index) * slotWidth
+
+                val y = yOf(value)
+
+                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+
+            // 逐核总利用率也铺阴影：与整机图同一套 14% 平铺淡填充，
+            // 先把填充压到底下，再叠内核色带和线，避免填充盖住曲线或 100% 顶线。
+            drawCurveShadow(
+                path = path,
+
+                startX = left + startSlot * slotWidth,
+
+                endX = left + (startSlot + percents.size - 1) * slotWidth,
+
+                bottom = top + cellHeight,
+
+                color = lineColor
+            )
+
             if (showKernelTime) {
 
                 val kernels = visible.map { point ->
@@ -4214,30 +4584,6 @@ private fun LogicalCoresChart(
 
                     stroke = lineColor.copy(alpha = 0.75f)
                 )
-            }
-
-            if (visible.size < 2) {
-
-                drawCircle(
-                    color = lineColor,
-
-                    radius = 1.2.dp.toPx(),
-
-                    center = Offset(left + cellWidth - 1.5.dp.toPx(), yOf(percents.lastOrNull() ?: 0f))
-                )
-
-                continue
-            }
-
-            val path = Path()
-
-            percents.forEachIndexed { index, value ->
-
-                val x = left + (startSlot + index) * slotWidth
-
-                val y = yOf(value)
-
-                if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
 
             drawPath(
@@ -4610,23 +4956,457 @@ private fun copyChartMenuText(context: Context, text: String) {
 }
 
 /**
- * 网络适配器的「网络详细信息」页（占位版）。
+ * 网络适配器的「网络详细信息」页。
  *
- * 版式不在这里画：标题栏 + 分隔线 + 可自由摆放控件的工作区，统一走 [DetailCanvasPage]
- * （性能页那个「设备详细信息」入口用的是同一套皮，改一处两边都跟着变）。
- * 工作区中央那张写着「测试页面」的卡片就是现在的全部内容，按住可以拖到任意位置。
+ * 版式不在这里画：标题栏 + 分隔线 + 工作区，统一走 [DetailCanvasPage]。
+ * 工作区里是一张以「属性」为行、以「适配器」为列的大表格：
+ * - 左列固定，右侧所有适配器列横向滚动，滚动时属性名不会跟着跑掉；
+ * - 适配器取全量列表（[PerformanceSnapshot.allNetworks]），不是性能页过滤后的 [PerformanceSnapshot.networks]，
+ *   所以 p2p0（WLAN Direct）/ tun0（VPN）/ dummy0 / gre0 / 未连网的 wlan0 等也都在表里；
+ * - 后端详情字段为 0 / 不支持时不再发键，UI 拿不到就写 "0"；只有单播 / 非单播 12 行
+ *   由 UI 自己写 "-"，表示 Android 没有暴露这组计数。
  *
- * 与主界面右上角那个「设备详细信息」入口不是同一个页面：这条入口只有网卡页的长按菜单。
+ * 单播 / 非单播 12 行没有 Linux 数据源（sysfs statistics、ip -s link、ethtool -S 都不给拆分），
+ * 按用户口径统一写 "-"，表尾补一句说明，避免看起来像读取失败。
  */
 @Composable
-private fun NetworkDetailCanvasPage(onClose: () -> Unit) {
+private fun NetworkDetailCanvasPage(
+    manager: PerformanceManager,
+    networks: List<NetworkSnapshot>,
+    onClose: () -> Unit
+) {
 
     DetailCanvasPage(
         title = AppStrings.s(R.string.perf_network_details),
 
         onBack = onClose,
 
-        backDescription = AppStrings.s(R.string.perf_back)
+        backDescription = AppStrings.s(R.string.perf_back),
+
+        cardText = ""
+    ) {
+
+        NetworkDetailTable(manager = manager, networks = networks)
+    }
+}
+
+/** 网络详细信息表的尺寸：属性列固定，数据列等宽。 */
+private val NETWORK_DETAIL_PROPERTY_WIDTH = 156.dp
+private val NETWORK_DETAIL_CELL_WIDTH = 148.dp
+private val NETWORK_DETAIL_ROW_HEIGHT = 34.dp
+private val NETWORK_DETAIL_HEADER_HEIGHT = 62.dp
+
+/** 表格一行：属性名 + 取该适配器对应单元格文案。 */
+private data class NetworkDetailRow(
+    val label: String,
+    val value: (NetworkSnapshot) -> String
+)
+
+private fun networkDetailDash(): String = "-"
+
+/** 详情表里后端字段的缺省值：后端没发键 = 0，不再写 "-"。 */
+private fun networkDetailZero(): String = "0"
+
+private fun networkDetailCount(value: Long?): String =
+    String.format(Locale.US, "%,d", value ?: 0L)
+
+private fun networkDetailPercent(rate: Double?, linkSpeedMbps: Long?): String {
+
+    val speed = linkSpeedMbps ?: 0L
+
+    if (speed <= 0L) return networkDetailZero()
+
+    val percent = (rate ?: 0.0) * 8.0 / (speed * 1_000_000.0) * 100.0
+
+    if (!percent.isFinite()) return networkDetailZero()
+
+    return String.format(Locale.US, "%.2f%%", percent)
+}
+
+private fun networkDetailLinkSpeed(value: Long?): String {
+
+    val speed = value ?: 0L
+
+    if (speed <= 0L) return networkDetailZero()
+
+    return if (speed >= 1000L) {
+        val gbps = speed / 1000.0
+
+        val text = if (gbps % 1.0 == 0.0) {
+            String.format(Locale.US, "%.0f", gbps)
+        } else {
+            String.format(Locale.US, "%.1f", gbps)
+        }
+
+        AppStrings.s(R.string.netdetail_speed_gbps, text)
+    } else {
+        AppStrings.s(R.string.netdetail_speed_mbps, speed.toString())
+    }
+}
+
+private fun networkDetailState(state: String?): String {
+
+    return when (state?.lowercase(Locale.US)) {
+        null, "" -> networkDetailZero()
+        "up" -> AppStrings.s(R.string.netdetail_state_connected)
+        "dormant" -> AppStrings.s(R.string.netdetail_state_dormant)
+        "down" -> AppStrings.s(R.string.netdetail_state_disconnected)
+        "unknown" -> AppStrings.s(R.string.netdetail_state_unknown)
+        else -> state
+    }
+}
+
+private fun buildNetworkDetailRows(): List<NetworkDetailRow> {
+
+    fun sendTotal(network: NetworkSnapshot) = network.sendBytesTotal
+
+    fun receiveTotal(network: NetworkSnapshot) = network.receiveBytesTotal
+
+    fun sendInterval(network: NetworkSnapshot) = network.sendBytesInterval
+
+    fun receiveInterval(network: NetworkSnapshot) = network.receiveBytesInterval
+
+    return listOf(
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_usage)) { network ->
+
+            val send = network.sendBytesPerSec ?: 0.0
+            val receive = network.receiveBytesPerSec ?: 0.0
+
+            networkDetailPercent(send + receive, network.linkSpeedMbps)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_link_speed)) { network ->
+            networkDetailLinkSpeed(network.linkSpeedMbps)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_state)) { network ->
+            networkDetailState(network.operState)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_throughput)) { network ->
+            networkDetailPercent(network.sendBytesPerSec, network.linkSpeedMbps)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_throughput)) { network ->
+            networkDetailPercent(network.receiveBytesPerSec, network.linkSpeedMbps)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_total_throughput)) { network ->
+
+            val send = network.sendBytesPerSec ?: 0.0
+            val receive = network.receiveBytesPerSec ?: 0.0
+
+            networkDetailPercent(send + receive, network.linkSpeedMbps)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_bytes)) { network ->
+            networkDetailCount(sendTotal(network))
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_bytes)) { network ->
+            networkDetailCount(receiveTotal(network))
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_total_bytes)) { network ->
+
+            val send = sendTotal(network) ?: 0L
+            val receive = receiveTotal(network) ?: 0L
+
+            networkDetailCount(send + receive)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_bytes_interval)) { network ->
+            networkDetailCount(sendInterval(network))
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_bytes_interval)) { network ->
+            networkDetailCount(receiveInterval(network))
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_total_bytes_interval)) { network ->
+
+            val send = sendInterval(network) ?: 0L
+            val receive = receiveInterval(network) ?: 0L
+
+            networkDetailCount(send + receive)
+        },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_unicast)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_unicast)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_unicast)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_unicast_interval)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_unicast_interval)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_unicast_interval)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_non_unicast)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_non_unicast)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_non_unicast)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_tx_non_unicast_interval)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_rx_non_unicast_interval)) { networkDetailDash() },
+
+        NetworkDetailRow(AppStrings.s(R.string.netdetail_non_unicast_interval)) { networkDetailDash() }
     )
 }
+
+@Composable
+private fun NetworkDetailTable(
+    manager: PerformanceManager,
+    networks: List<NetworkSnapshot>
+) {
+
+    val rows = remember { buildNetworkDetailRows() }
+
+    val horizontal = rememberScrollState()
+
+    val tableCellWidth = NETWORK_DETAIL_CELL_WIDTH * networks.size.toFloat()
+
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+
+    val headerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+
+    val alternateRowColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.16f)
+
+    if (networks.isEmpty()) {
+
+        Box(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = AppStrings.s(R.string.common_none),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        return
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+    ) {
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.surface)
+        ) {
+
+            // 表头：左侧“属性”，右侧每个适配器一列（类型 + 接口名，同名类型靠 node 区分）
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(NETWORK_DETAIL_HEADER_HEIGHT)
+                    .background(headerColor)
+            ) {
+
+                Column(
+                    modifier = Modifier
+                        .width(NETWORK_DETAIL_PROPERTY_WIDTH)
+                        .fillMaxHeight()
+                        .drawBehind {
+                            drawLine(
+                                dividerColor,
+                                Offset(size.width, 0f),
+                                Offset(size.width, size.height),
+                                1.dp.toPx()
+                            )
+                                drawLine(
+                                    dividerColor,
+                                    Offset(0f, size.height),
+                                    Offset(size.width, size.height),
+                                    1.dp.toPx()
+                                )
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.Center
+                ) {
+
+                    Text(
+                        text = AppStrings.s(R.string.netdetail_property),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+
+                    Text(
+                        text = AppStrings.s(
+                            R.string.netdetail_adapter_count,
+                            networks.size.toString()
+                        ),
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .horizontalScroll(horizontal)
+                ) {
+
+                    Row(modifier = Modifier.width(tableCellWidth).fillMaxHeight()) {
+
+                        networks.forEachIndexed { index, network ->
+
+                            val title = manager.networkTypeName(network)
+
+                            Column(
+                                modifier = Modifier
+                                    .width(NETWORK_DETAIL_CELL_WIDTH)
+                                    .fillMaxHeight()
+                                    .drawBehind {
+                                        drawLine(
+                                            dividerColor,
+                                            Offset(0f, 0f),
+                                            Offset(0f, size.height),
+                                            1.dp.toPx()
+                                        )
+                                        drawLine(
+                                            dividerColor,
+                                            Offset(0f, size.height),
+                                            Offset(size.width, size.height),
+                                            1.dp.toPx()
+                                        )
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+
+                                Text(
+                                    text = title,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+
+                                Text(
+                                    text = network.node ?: networkDetailDash(),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            rows.forEachIndexed { rowIndex, row ->
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(NETWORK_DETAIL_ROW_HEIGHT)
+                        .background(
+                            if (rowIndex % 2 == 0) Color.Transparent else alternateRowColor
+                        )
+                ) {
+
+                    Column(
+                        modifier = Modifier
+                            .width(NETWORK_DETAIL_PROPERTY_WIDTH)
+                            .fillMaxHeight()
+                            .drawBehind {
+                                drawLine(
+                                    dividerColor,
+                                    Offset(size.width, 0f),
+                                    Offset(size.width, size.height),
+                                    1.dp.toPx()
+                                )
+                                drawLine(
+                                    dividerColor,
+                                    Offset(0f, size.height),
+                                    Offset(size.width, size.height),
+                                    1.dp.toPx()
+                                )
+                            }
+                            .padding(horizontal = 10.dp),
+                        verticalArrangement = Arrangement.Center
+                    ) {
+
+                        Text(
+                            text = row.label,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .horizontalScroll(horizontal)
+                    ) {
+
+                        Row(modifier = Modifier.width(tableCellWidth).fillMaxHeight()) {
+
+                            networks.forEach { network ->
+
+                                Column(
+                                    modifier = Modifier
+                                        .width(NETWORK_DETAIL_CELL_WIDTH)
+                                        .fillMaxHeight()
+                                        .drawBehind {
+                                            drawLine(
+                                                dividerColor,
+                                                Offset(0f, 0f),
+                                                Offset(0f, size.height),
+                                                1.dp.toPx()
+                                            )
+                                            drawLine(
+                                                dividerColor,
+                                                Offset(0f, size.height),
+                                                Offset(size.width, size.height),
+                                                1.dp.toPx()
+                                            )
+                                        }
+                                        .padding(horizontal = 6.dp),
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+
+                                    Text(
+                                        text = row.value(network),
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = AppStrings.s(R.string.netdetail_note),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 10.dp, bottom = 6.dp)
+        )
+    }
+}
+
 

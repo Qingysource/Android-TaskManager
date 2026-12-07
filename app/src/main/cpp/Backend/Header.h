@@ -92,6 +92,13 @@
  *     以及 P 行恒带的 pid / start_ticks / uid。进程页不需要 43 列完整属性，
  *     这一类型避免把用不上的字段也读出来、发回来。
  *
+ * typeCode = 8  网络扩展快照（网络页 / 网络详细信息页按需用）
+ *     请求 `REQ <seq> 8 0x0`，无附加参数。应答为 D/F 行，每个接口一台
+ *     NETWORK 设备，带 ssid / link_type / freq_mhz / signal_percent /
+ *     wifi_function / link_speed_mbps / active。这些字段都要跑 iw 或
+ *     `cmd wifi status`，不放进 typeCode=5 的每帧轮询；只有打开网络页或
+ *     网络详细信息页时才取一次，由客户端短期缓存。
+ *
  * 未知 typeCode → status=UNSUPPORTED + I error=unsupported request type N。
  *
  * ============================================================
@@ -253,6 +260,15 @@
 
 #define TM_PROTO_VERSION 3
 
+/**
+ * 后端实现版本号：只表示 ELF 采集逻辑的迭代，不参与协议兼容判断。
+ *
+ * 启动第一行和 typeCode=2 的自检信息都会带它，用来确认真机跑的到底是哪一版
+ * ELF —— 改了 C 代码却仍看到旧行为时，先看这个数字，避免把"APK 没打进新 ELF"
+ * 误判成采集逻辑没改对。
+ */
+#define TM_BACKEND_VERSION 7
+
 #define TM_REQ_QUERY_PROCESS 1
 
 #define TM_REQ_QUERY_INFO 2
@@ -285,6 +301,16 @@
  * 请求：`REQ <seq> 7 0x7...`，第四段是固定掩码（客户端也会传，方便排错）。
  */
 #define TM_REQ_PROCESS_OVERVIEW 7
+
+/**
+ * 网络扩展快照：只给网络页 / 网络详细信息页按需取一次。
+ *
+ * 为什么单开一个 typeCode：SSID、802.11 代际、信号、无线协商速率都要跑
+ * `iw dev <if> link` / `iw dev <if> info` / `cmd wifi status`，每帧约 0.15 秒。
+ * 这些值变化慢，不该拖住 0.5 秒的性能轮询；放进 typeCode=5 会让每次设备快照
+ * 都付一遍子进程开销。请求 `REQ <seq> 8 0x0`，应答全是 D/F 行。
+ */
+#define TM_REQ_DEVICE_NETWORK_DETAIL 8
 
 /** 进程页固定掩码：名称 / 状态 / CPU / 内存 / 读字节 / 写字节 / 可执行路径。 */
 #define TM_PROCESS_OVERVIEW_MASK \
@@ -320,6 +346,14 @@
 #define TM_CTL_WAIT_CHAIN 9
 
 #define TM_CTL_MEM_DUMP 10
+
+/**
+ * 读 / 切换 SELinux 模式：arg = get / enforcing / permissive / disabled。
+ *
+ * 走 selinuxfs（/sys/fs/selinux/enforce、/sys/fs/selinux/disable）而不是
+ * setenforce 命令：Android 镜像不保证带该工具，后端 ELF 直接读写节点即可。
+ */
+#define TM_CTL_SELINUX_MODE 11
 
 #define TM_STATUS_OK 0
 
@@ -802,7 +836,7 @@ typedef struct {
     int count;
 } TmGpuSeen;
 
-#define TM_NET_SAMPLE_MAX 32
+#define TM_NET_SAMPLE_MAX 24
 
 #define TM_NET_IFACE_MAX 32
 
@@ -810,24 +844,31 @@ typedef struct {
 
 #define TM_NET_ROLE_ETHERNET "ETHERNET"
 
+#define TM_NET_ROLE_VPN "VPN"
+
 #define TM_NET_ROLE_CELLULAR "CELLULAR"
+
+#define TM_NET_ROLE_BLUETOOTH "BLUETOOTH"
 
 #define TM_NET_ROLE_OTHER "OTHER"
 
-/** 一次网卡采样：累计字节 + 时刻，速率靠相邻两轮差值。 */
+/** 一次网卡采样：累计字节 / 包 + 时刻，速率与间隔增量靠相邻两轮差值。 */
 typedef struct {
     char iface[TM_NET_IFACE_MAX];
     unsigned long long rx_bytes;
     unsigned long long tx_bytes;
+    unsigned long long rx_packets;
+    unsigned long long tx_packets;
     long long at_ms;
     bool valid;
 } TmNetSample;
 
 /**
- * 一次无线链路信息（iw dev <if> link 的输出）。
+ * 一次无线链路信息（iw dev <if> link / Android cmd wifi status 的输出）。
  *
  * 为什么要跑外部命令：SSID / 频段 / 协商速率这三项内核没有统一 sysfs 文件，
  * 只有 cfg80211 的 netlink 接口能给；iw 就是那个接口的命令行壳子。
+ * Android 很多镜像没有 iw，再用 `cmd wifi status` 的 WifiInfo 兜底。
  * 后台以 root / shell 跑，读得到就读，读不到（没 iw / 没权限 / 没连上）就一律留空，
  * 不拿"未知"这种假值糊页面。
  */
@@ -839,6 +880,9 @@ typedef struct {
     char if_type[24];
     bool has_signal;
     double signal_dbm;
+    /** 当前协商速率（Mbps）；`iw link` 的 tx/rx bitrate 才有，没连上时没有。 */
+    bool has_link_speed;
+    double link_speed_mbps;
 } TmNetLink;
 
 #define TM_DISK_SECTOR_BYTES 512LL
@@ -992,6 +1036,8 @@ typedef struct {
 
 #include "DeviceExtendedSnapshot.h"
 
+#include "NetworkDetailSnapshot.h"
+
 #include "ProcessSnapshot.h"
 #include "ProcessControl.h"
 
@@ -1008,6 +1054,7 @@ typedef struct {
 #include "NetworkDevice.h"
 
 #include "SystemDevice.h"
+#include "SelinuxControl.h"
 
 #include "Common.h"
 

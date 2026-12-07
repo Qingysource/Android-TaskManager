@@ -38,8 +38,8 @@ void trim_disk_text(char *text);
  * 把磁盘实例填进包：每台盘一块，字段与页面一一对应。
  *
  * 字段（键名与客户端 PerformanceSnapshot 的解析逐项一致）：
- *   name              型号串（读不到退回块名，不发空串）
- *   media             介质：HDD / SSD / UFS / eMMC
+ *   name              显示名：接口前缀 + 厂商 + 型号；型号缺失时不启用前缀，退回块名
+ *   media             介质：HDD / SSD / UFS / eMMC / SD card
  *   bus               总线：NVMe / SCSI / MMC / VIRTIO / USB
  *   capacity_bytes    容量（字节）
  *   formatted_bytes   已格式化容量（该盘上已挂载文件系统的容量之和）

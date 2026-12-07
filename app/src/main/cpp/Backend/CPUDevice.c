@@ -765,14 +765,14 @@ static int count_logical_cpus(void)
  * 只按 package + core_id 去重会把 8 核并成 4 核 —— 这正是旧实现的坑。
  * 内核直接给的"同核心 CPU 集合"才是我们要的那个关系。
  *
- * cluster_id 不是插槽：physical_package_id 表示处理器封装（SoC / 插槽），
- * 手机多簇共用一颗 SoC，package 通常都是 0。
+ * cluster_id 不是插槽；physical_package_id 在这类老高通内核里也可能被写成
+ * 簇编号（0/1），同样不能当插槽。Android 单 SoC：插槽数恒为 1。
  *
  * 列表会先展开成升序编号再组键（"0-3,5" 与 "0,1,2,3,5" 认作同一个核心），
  * 不靠字符串字面比较。统计口径是"存在的 CPU"（枚举 cpuN 目录），不看 online：
  * 任务管理器要的是这颗芯片有几个物理核心，热插拔下线不该让核心数变少。
  *
- * @param sockets_out 插槽数：读到 package 就按实际去重数，读不到按单 SoC = 1；一个核都没有给 -1
+ * @param sockets_out 插槽数：Android 单 SoC 恒为 1；一个核都没有给 -1
  * @param cores_out   物理核心数；拓扑不可靠或一个都没读到给 -1
  */
 static void count_sockets_and_cores(int *sockets_out, int *cores_out)
@@ -794,10 +794,6 @@ static void count_sockets_and_cores(int *sockets_out, int *cores_out)
 
     int core_key_count = 0;
 
-    int socket_ids[64];
-
-    int socket_id_count = 0;
-
     int cpu_seen = 0;
 
     // 只要有一台 cpuN 拿不到可靠拓扑，整台机器的核心数就不下结论
@@ -811,7 +807,7 @@ static void count_sockets_and_cores(int *sockets_out, int *cores_out)
 
         char path[TM_PATH_MAX];
 
-        // ---------------- 插槽：physical_package_id ----------------
+        // ---------------- 封装：只用于核心键的备用组合，不当插槽 ----------------
 
         double package = 0.0;
 
@@ -821,28 +817,7 @@ static void count_sockets_and_cores(int *sockets_out, int *cores_out)
                  "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
 
         if (read_first_number(path, &package)) {
-
             has_package = true;
-
-            int id = (int) package;
-
-            bool known = false;
-
-            for (int index = 0; index < socket_id_count; index++) {
-
-                if (socket_ids[index] == id) {
-                    known = true;
-                    break;
-                }
-            }
-
-            if (known) {
-                // 已经记过这个封装
-            } else if (socket_id_count < (int) (sizeof(socket_ids) / sizeof(socket_ids[0]))) {
-                socket_ids[socket_id_count++] = id;
-            } else {
-                topology_failed = true;
-            }
         }
 
         // ---------------- 核心：同核心 CPU 集合 ----------------
@@ -1054,8 +1029,8 @@ static void count_sockets_and_cores(int *sockets_out, int *cores_out)
         return;
     }
 
-    // 手机多簇共用一颗 SoC：内核给了 package 就按实际去重数，没给就按单封装
-    *sockets_out = (socket_id_count > 0) ? socket_id_count : 1;
+    // Android 一颗 SoC：physical_package_id 不能当插槽（老高通会按簇写成 0/1）
+    *sockets_out = 1;
 
     // 有任何一个核的拓扑不可靠，就不报一个"看起来合理"的总数
     if (!topology_failed && core_key_count > 0) {
@@ -1288,28 +1263,22 @@ static void probe_cpu_cache_from_sysfs(const char *cpu_dir, int out_kb[3],
 }
 
 /**
-  * 枚举处理器实例：一个 physical_package_id 算一颗芯片（插槽）。
-  *
-  * 为什么不是按 cpuN 枚举：sysfs 里的 cpuN 是逻辑处理器，几十个核会变成几十个设备，
-  * 而客户端要的是"这颗芯片的利用率 / 频率 / 拓扑 / 缓存"。同一颗芯片里的多个核
-  * 只记进 cpu_ids 成员列表，不拆成多个设备。
-  *
-  * @param cpu_ids_out 可选；第 i 个设备的成员逻辑核号列表，形如 0,1,2,3
-  * @return 设备条数；拓扑完全读不到时整台机器按一颗芯片处理
-  */
- /**
-  * 枚举 CPU 设备：一颗芯片一台，同芯片的逻辑核收进 logical_ids。
-  *
-  * 为什么按 physical_package_id 去重：Android 手机的 8 个核同属一颗芯片，
-  * 按核心拆会变成 8 台 CPU 设备，还会把整机利用率重复报 8 次。去重以后
-  * 一台设备就是用户理解的一颗处理器；双路设备才有第 2 台。
-  *
-  * 拓扑读不到时退化：整机当一颗芯片，位置用 cpu0 的目录。
-  *
-  * @param out      实例数组，由本函数填 id / device_id / package_id / path / logical_ids
-  * @param capacity 数组长度
-  * @return 实例条数（0 = 这台机器一个核都没有）
-  */
+ * 枚举 CPU 设备：一颗 SoC 一台，同芯片的逻辑核收进 logical_ids。
+ *
+ * 为什么不能按 physical_package_id 去重：Android 手机的 8 个核同属一颗芯片，
+ * 而且部分老高通内核（例如 trinket / SM6125）把两个 CPU 簇写成 package 0 和 1。
+ * 按它去重会得到「插槽 2」，还会把同一颗芯片拆成两台 CPU 设备。
+ *
+ * 为什么不是按 cpuN 枚举：sysfs 里的 cpuN 是逻辑处理器，几十个核会变成几十个设备，
+ * 而客户端要的是"这颗芯片的利用率 / 频率 / 拓扑 / 缓存"。同一颗芯片里的多个核
+ * 只记进 logical_ids 成员列表，不拆成多个设备。
+ *
+ * 拓扑读不到时退化：整机当一颗芯片，位置用 cpu0 的目录。
+ *
+ * @param out      实例数组，由本函数填 id / device_id / package_id / path / logical_ids
+ * @param capacity 数组长度
+ * @return 实例条数（0 = 这台机器一个核都没有）
+ */
 int enumerate_cpu_devices(TmCpuDevice *out, int capacity)
 {
     if (out == NULL || capacity <= 0) {
@@ -1320,82 +1289,38 @@ int enumerate_cpu_devices(TmCpuDevice *out, int capacity)
 
     int logical = count_logical_cpus();
 
-    int package_ids[TM_OUT_DEVICE_MAX];
-    int package_count = 0;
+    if (logical <= 0) {
+        return 0;
+    }
 
-    if (logical > 0) {
+    // Android 手机只有一颗 SoC。不能再按 physical_package_id 拆设备：
+    // 部分老高通内核（例如 trinket / SM6125）把两个 CPU 簇写成 package 0 和 1，
+    // 按它去重会得到「插槽 2」，还会把同一颗芯片拆成两台 CPU 设备。
+    // 所有逻辑核统一收进 cpu0 这一台，插槽数自然就是 1。
+    out[0].package_id = 0;
 
-        for (int cpu = 0; cpu < logical && cpu < TM_STAT_CPU_MAX; cpu++) {
+    for (int cpu = 0; cpu < logical && cpu < TM_STAT_CPU_MAX; cpu++) {
 
-            char path[TM_PATH_MAX];
-            double package = 0.0;
+        if (out[0].logical_count < TM_OUT_LOGICAL_MAX) {
+            out[0].logical_ids[out[0].logical_count++] = cpu;
+        }
 
-            snprintf(path, sizeof(path),
-                     "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu);
+        if (out[0].path[0] == '\0') {
 
-            if (!read_first_number(path, &package)) {
-                continue;
-            }
-
-            int package_id = (int) package;
-            int slot = -1;
-
-            for (int i = 0; i < package_count; i++) {
-
-                if (package_ids[i] == package_id) {
-                    slot = i;
-                    break;
-                }
-            }
-
-            if (slot < 0) {
-
-                if (package_count >= capacity) {
-                    break;
-                }
-
-                slot = package_count;
-
-                package_ids[slot] = package_id;
-                out[slot].package_id = package_id;
-
-                package_count++;
-            }
-
-            if (out[slot].logical_count < TM_OUT_LOGICAL_MAX) {
-                out[slot].logical_ids[out[slot].logical_count++] = cpu;
-            }
-
-            // 位置记这颗芯片第一个出现的 cpuN 目录
-            if (out[slot].path[0] == '\0') {
-
-                snprintf(out[slot].path, sizeof(out[slot].path),
-                         "/sys/devices/system/cpu/cpu%d", cpu);
-            }
+            snprintf(out[0].path, sizeof(out[0].path),
+                     "/sys/devices/system/cpu/cpu%d", cpu);
         }
     }
 
-    // 拓扑读不到：整机当一颗芯片，位置退到 cpu0
-    if (package_count == 0) {
+    out[0].device_id = 0;
 
-        package_count = 1;
+    snprintf(out[0].id, sizeof(out[0].id), "cpu0");
 
-        out[0].package_id = 0;
+    if (out[0].path[0] == '\0') {
+        snprintf(out[0].path, sizeof(out[0].path), "/sys/devices/system/cpu/cpu0");
     }
 
-    for (int i = 0; i < package_count; i++) {
-
-        out[i].device_id = i;
-
-        snprintf(out[i].id, sizeof(out[i].id), "cpu%d", i);
-
-        if (out[i].path[0] == '\0') {
-
-            snprintf(out[i].path, sizeof(out[i].path), "/sys/devices/system/cpu/cpu0");
-        }
-    }
-
-    return package_count;
+    return 1;
 }
 
 // ============================================================
@@ -1607,7 +1532,12 @@ static bool cpu_name_is_usable(const char *text)
         || text_equal_ignore_case(trimmed, "unknown")
         || text_equal_ignore_case(trimmed, "armv8")
         || text_equal_ignore_case(trimmed, "armv7")
-        || text_equal_ignore_case(trimmed, "0x0")) {
+        || text_equal_ignore_case(trimmed, "0x0")
+        || text_equal_ignore_case(trimmed, "Qualcomm")
+        || text_equal_ignore_case(trimmed, "Qualcomm Technologies")
+        || text_equal_ignore_case(trimmed, "Qualcomm Technologies, Inc")
+        || text_equal_ignore_case(trimmed, "Qualcomm Technologies, Inc.")
+        || text_equal_ignore_case(trimmed, "MediaTek")) {
 
         return false;
     }
@@ -1815,6 +1745,203 @@ static void normalize_soc_manufacturer(const char *manufacturer, char *out, size
 }
 
 /**
+ * 从内核给的 Hardware 串里挑出真正的 SoC 内部型号。
+ *
+ * 老高通设备的 /proc/cpuinfo 常见写法是：
+ *   Hardware : Qualcomm Technologies, Inc SM6125
+ * 型号并不是整串，而是最后那个 token。直接拿整串查名称库永远查不到，
+ * 界面就会把厂商全称原样摆出来。
+ *
+ * 只认两类 token：
+ *   1. 已知内部型号前缀 + 数字（SM / MSM / SDM / APQ / QCS、
+ *      MT、S5E、GS）；
+ *   2. 名称库里明确收录的平台代号（例如 TRINKET → Snapdragon 665）。
+ * 后一类是为了老内核只报代号、不报 SM/MSM 型号；不在库里的普通单词一律不当型号，
+ * 避免把 "Tensor" / "Snapdragon" 这类词吃掉。
+ *
+ * @return true = 找到了型号 token，out 里是型号原文
+ */
+static bool cpu_model_token_from_text(const char *text, char *out, size_t capacity)
+{
+    if (text == NULL || out == NULL || capacity == 0) {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    const char *cursor = text;
+
+    while (*cursor != '\0') {
+
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n'
+               || *cursor == ',' || *cursor == ';' || *cursor == '(' || *cursor == ')') {
+            cursor++;
+        }
+
+        if (*cursor == '\0') {
+            break;
+        }
+
+        const char *start = cursor;
+
+        while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t' && *cursor != '\r'
+               && *cursor != '\n' && *cursor != ',' && *cursor != ';'
+               && *cursor != '(' && *cursor != ')') {
+            cursor++;
+        }
+
+        const char *end = cursor;
+
+        // "Inc." 这种尾点不属于型号
+        while (end > start && (*(end - 1) == '.' || *(end - 1) == ':')) {
+            end--;
+        }
+
+        size_t length = (size_t) (end - start);
+
+        if (length < 4 || length >= capacity) {
+            continue;
+        }
+
+        char token_text[64];
+
+        if (length >= sizeof(token_text)) {
+            continue;
+        }
+
+        memcpy(token_text, start, length);
+
+        token_text[length] = '\0';
+
+        bool known_prefix = text_prefix_ignore_case(start, "SM", 2)
+                            || text_prefix_ignore_case(start, "MSM", 3)
+                            || text_prefix_ignore_case(start, "SDM", 3)
+                            || text_prefix_ignore_case(start, "APQ", 3)
+                            || text_prefix_ignore_case(start, "QCS", 3)
+                            || text_prefix_ignore_case(start, "MT", 2)
+                            || text_prefix_ignore_case(start, "S5E", 3)
+                            || text_prefix_ignore_case(start, "GS", 2);
+
+        bool has_digit = false;
+
+        for (size_t index = 0; known_prefix && index < length; index++) {
+
+            if (start[index] >= '0' && start[index] <= '9') {
+                has_digit = true;
+                break;
+            }
+        }
+
+        // 平台代号不一定带数字（例如 "Qualcomm Technologies, Inc TRINKET"）。
+        // 只接受名称库里真的收录了的代号，避免把 Technologies / Snapdragon 这类词当型号。
+        bool known_codename = false;
+
+        if (!known_prefix) {
+
+            char ignored[TM_OUT_VALUE_MAX];
+
+            known_codename = cpu_name_database_lookup(token_text, ignored, sizeof(ignored));
+        }
+
+        if ((!known_prefix || !has_digit) && !known_codename) {
+            continue;
+        }
+
+        memcpy(out, token_text, length);
+
+        out[length] = '\0';
+
+        return true;
+    }
+
+    return false;
+}
+
+/** 按内部型号前缀推厂商；只用于名称库没命中时的展示，不猜具体商品名。 */
+static const char *soc_vendor_for_model(const char *model)
+{
+    if (model == NULL) {
+        return "";
+    }
+
+    if (text_prefix_ignore_case(model, "SM", 2)
+        || text_prefix_ignore_case(model, "MSM", 3)
+        || text_prefix_ignore_case(model, "SDM", 3)
+        || text_prefix_ignore_case(model, "APQ", 3)
+        || text_prefix_ignore_case(model, "QCS", 3)) {
+        return "Qualcomm(R)";
+    }
+
+    if (text_prefix_ignore_case(model, "MT", 2)) {
+        return "MediaTek";
+    }
+
+    if (text_prefix_ignore_case(model, "S5E", 3)) {
+        return "Samsung";
+    }
+
+    if (text_prefix_ignore_case(model, "GS", 2)) {
+        return "Google";
+    }
+
+    return "";
+}
+
+/**
+ * 型号 → 展示名。
+ *
+ * 先按整串查名称库；查不到再抽出 token 查一次。老高通的
+ * "Qualcomm Technologies, Inc SM6125" 就是靠第二档换成
+ * "Qualcomm(R) Snapdragon(R) 665"。
+ *
+ * @return false = 既没查到商品名，也没抽出内部型号（调用方保留原串）
+ */
+static bool build_model_display_name(const char *model, const char *manufacturer,
+                                     char *out, size_t capacity)
+{
+    if (out == NULL || capacity == 0) {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    if (model == NULL || model[0] == '\0') {
+        return false;
+    }
+
+    if (cpu_name_database_lookup(model, out, capacity)) {
+        return true;
+    }
+
+    char token[64];
+
+    if (!cpu_model_token_from_text(model, token, sizeof(token))) {
+        return false;
+    }
+
+    if (cpu_name_database_lookup(token, out, capacity)) {
+        return true;
+    }
+
+    // 名称库没收录：只把厂商前缀和内部型号拼起来，不编商品名
+    char vendor[TM_OUT_VALUE_MAX];
+
+    normalize_soc_manufacturer(manufacturer, vendor, sizeof(vendor));
+
+    if (vendor[0] == '\0') {
+        snprintf(vendor, sizeof(vendor), "%s", soc_vendor_for_model(token));
+    }
+
+    if (vendor[0] != '\0') {
+        snprintf(out, capacity, "%s %s", vendor, token);
+    } else {
+        snprintf(out, capacity, "%s", token);
+    }
+
+    return true;
+}
+
+/**
  * 拼 SoC 的最终展示名。
  *
  * 顺序：
@@ -1832,7 +1959,7 @@ static bool build_soc_display_name(char *out, size_t capacity)
         return false;
     }
 
-    if (cpu_name_database_lookup(g_soc_model, out, capacity)) {
+    if (build_model_display_name(g_soc_model, g_soc_manufacturer, out, capacity)) {
         return true;
     }
 
@@ -1940,7 +2067,10 @@ static TmQueryValue probe_cpu_name_internal(void)
 
         char friendly[TM_OUT_VALUE_MAX];
 
-        if (cpu_name_database_lookup(kernel_name, friendly, sizeof(friendly))) {
+        // 老高通常报 "Qualcomm Technologies, Inc SM6125"：先按整串查，
+        // 查不到再抽内部型号查商品名，避免把厂商全称原样摆在标题上
+        if (build_model_display_name(kernel_name, g_soc_manufacturer, friendly,
+                                     sizeof(friendly))) {
 
             cached = query_value_text(TM_QUERY_OK, friendly);
 
@@ -2325,7 +2455,7 @@ int build_cpu_devices(TmOutDevice *out, int capacity,
     device_begin(&out[0], "cpu0", TM_DEV_TYPE_CPU);
 
     // 单实例：这一类只有这一台，序号恒 0
-    device_put(&out[0], "cpu_id", "0");
+    device_put_int(&out[0], "cpu_id", 0, TM_FIELD_STATUS_UNSUPPORTED);
 
     device_put_value(&out[0], "usage_percent",
                      query_value_float(usage->total_percent >= 0.0,

@@ -49,6 +49,7 @@ static bool handle_query_info(unsigned long long seq, int type)
     reply_package_header(seq, type, 0ULL, TM_STATUS_OK, 0);
 
     printf("I proto=%d\n", TM_PROTO_VERSION);
+    printf("I backendVersion=%d\n", TM_BACKEND_VERSION);
     printf("I fields=%d\n", k_field_count);
     printf("I fieldMask=0x%llx\n", TM_FIELD_ALL);
     printf("I encoding=percent\n");
@@ -61,7 +62,8 @@ static bool handle_query_info(unsigned long long seq, int type)
     // 扩展快照的能力自报同上：老客户端不认识这个键就忽略，
     // 新客户端据此决定"要不要让 CPU 扩展信息页去发 typeCode=6"。
     printf("I deviceSnapshotExt=%d\n", TM_REQ_DEVICE_EXTENDED_SNAPSHOT);
-    print_info_line("backend", "TaskManager Native Backend");
+    printf("I networkDetailSnapshot=%d\n", TM_REQ_DEVICE_NETWORK_DETAIL);
+    print_info_line("backend", "TaskManager Native Backend v7");
     printf("I pid=%d\n", (int) getpid());
     printf("I uid=%d\n", (int) getuid());
     printf("I euid=%d\n", (int) geteuid());
@@ -262,6 +264,7 @@ static bool handle_control(TmBackend *backend, unsigned long long seq, int type,
             printf("I pageSize=%ld\n", g_page_size);
             printf("I clockTicks=%ld\n", g_clock_ticks);
             printf("I proto=%d\n", TM_PROTO_VERSION);
+            printf("I backendVersion=%d\n", TM_BACKEND_VERSION);
 
             return true;
 
@@ -568,6 +571,83 @@ static bool handle_control(TmBackend *backend, unsigned long long seq, int type,
             return true;
         }
 
+        case TM_CTL_SELINUX_MODE: {
+
+            const char *requested_text = (argument == NULL || argument[0] == '\0')
+                ? "get"
+                : argument;
+
+            bool is_query = strcmp(requested_text, "get") == 0;
+
+            TmSelinuxMode requested = is_query
+                ? TM_SELINUX_UNKNOWN
+                : tm_selinux_mode_parse(requested_text);
+
+            if (!is_query && requested == TM_SELINUX_UNKNOWN) {
+
+                reply_package_header(seq, type, 0ULL, TM_STATUS_BAD_ARGUMENT, 2);
+                printf("I code=%d\n", code);
+                print_info_line("error",
+                                "selinux mode must be get/enforcing/permissive/disabled");
+
+                return true;
+            }
+
+            if (is_query) {
+
+                int read_errno = 0;
+                TmSelinuxMode current = tm_selinux_read_mode(&read_errno);
+
+                // 查询永远回 OK：读不到时 mode=unknown，由界面显示"未知"，
+                // 不把"当前身份读不了"伪装成一次失败操作。
+                reply_package_header(seq, type, 0ULL, TM_STATUS_OK, 4);
+                printf("I code=%d\n", code);
+                printf("I action=selinux\n");
+                print_info_line("selinux_mode", tm_selinux_mode_name(current));
+                print_info_line("requested", "get");
+
+                return true;
+            }
+
+            int set_errno = 0;
+            bool ok = tm_selinux_set_mode(requested, &set_errno);
+
+            int read_errno = 0;
+            TmSelinuxMode current = tm_selinux_read_mode(&read_errno);
+
+            if (!ok) {
+
+                reply_package_header(seq, type, 0ULL, TM_STATUS_INTERNAL, 7);
+                printf("I code=%d\n", code);
+                printf("I action=selinux\n");
+                print_info_line("requested", requested_text);
+                print_info_line("selinux_mode", tm_selinux_mode_name(current));
+                printf("I executed=0\n");
+                printf("I errno=%d\n", set_errno);
+
+                {
+                    char note_text[96];
+
+                    snprintf(note_text, sizeof(note_text),
+                             "selinux change to %s failed, errno %d",
+                             requested_text, set_errno);
+                    print_info_line("error", note_text);
+                }
+
+                return true;
+            }
+
+            reply_package_header(seq, type, 0ULL, TM_STATUS_OK, 6);
+            printf("I code=%d\n", code);
+            printf("I action=selinux\n");
+            print_info_line("requested", requested_text);
+            print_info_line("selinux_mode", tm_selinux_mode_name(current));
+            printf("I executed=1\n");
+            printf("I errno=0\n");
+
+            return true;
+        }
+
         default:
 
             reply_package_header(seq, type, 0ULL, TM_STATUS_UNSUPPORTED, 0);
@@ -661,6 +741,12 @@ static bool handle_request(TmBackend *backend, const char *line)
     // 它自己按集群 / 逐核采集，与设备快照（5）的采样基线互不干扰。
     if ((int) type == TM_REQ_DEVICE_EXTENDED_SNAPSHOT) {
         return handle_extended_snapshot(seq, (int) type);
+    }
+
+    // 网络扩展快照：与设备扩展快照同一套“不带参数、按需取”的通道。
+    // 只有网络详细信息页打开时客户端才会发，性能轮询不碰它。
+    if ((int) type == TM_REQ_DEVICE_NETWORK_DETAIL) {
+        return handle_network_detail_snapshot(seq, (int) type);
     }
 
     // 进程页轻量快照：复用进程查询，固定一套"页面要的列"掩码。
@@ -802,7 +888,8 @@ int main(int argc, char *argv[])
     };
 
     // 启动标识：ELF 被拉起后第一行一定是它（客户端只把它当日志，不参与协议解析）
-    printf("TaskManager Native Backend proto=%d\n", TM_PROTO_VERSION);
+    printf("TaskManager Native Backend version=%d proto=%d\n",
+           TM_BACKEND_VERSION, TM_PROTO_VERSION);
 
     // 就绪握手：这一行之后，客户端才允许发正式请求
     fputs("READY\n", stdout);

@@ -1,6 +1,8 @@
 package com.android.taskmanager.manager
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 
 import androidx.compose.runtime.getValue
@@ -14,6 +16,7 @@ import com.android.taskmanager.SettingsDefaults
 import com.android.taskmanager.data.CpuUsagePoint
 import com.android.taskmanager.data.DiskSnapshot
 import com.android.taskmanager.data.GpuSnapshot
+import com.android.taskmanager.data.NetworkDetailSnapshot
 import com.android.taskmanager.data.NetworkSnapshot
 import com.android.taskmanager.data.PerformanceSnapshot
 import com.android.taskmanager.data.diskRateText
@@ -25,6 +28,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.round
 
 /**
  * 性能页（PerformanceScreen）的页面管理器。
@@ -66,8 +70,18 @@ class PerformanceManager internal constructor(appContext: Context) {
     var snapshot by mutableStateOf(PerformanceSnapshot.EMPTY)
         private set
 
-    /** CPU 利用率历史点（大图与左列迷你图共用这一份）。 */
+    /** CPU 利用率历史点（全精度，后端给几位就存几位；不跟显示精度取整）。 */
     var cpuHistory by mutableStateOf<List<CpuUsagePoint>>(emptyList())
+        private set
+
+    /**
+     * CPU 历史点的“显示精度”副本：底层 [cpuHistory] 始终保留后端两位小数，
+     * 这里按设置页的 0/1/2 位精度派生一份给绘图用。
+     *
+     * 改精度时只用 [cpuHistory] 重新量化，不回写底层队列，所以来回切 0/1/2
+     * 都不会丢原来的小数；旧点也跟着当前精度一起重画。
+     */
+    var cpuDisplayHistory by mutableStateOf<List<CpuUsagePoint>>(emptyList())
         private set
 
     /** 内存使用量历史点，纵轴是占总量的百分比。 */
@@ -82,7 +96,7 @@ class PerformanceManager internal constructor(appContext: Context) {
     var windowCode by mutableStateOf(DEFAULT_WINDOW_SECONDS.toString())
         private set
 
-    /** 利用率显示位数（设置页「利用率精确度」）。只在进页面时取一次。 */
+    /** 利用率显示位数（设置页「利用率精确度」）。进页面时取一次；改档后用全精度队列重建显示副本。 */
     var usageDecimals by mutableStateOf(0)
         private set
 
@@ -193,6 +207,29 @@ class PerformanceManager internal constructor(appContext: Context) {
 
     @Volatile
     private var service: UIService? = null
+
+    /**
+     * 网络扩展快照缓存：node → 慢字段（SSID / 信号 / 链路代际 / 无线速率）。
+     *
+     * 只由网络页 / 网络详细信息页打开时刷新；基础设备快照到达后，
+     * [mergeDebugDevices] 会把这份缓存合进去，所以每帧不会再跑 iw，
+     * 页面上看到的慢字段也不会因为下一帧基础快照而消失。
+     */
+    private var networkDetails: Map<String, NetworkDetailSnapshot> = emptyMap()
+
+    /** 上一次网络扩展快照成功的时间（elapsedRealtime）；0 = 还没取过。 */
+    private var networkDetailAtMs = 0L
+
+    /** 一次只允许一个网络扩展请求在途，避免打开页面时连点几下打满通道。 */
+    private var networkDetailLoading = false
+
+    /** 网络扩展采集放在独立单线程：不占主线程，也不与性能轮询抢 UIService 的采集线程。 */
+    private val networkDetailExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "perf-network-detail").apply { isDaemon = true }
+    }
+
+    /** 采集结果回主线程写 Compose 状态（快照状态只在主线程改）。 */
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /**
      * 最近一帧**未经调试注入**的原始快照。
@@ -325,6 +362,44 @@ class PerformanceManager internal constructor(appContext: Context) {
         }
     }
 
+    /**
+     * 按需刷新网络扩展快照（typeCode=8）。
+     *
+     * 只有「网络详细信息」页在前台时调用；管理器自己做 3 秒节流，
+     * 页面即使每帧重组也不会连发请求。取到后写入缓存并重新合并当前快照，
+     * 关闭页面后不再发请求，已显示的最后一帧继续留在缓存里。
+     */
+    fun refreshNetworkDetails() {
+
+        val current = service ?: return
+
+        if (networkDetailLoading) return
+
+        val now = SystemClock.elapsedRealtime()
+
+        if (networkDetailAtMs > 0L && now - networkDetailAtMs < NETWORK_DETAIL_CACHE_MS) return
+
+        networkDetailLoading = true
+
+        networkDetailExecutor.execute {
+            val details = try {
+                current.linuxNetworkDetailSnapshot()
+            } catch (error: Exception) {
+                null
+            }
+
+            mainHandler.post {
+                networkDetailLoading = false
+
+                if (details != null) {
+                    networkDetails = details
+                    networkDetailAtMs = SystemClock.elapsedRealtime()
+                    publishMergedSnapshot()
+                }
+            }
+        }
+    }
+
     /** 立刻采一帧（转发 UIService 的统一采集入口，页面不直接碰 Linux 服务）。 */
     fun refreshNow(): Boolean = service?.refreshPerformanceNow() ?: false
 
@@ -400,14 +475,18 @@ class PerformanceManager internal constructor(appContext: Context) {
      * 类型名回答"这是什么设备"，适配器名回答"具体是哪一块"。
      *
      * 无线局域网按地区取舍（中国 WLAN、其它 Wi-Fi，见 [networkDisplayName]）；
-     * 手机网络与以太网没有地区差异，走 AppStrings 资源（中英文同名、不随 WLAN/Wi-Fi 的地区口径变化）。
-     * 所以 USB 网卡、扩展坞网口、底层分不出型号的接口会共用「以太网」这个名字；
-     * 其中 tun0…tunN 的隧道接口单独标成「以太网（VPN）」（见 [NetworkSnapshot.isVpnTunnel]），
-     * 其余以太网设备仍是「以太网」。
+     * 手机网络、蓝牙 PAN 与以太网没有地区差异，走 AppStrings 资源（中英文同名、不随
+     * WLAN/Wi-Fi 的地区口径变化）。
+     * 所以 USB 网卡、扩展坞网口、br* 网桥会共用「以太网」这个名字；
+     * 蓝牙 PAN 是独立类型，名字固定「蓝牙 PAN」；
+     * tun0…tunN 的隧道接口在**页头标题和连接类型**里单独标成「以太网（VPN）」，
+     * 但列表短名仍写「以太网」，见 [networkShortTypeName]。
      */
     fun networkTypeName(network: NetworkSnapshot?): String = when {
 
         network?.isCellular() == true -> AppStrings.s(R.string.perf_type_cellular)
+
+        network?.isBluetooth() == true -> AppStrings.s(R.string.perf_type_bluetooth_pan)
 
         network?.isVpnTunnel() == true -> AppStrings.s(R.string.perf_ethernet_vpn)
 
@@ -436,19 +515,26 @@ class PerformanceManager internal constructor(appContext: Context) {
         numberedNetworkTitle(networks, index) { networkTypeName(networks.getOrNull(it)) }
 
     /**
-     * 侧栏 / 底部硬件条这类**列表里**的名字：与 [networkTitle] 同一套编号，
-     * 但 tun 隧道**不写 (VPN)**，与普通以太网共用「以太网」。
+     * 侧栏 / 底部硬件条这类**列表里**的名字：与 [networkTitle] 同一套编号。
      *
-     * 用户口径：列表只是"挑哪一页"，一行里塞「以太网（VPN）」又长又被窄格子截断；
-     * VPN 这层信息只在进入页面后由左上角标题（[networkTitle]）给出。
+     * 用户口径：列表只是"挑哪一页"，一行里塞「以太网（VPN）」又长又被窄格子截断，
+     * 所以 tun 隧道在列表里**不写 (VPN)**，与普通以太网共用「以太网」；
+     * VPN 这层信息只在进入页面后由左上角标题（[networkTitle]）和连接类型给出。
      */
     fun networkShortTitle(networks: List<NetworkSnapshot>, index: Int): String =
         numberedNetworkTitle(networks, index) { networkShortTypeName(networks.getOrNull(it)) }
 
-    /** 列表里的网卡类型名：VPN 与普通以太网都写「以太网」。 */
+    /**
+     * 列表里的网卡类型名：tun 隧道也写「以太网」，VPN 只在页面标题里区分；
+     * 蓝牙 PAN 是独立类型，列表里仍写「蓝牙 PAN」。
+     */
     fun networkShortTypeName(network: NetworkSnapshot?): String = when {
 
         network?.isCellular() == true -> AppStrings.s(R.string.perf_type_cellular)
+
+        network?.isBluetooth() == true -> AppStrings.s(R.string.perf_type_bluetooth_pan)
+
+        network?.isVpnTunnel() == true -> AppStrings.s(R.string.perf_type_ethernet)
 
         network?.isWired() == true -> AppStrings.s(R.string.perf_type_ethernet)
 
@@ -666,6 +752,10 @@ class PerformanceManager internal constructor(appContext: Context) {
      */
     private fun mergeDebugDevices(snapshot: PerformanceSnapshot): PerformanceSnapshot {
 
+        // 先把按需缓存的网络慢字段合进基础帧：注册过滤要看 active，页面也要看
+        // SSID / 信号；这一步不读硬件，只做内存替换，所以每帧执行也不增加采集成本。
+        val detailed = applyNetworkDetails(snapshot)
+
         val extraDisks = if (debugDiskCount > 0) {
             List(debugDiskCount) { index -> emptyDebugDisk(index) }
         } else {
@@ -692,7 +782,7 @@ class PerformanceManager internal constructor(appContext: Context) {
         // 调试注入的空网卡始终拼在后面、不过这道筛（它们天生没有任何字段，
         // 目的就是把"有一块设备但读不到细节"摆出来）。
         // Wi‑Fi Aware / NAN 在本产品里没有展示价值，连调试“显示所有”也不放出来。
-        val candidateNetworks = snapshot.networks.filterNot { it.isWifiAware() }
+        val candidateNetworks = detailed.networks.filterNot { it.isWifiAware() }
 
         val registeredNetworks = if (debugShowAllNetworks) {
             candidateNetworks
@@ -704,59 +794,110 @@ class PerformanceManager internal constructor(appContext: Context) {
         val networks = registeredNetworks
             .sortedWith(compareBy { networkOrderRank(it) }) + extraNetworks
 
-        return snapshot.copy(
-            disks = snapshot.disks + extraDisks,
+        // 网络详细信息页保留底层报上来的全部适配器：WLAN Direct、VPN、br* 网桥
+        // 都要能在明细表里核对。内核默认虚拟壳已在底层登记前排除，不会再到这里。
+        return detailed.copy(
+            disks = detailed.disks + extraDisks,
             networks = networks,
-            gpus = snapshot.gpus + extraGpus
+            allNetworks = detailed.allNetworks,
+            gpus = detailed.gpus + extraGpus
+        )
+    }
+
+    /**
+     * 把网络扩展快照的慢字段填回基础网卡记录。
+     *
+     * 基础快照（typeCode=5）只保证实时字段；SSID / link_type / 信号 /
+     * 无线协商速率来自按需快照（typeCode=8）。detail 覆盖同名字段，
+     * 因为它在打开页面那一刻更权威；active 缺失时才保留基础快照的便宜判定。
+     */
+    private fun applyNetworkDetails(snapshot: PerformanceSnapshot): PerformanceSnapshot {
+
+        if (networkDetails.isEmpty()) return snapshot
+
+        fun merge(list: List<NetworkSnapshot>): List<NetworkSnapshot> = list.map { network ->
+
+            val key = network.node ?: network.id
+
+            val detail = networkDetails[key] ?: return@map network
+
+            network.copy(
+                wifiFunction = detail.wifiFunction ?: network.wifiFunction,
+                ssid = detail.ssid ?: network.ssid,
+                linkType = detail.linkType ?: network.linkType,
+                freqMhz = detail.freqMhz ?: network.freqMhz,
+                signalPercent = detail.signalPercent ?: network.signalPercent,
+                linkSpeedMbps = detail.linkSpeedMbps ?: network.linkSpeedMbps,
+                active = detail.active ?: network.active,
+                statuses = network.statuses + detail.statuses
+            )
+        }
+
+        return snapshot.copy(
+            networks = merge(snapshot.networks),
+            allNetworks = merge(snapshot.allNetworks)
         )
     }
 
     /**
      * 一块网卡要不要注册成性能页设备。
      *
-     * - 无线局域网：**必须连上网（有 SSID）才注册**。理由有两层：
-     *   一是一堆名义上是无线、实际不干活的接口（p2p0 = Wi-Fi Direct、wifi-aware、
-     *   各种虚拟 wlan 分支）也带着 wireless 标记，单看标记分不出来；
-     *   二是真正的 wlan0 没连网时既没有 SSID 也没有流量，摆在左栏只是一行 0 Kbps 的空壳。
-     *   SSID 由底层 read_iw_link 给出（没连上就不发这一格），所以"SSID 有没有值"
-     *   就是"这块无线是不是真连着"的事实判据，不是猜的。
-     *   想放宽成"SSID 或 连接类型 任一有值"，只改这一行的条件即可。
-     * - 手机移动网络：只收**有地址**的那一条。手机上 rmnet_data0..7 / ccmni0 这类
-     *   接口一大串，绝大多数是空壳（没 IP、没流量），全注册会把左栏占满；
-     *   真正在通信的那条一定有 IPv4 或 IPv6；
-     * - 以太网这一族（ETHERNET + OTHER，后者含 USB 网卡、扩展坞网口、tun/vpn 等）：
-     *   同样只收**有地址**的。网线拔了、VPN 断了、扩展坞收掉，地址跟着撤掉，
-     *   下一帧就自动从左栏消失；插上再回来。没地址的一律不注册，
-     *   免得左栏出现一排"以太网 0 Kbps"空壳；
-     * - 其它（这一版已经全部归到上面三类里，else 只是兜底）：不注册。
+     * - 无线局域网（含 WLAN Direct）：必须真的在工作（active）才注册，
+     *   避免把一堆只带 wireless 标记、实际没流量的空壳摆进左栏；
+     * - 手机移动网络：只收有地址的那一条，rmnet_data0..7 里大多数是空壳；
+     * - 蓝牙 PAN：接口存在且不是明确 down 就注册；它可能只有 fe80::、
+     *   没有 IPv4，不能按“有地址”一刀切；
+     * - 以太网：有地址就注册，物理口、USB 网络、br* 网桥都按底层 role 显示成「以太网」；
+     * - VPN（tun0…）：有地址就注册，页面类型名显示「以太网（VPN）」，列表短名仍是「以太网」。
+     * - WLAN Direct（P2P / 热点共享）：工作时注册，类型名显示「WLAN Direct」。
      */
     private fun isRegisteredNetwork(network: NetworkSnapshot): Boolean = when {
 
         // Aware 在 merge 前已被剔除；这里保留判断作为兜底
         network.isWifiAware() -> false
 
-        // P2P / 热点共享：必须真的建立 / 开启才注册；未连上的 p2p0、没开的热点整条隐藏
-        network.isWlanDirect() -> network.isWifiActiveNow() && !network.ssid.isNullOrBlank()
+        // WLAN Direct / 热点共享：恢复注册，按"正在工作"判断，不再一律隐藏
+        network.isWlanDirect() -> network.isWifiActiveNow()
 
-        // 普通 WLAN：连上（底层 active=1 且有 SSID）才注册。
-        // 无权限时无法判断是否连接，整条不显示，不做任何“无权限也保留”的豁免。
-        network.isWirelessLan() -> network.isWifiActiveNow() && !network.ssid.isNullOrBlank()
+        // 普通 WLAN：active 才注册。SSID 在按需快照里，不能作为每帧过滤依据。
+        network.isWirelessLan() -> network.isWifiActiveNow()
 
         network.isCellular() -> network.hasAddress()
 
-        network.isWired() -> network.hasAddress()
+        // 蓝牙 PAN：接口存在且不是明确 down 就注册。bt-pan 在蓝牙共享网络
+        // 打开时通常是 UP/LOWER_UP 但 operstate=unknown，并且只有 fe80::，
+        // 没有 IPv4；只按 hasAddress() 会把整块蓝牙 PAN 误藏掉。
+        network.isBluetooth() -> network.operState != "down"
+
+        // VPN 隧道（tun0…）单独注册，类型名走「VPN」
+        network.isVpnTunnel() -> network.hasAddress()
+
+        // 以太网：有地址就注册，物理口 / USB 网络 / br* 网桥都保留
+        network.isEthernet() -> network.hasAddress()
 
         else -> false
     }
 
-    /** 列表排序：WLAN Direct 在最前，普通 WLAN 次之，手机网络 / 以太网等保持原序。 */
+    /**
+     * 列表排序：WLAN Direct → WLAN → 蓝牙 PAN → 手机网络 → 以太网（含 VPN 隧道）。
+     *
+     * 同一显示类型的设备必须连续排在一起，否则「以太网 / 手机网络 / 以太网 1」
+     * 会让同名的两块以太网被手机网络隔开，编号也看着莫名其妙。
+     */
     private fun networkOrderRank(network: NetworkSnapshot): Int = when {
 
         network.isWlanDirect() -> 0
 
         network.isWirelessLan() -> 1
 
-        else -> 2
+        network.isBluetooth() -> 2
+
+        network.isCellular() -> 3
+
+        // VPN 隧道在列表里也显示成「以太网」，必须和网桥 / USB 网卡同组
+        network.isWired() || network.isVpnTunnel() -> 4
+
+        else -> 5
     }
 
     /** 空磁盘：只有 id，其它字段留空 / 置 0（"读不到"与"确实是 0"分开表达）。 */
@@ -879,6 +1020,34 @@ class PerformanceManager internal constructor(appContext: Context) {
         }
 
         cpuHistory = cpuPoints.toList()
+
+        rebuildCpuDisplayHistory()
+    }
+
+    /**
+     * 从全精度队列重新生成绘图副本。只在“新点入队”和“精度档位变化”时调用，
+     * 不在每帧重复读设置。
+     */
+    private fun rebuildCpuDisplayHistory() {
+
+        cpuDisplayHistory = cpuPoints.map { it.atUsagePrecision(usageDecimals) }
+    }
+
+    /** 按 0/1/2 位精度量化一个 CPU 点；2 位保持原值，不做多余换算。 */
+    private fun CpuUsagePoint.atUsagePrecision(decimals: Int): CpuUsagePoint {
+
+        if (decimals >= 2) return this
+
+        val factor = if (decimals <= 0) 1f else 10f
+
+        fun Float.quantize(): Float = round(this * factor) / factor
+
+        return copy(
+            percent = percent.quantize(),
+            kernelPercent = kernelPercent?.quantize(),
+            corePercents = corePercents.map { it.quantize() },
+            coreKernels = coreKernels.map { it.quantize() }
+        )
     }
 
     /**
@@ -1496,6 +1665,7 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         if (decimals != usageDecimals) {
             usageDecimals = decimals
+            rebuildCpuDisplayHistory()
         }
     }
 
@@ -1527,6 +1697,9 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         /** 当前选中硬件里"网卡"这一项的取值。 */
         const val KIND_NETWORK = "NETWORK"
+
+        /** 网络扩展快照缓存时间：页面打开时 3 秒内复用，避免每帧都发。 */
+        const val NETWORK_DETAIL_CACHE_MS = 3_000L
 
         /** 当前选中硬件里"显卡"这一项的取值（多实例，序号要参与选中比较）。 */
         const val KIND_GPU = "GPU"

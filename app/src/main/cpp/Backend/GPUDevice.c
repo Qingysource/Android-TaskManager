@@ -1130,7 +1130,7 @@ static bool gpu_thermal_zone_check(const char *zone, long long *celsius)
 
     long long milli = 0;
 
-    if (!gpu_read_first_int(path, &milli)) {
+    if (!gpu_read_first_int(path, &milli) || milli <= 0) {
         return false;
     }
 
@@ -1242,7 +1242,7 @@ static bool gpu_read_temperature(const char *device_path, long long *celsius)
 
         long long milli = 0;
 
-        if (gpu_read_first_int(path, &milli)) {
+        if (gpu_read_first_int(path, &milli) && milli > 0) {
 
             *celsius = milli / 1000;
 
@@ -1708,6 +1708,10 @@ static GpuField gpu_field_usage(const TmDeviceRef *device)
  * 单位在不同内核版本上不一样（有的直接摄氏度，有的毫摄氏度），按量级猜：
  * ≥200 当毫摄氏度。这是**猜测**，不是读到的元数据；猜错最多差一千倍，
  * 但 200 度以上的手机 GPU 不存在，所以这条界线足够安全。
+ *
+ * 0 不是合法 GPU 温度：部分内核（例如 trinket 的 kgsl-3d0）把 0 当成
+ * "没接温度传感器"的占位值。这里必须把它当成读不到，让调用方继续走
+ * thermal zone 兜底；否则整页会显示一个不可能的 0 °C。
  */
 static GpuField gpu_qualcomm_temperature(const char *base)
 {
@@ -1721,7 +1725,9 @@ static GpuField gpu_qualcomm_temperature(const char *base)
 
         long long celsius = (raw >= 200) ? (raw / 1000) : raw;
 
-        return gpu_field_value(celsius);
+        if (celsius > 0 && celsius < 200) {
+            return gpu_field_value(celsius);
+        }
     }
 
     // temp 节点在、值读不出来：权限问题（"-"）；节点不在：这版内核没导出温度
@@ -2183,6 +2189,9 @@ int build_gpu_devices(TmOutDevice *out, int capacity,
     for (int i = 0; i < limit; i++) {
 
         device_begin(&out[i], devices[i].id, TM_DEV_TYPE_GPU);
+
+        // 与 D 行 id 的 gpuN 后缀一致；同类多实例时上层可直接拿序号
+        device_put_int(&out[i], "gpu_id", i, TM_FIELD_STATUS_UNSUPPORTED);
 
         device_put(&out[i], "name", devices[i].name);
 

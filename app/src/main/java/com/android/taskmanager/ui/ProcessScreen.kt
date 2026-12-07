@@ -32,6 +32,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -60,17 +65,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Eco
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,6 +84,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -92,6 +99,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -114,6 +122,7 @@ import com.android.taskmanager.manager.PageDataKey
 import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.service.ProcessViewStore
 import com.android.taskmanager.service.UIService
+import com.android.taskmanager.tableHeatColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1124,17 +1133,11 @@ fun ProcessScreen(
             val switchPackage = resolveProcessPackage(context, process)
             val executablePath = resolveProcessExecutable(process)
             val packagePath = resolveProcessApk(context, process)
-            val isShell = isAppProcessExecutable(executablePath)
 
-            // 与详细信息页同一口径：
-            // - 原生进程（Linux / vendor / system daemon）打开自己报出的 exe，Linux 也能点；
-            // - app_process / 转译壳打开所属应用的 APK，不拿 /system/bin 的壳顶替；
-            // - 壳但定不出包时置灰，宁可不开，也不把壳文件当成应用文件。
-            val locationEnabled = if (isShell) {
-                packagePath != null
-            } else {
-                executablePath.isNotBlank() || packagePath != null
-            }
+            // 与用户页 / 详细信息页一致：菜单只保留一个「打开文件位置」入口，
+            // 点进去以后再问要开 Linux 进程自己的文件，还是所属应用的 APK。
+            // 不再按进程类型直接替用户选：壳进程和原生进程都先弹二选一。
+            val locationEnabled = executablePath.isNotBlank() || packagePath != null
 
             ProcessActionMenuDialog(
                 switchEnabled = switchPackage != null,
@@ -1186,11 +1189,8 @@ fun ProcessScreen(
                 },
                 onOpenLocation = {
                     processMenuTarget = null
-                    when {
-                        isShell -> locationTarget = target
-                        executablePath.isNotBlank() -> openFilePath(context, executablePath)
-                        else -> packagePath?.let { openFilePath(context, it) }
-                    }
+                    // 永远先记录目标，由下面的二选一弹窗决定开哪个路径。
+                    locationTarget = target
                 },
                 onSearch = {
                     processMenuTarget = null
@@ -1204,17 +1204,20 @@ fun ProcessScreen(
         }
 
         // 壳进程“打开位置”二选一：壳文件本身 / 所属应用的 APK。
-        // 与详细信息页相同：第二项定不出 APK 时置灰但仍摆出来，不偷偷换成壳路径。
+        // 与详细信息页 / 用户页相同：第二项定不出 APK 时置灰但仍摆出来，
+        // 第一项定不出 exe 时同样置灰；不偷偷拿另一个路径顶替。
         locationTarget?.let { target ->
 
+            val executablePath = resolveProcessExecutable(target.process)
             val packagePath = resolveProcessApk(context, target.process)
 
             ProcessLocationDialog(
+                fileEnabled = executablePath.isNotBlank(),
                 packageEnabled = packagePath != null,
                 onDismiss = { locationTarget = null },
                 onOpenFile = {
                     locationTarget = null
-                    openFilePath(context, resolveProcessExecutable(target.process))
+                    openFilePath(context, executablePath)
                 },
                 onOpenPackage = {
                     locationTarget = null
@@ -1223,7 +1226,7 @@ fun ProcessScreen(
             )
         }
 
-        // 长按表头：列选择。没有标题；每个勾选立即生效并写盘。
+        // 长按表头：列选择。没有标题；点选一项立即生效、写盘并收起。和用户页 / 应用历史页一致。
         if (columnMenuVisible) {
 
             ProcessColumnMenuDialog(
@@ -1239,6 +1242,7 @@ fun ProcessScreen(
 
                     visibleColumns = next
                     saveProcessView(context, next, resourceModes)
+                    columnMenuVisible = false
                 },
                 onResourceValues = {
                     columnMenuVisible = false
@@ -1286,7 +1290,7 @@ fun ProcessScreen(
         // 内存转储成功：与详细信息页同一套结果文案。
         dumpResult?.let { result ->
 
-            AlertDialog(
+            AppAlertDialog(
                 onDismissRequest = { dumpResult = null },
                 title = { Text(AppStrings.s(R.string.details_dump_title)) },
                 text = {
@@ -1630,14 +1634,30 @@ private fun ProcessGroupRow(
     // 多进程包在 Windows 任务管理器里也是留空，这里统一画 `—`。
     val single = group.processes.singleOrNull()
 
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "processGroupArrow"
+    )
+
+    val rowBackground by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        } else {
+            Color.Transparent
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "processGroupSelection"
+    )
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(40.dp)
-            .background(
-                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                else Color.Transparent
-            )
+            .background(rowBackground)
             .combinedClickable(onClick = onSelect, onLongClick = onLongPress)
             .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1668,10 +1688,11 @@ private fun ProcessGroupRow(
                         ) {
                             if (group.isExpandable) {
                                 Icon(
-                                    imageVector = if (expanded) Icons.Default.KeyboardArrowDown
-                                    else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .rotate(arrowRotation),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -1742,7 +1763,7 @@ private fun ProcessGroupRow(
                 ProcessColumn.CPU -> ValueCell(
                     text = formatCpu(group.totalCpuPercent),
                     weight = weight,
-                    heat = heatColor(group.totalCpuPercent?.div(100f), HEAT_BLUE)
+                    heat = heatColor(group.totalCpuPercent?.div(100f))
                 )
 
                 ProcessColumn.MEMORY -> ValueCell(
@@ -1752,7 +1773,7 @@ private fun ProcessGroupRow(
                         formatMemory(group.totalMemoryBytes)
                     },
                     weight = weight,
-                    heat = heatColor(group.totalMemoryPercent?.div(100f), HEAT_BLUE)
+                    heat = heatColor(group.totalMemoryPercent?.div(100f))
                 )
 
                 ProcessColumn.DISK -> ValueCell(
@@ -1762,7 +1783,7 @@ private fun ProcessGroupRow(
                         formatRate(group.totalDiskBytesPerSecond)
                     },
                     weight = weight,
-                    heat = heatColor(group.totalDiskPercent?.div(100f), HEAT_BLUE)
+                    heat = heatColor(group.totalDiskPercent?.div(100f))
                 )
 
                 ProcessColumn.NETWORK -> ValueCell(
@@ -1772,7 +1793,7 @@ private fun ProcessGroupRow(
                         formatNetwork(group.totalNetworkBytesPerSecond)
                     },
                     weight = weight,
-                    heat = heatColor(group.totalNetworkPercent?.div(100f), HEAT_BLUE)
+                    heat = heatColor(group.totalNetworkPercent?.div(100f))
                 )
 
                 ProcessColumn.GPU -> ProcessTextCell(
@@ -1815,14 +1836,21 @@ private fun ProcessChildRow(
     onLongPress: () -> Unit
 ) {
 
+    val rowBackground by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+        } else {
+            Color.Transparent
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "processChildSelection"
+    )
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(34.dp)
-            .background(
-                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                else Color.Transparent
-            )
+            .background(rowBackground)
             .combinedClickable(onClick = onSelect, onLongClick = onLongPress)
             .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1916,7 +1944,7 @@ private fun ProcessChildRow(
                 ProcessColumn.CPU -> ValueCell(
                     text = formatCpu(process.cpuPercent),
                     weight = weight,
-                    heat = heatColor(process.cpuPercent?.div(100f), HEAT_BLUE),
+                    heat = heatColor(process.cpuPercent?.div(100f)),
                     muted = true
                 )
 
@@ -1927,7 +1955,7 @@ private fun ProcessChildRow(
                         formatMemory(process.memoryBytes)
                     },
                     weight = weight,
-                    heat = heatColor(process.memoryPercent?.div(100f), HEAT_BLUE),
+                    heat = heatColor(process.memoryPercent?.div(100f)),
                     muted = true
                 )
 
@@ -1938,7 +1966,7 @@ private fun ProcessChildRow(
                         formatRate(process.diskBytesPerSecond)
                     },
                     weight = weight,
-                    heat = heatColor(process.diskPercent?.div(100f), HEAT_BLUE),
+                    heat = heatColor(process.diskPercent?.div(100f)),
                     muted = true
                 )
 
@@ -2114,48 +2142,53 @@ private fun ProcessPackageMenuDialog(
 }
 
 /**
- * 壳进程的「打开位置」二选一：打开壳文件本身，还是打开所属应用的 APK。
+ * 「打开文件位置」二选一：Linux 进程自己的文件，还是所属应用的 Android 包。
  *
- * 只给两项，不带路径括号；APK 定不出来（没有包 / 包不可见）时第二项置灰，
- * 但仍然摆出来，让用户知道这里本来还有这个选择。
+ * 视觉和用户页 / 详细信息页保持一致：标题 + 两枚竖排整宽按钮 + 右下角「取消」。
+ * 定不出对应路径时只置灰那一项，另一项仍然可选；不再按进程类型直接替用户打开。
  */
 @Composable
 private fun ProcessLocationDialog(
+    fileEnabled: Boolean,
     packageEnabled: Boolean,
     onDismiss: () -> Unit,
     onOpenFile: () -> Unit,
     onOpenPackage: () -> Unit
 ) {
 
-    ProcessMenuSurface(onDismiss = onDismiss) {
+    AppAlertDialog(
+        onDismissRequest = onDismiss,
 
-        Text(
-            text = AppStrings.s(R.string.details_location_choice_title),
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface
-        )
+        title = { Text(AppStrings.s(R.string.details_location_choice_title)) },
 
-        ProcessMenuDivider()
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onOpenFile,
+                    enabled = fileEnabled,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(AppStrings.s(R.string.details_location_choice_file))
+                }
 
-        ProcessMenuItem(
-            label = AppStrings.s(R.string.details_location_choice_file),
-            onClick = onOpenFile
-        )
+                OutlinedButton(
+                    onClick = onOpenPackage,
+                    enabled = packageEnabled,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(AppStrings.s(R.string.details_location_choice_package))
+                }
+            }
+        },
 
-        ProcessMenuItem(
-            label = AppStrings.s(R.string.details_location_choice_package),
-            enabled = packageEnabled,
-            onClick = onOpenPackage
-        )
-
-        ProcessMenuDivider()
-
-        ProcessMenuItem(
-            label = AppStrings.s(R.string.common_cancel),
-            onClick = onDismiss
-        )
-    }
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(AppStrings.s(R.string.common_cancel))
+            }
+        }
+    )
 }
 
 /**
@@ -2339,7 +2372,7 @@ private fun ProcessMenuDivider() {
  * 长按表头的列选择。
  *
  * 参考用户页：不写「选择列」标题，直接列菜单；名称是固定列，不出现在这里。
- * 勾选立即生效并写盘，用户一次可以改多项，点对话框外面收起。
+ * 与用户页 / 应用历史页一致：点选一项立即生效、写盘并收起，避免菜单一直挂着挡住表格。
  */
 @Composable
 private fun ProcessColumnMenuDialog(
@@ -2349,7 +2382,7 @@ private fun ProcessColumnMenuDialog(
     onResourceValues: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -2472,15 +2505,17 @@ private fun ProcessPropertiesDialog(
 
     val unknown = AppStrings.s(R.string.process_value_unknown)
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(AppStrings.s(R.string.users_proc_properties_title)) },
         text = {
-            Column(
-                Modifier
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+            // 整段包在 SelectionContainer 里：长按任意一项即可选中并复制。
+            SelectionContainer {
+                Column(
+                    Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
 
                 ProcessPropertyLine(AppStrings.s(R.string.dcol_name), process.name)
 
@@ -2522,6 +2557,7 @@ private fun ProcessPropertiesDialog(
                     AppStrings.s(R.string.process_oom_score),
                     process.oomScoreAdj?.toString() ?: unknown
                 )
+                }
             }
         },
         confirmButton = {
@@ -2911,19 +2947,14 @@ private fun ProcessOverflowMenu() {
 // ============================================================
 
 /**
- * 统计列共用的资源色：所有指标统一用同一种蓝，从最浅到最深表示占用由低到高。
+ * 统计列共用的资源色。
+ *
+ * 具体取色交给 [tableHeatColor]：默认跟随设置页主题；
+ * 打开「表格强调颜色」后，退回旧版进程页那支固定醒目蓝。
  * 0 也保留最浅一档，这样「有值」和「没值（—）」一眼能分开。
  */
-private val HEAT_BLUE = Color(0xFF1E88E5)
-
-private fun heatColor(fraction: Float?, color: Color): Color {
-
-    if (fraction == null) return Color.Transparent
-
-    val f = fraction.coerceIn(0f, 1f)
-
-    return color.copy(alpha = 0.07f + 0.29f * f)
-}
+@Composable
+private fun heatColor(fraction: Float?): Color = tableHeatColor(fraction)
 
 /**
  * 资源值的百分比模式：百分比在 UIService 就算好，这里只做格式化。
@@ -3035,3 +3066,4 @@ private fun saveProcessView(
 
 private fun readProcessResourceMode(value: String?): ProcessResourceMode =
     if (value == "percent") ProcessResourceMode.PERCENT else ProcessResourceMode.VALUE
+

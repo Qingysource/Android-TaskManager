@@ -2018,6 +2018,9 @@ int build_memory_devices(TmOutDevice *out, int capacity,
 
     device_begin(&out[0], devices[0].id, TM_DEV_TYPE_MEMORY);
 
+    // 内存是单实例；仍按统一约定发 memory_id，和 D 行 id 的 memory0 后缀一致
+    device_put_int(&out[0], "memory_id", 0, TM_FIELD_STATUS_UNSUPPORTED);
+
     device_put(&out[0], "name", devices[0].name);
 
     // meminfo 只有一两 KB，但缓冲别放栈上：这条通道是单线程，static 够用

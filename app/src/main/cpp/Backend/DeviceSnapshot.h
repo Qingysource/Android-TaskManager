@@ -38,8 +38,8 @@ void ensure_device_name(char *name, int capacity);
   *   MEMORY  : 一台，含 /proc/meminfo 的统计项、zram 压缩量、Device Tree 里的规格
   *   DISK    : 每块物理盘一块，含型号 / 介质 / 总线 / 容量 / 已格式化 /
  *             系统盘 / 页面文件 / 活动时间 / 平均响应 / 读写速率
-  *   NETWORK : 每个接口一块（虚拟接口也报），带角色 / 型号 / SSID / 连接类型 /
-  *             地址 / 信号强度 / 收发速率；要显示哪一类由客户端决定
+  *   NETWORK : 每个接口一块（虚拟接口也报），带角色 / 型号 / 地址 / 实时收发；
+  *             SSID / 信号 / 链路代际 / 无线协商速率改由 typeCode=8 按需补
   *   GPU     : 每个图形设备一块，带利用率 / 温度 / 专用显存 / 图形 API 版本
   *   SYSTEM  : 进程 / 线程 / 句柄 / 开机时长
   *

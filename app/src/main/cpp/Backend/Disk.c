@@ -4,6 +4,8 @@
 
 #include "Header.h"
 
+#include <strings.h>
+
 /**
  * 块设备里这几类不是"用户理解的磁盘"，枚举时跳过。
  *
@@ -12,6 +14,11 @@
  *   sr                : 光驱（没有盘片时容量 0）
  *   mtd               : 裸 flash 分区，不是块寻址磁盘
  *   *boot*            : MMC 的 boot0 / boot1 硬件启动区，容量小且不承载文件系统
+ *
+ * RPMB（mmcblkXrpmb）不在这张跳过表里：Android 的 mmcblk 驱动会把它注册成
+ * /dev/block/mmcblkXrpmb 这样的独立块设备，和 sda / sdb 一样有 /sys/block 节点、
+ * size 与 stat。既然内核给了块接口，就按磁盘展示并采样读写/活动统计；
+ * UFS 的 RPMB 走 UFS 安全协议，不生成这类块设备，自然也不会进列表。
  *
  * 只按名字过滤还不够（厂商命名的虚拟盘不在这一列），真正的判据在
  * enumerate_disk_devices 里：必须在 sysfs 拓扑中有 device 节点。
@@ -854,12 +861,118 @@ static bool text_contains_ci(const char *text, const char *needle)
 }
 
 /**
- * 读厂商名：`/sys/block/<dev>/device/vendor`。
+ * eMMC 的厂商不在 `device/vendor`，而在 `device/manfid`。
  *
- * 这是 SCSI 家族的通用节点 —— UFS / SATA / USB 存储都挂在 SCSI 子系统下，都有这个文件
- * （Redmi Turbo 3 上是 SAMSUNG）。NVMe 的设备目录里没有名字型 vendor，
- * 那个位置给的是 PCI 厂商号（0x144d 这种），所以读到 `0x` 开头的值一律丢掉，
- * 宁可页面上只显示型号，也不把十六进制编号当成厂商名摆出来。
+ * `manfid` 是 CID 里的 JEDEC 制造商 ID，内核按十六进制文本暴露。
+ * 这里只映射能确认的常见 ID；认不出来就返回 NULL，不把 0x45 这种编号
+ * 当成厂商名摆到页面上。
+ */
+static const char *mmc_vendor_name_from_manfid(unsigned long manfid)
+{
+    switch (manfid) {
+        case 0x000002:
+        case 0x000045:
+            return "SanDisk";
+        case 0x000011:
+            return "Kioxia";
+        case 0x000013:
+        case 0x0000FE:
+            return "Micron";
+        case 0x000015:
+            return "Samsung";
+        case 0x000090:
+            return "SK hynix";
+        default:
+            return NULL;
+    }
+}
+
+/** 读一个 `0x...` 形式的 sysfs 数字；读不到或不是数字返回 false。 */
+static bool read_hex_number_file(const char *path, unsigned long *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+
+    char text[64];
+
+    if (read_text_file(path, text, (int) sizeof(text)) <= 0) {
+        return false;
+    }
+
+    trim_disk_text(text);
+
+    if (text[0] == '\0') {
+        return false;
+    }
+
+    char *end = NULL;
+
+    errno = 0;
+
+    unsigned long value = strtoul(text, &end, 0);
+
+    if (errno != 0 || end == text) {
+        return false;
+    }
+
+    *out = value;
+
+    return true;
+}
+
+/**
+ * RPMB 是 eMMC 里的一个独立分区，块名形如 mmcblk0rpmb。
+ *
+ * 它的 `/sys/block/mmcblk0rpmb/device` 不指向 MMC 控制器，而是指回父盘
+ * `block/mmcblk0`，所以 `/device/model`、`/device/name`、`/device/manfid`
+ * 全都读不到，必须去掉末尾的 rpmb 后回到父块设备再读。
+ */
+static bool disk_rpmb_parent_path(const char *block_path, char *out, size_t capacity)
+{
+    if (block_path == NULL || out == NULL || capacity == 0) {
+        return false;
+    }
+
+    size_t length = strlen(block_path);
+
+    if (length <= 4 || strcmp(block_path + length - 4, "rpmb") != 0) {
+        return false;
+    }
+
+    if (length - 4 >= capacity) {
+        return false;
+    }
+
+    memcpy(out, block_path, length - 4);
+
+    out[length - 4] = '\0';
+
+    return true;
+}
+
+static bool disk_is_rpmb_name(const char *block_name)
+{
+    if (block_name == NULL) {
+        return false;
+    }
+
+    size_t length = strlen(block_name);
+
+    return length > 4 && strcmp(block_name + length - 4, "rpmb") == 0;
+}
+
+/**
+ * 读厂商名。
+ *
+ * 两条路：
+ *   1. `/device/vendor`：SCSI 家族的通用节点，UFS / SATA / USB 存储都有；
+ *   2. `/device/manfid`：eMMC 走 MMC 子系统，没有 vendor/model，只有 JEDEC
+ *      制造商 ID 和 `device/name` 产品代号。旧机 Redmi Note 8 的 manfid
+ *      是 0x90，对应 SK hynix。
+ *
+ * NVMe 的设备目录里没有名字型 vendor，那个位置给的是 PCI 厂商号（0x144d
+ * 这种），所以 vendor 读到 `0x` 开头时不当名字用，继续试 manfid。
  *
  * @param block_path `/sys/block/<dev>` 目录
  * @param out        输出（空串 = 没读到）
@@ -879,22 +992,198 @@ static void read_disk_vendor(const char *block_path, char *out, size_t capacity)
     char path[TM_PATH_MAX];
     char text[TM_OUT_VALUE_MAX];
 
+    // RPMB 的 device 链接指回父块设备，厂商和 manfid 要去父盘读
+    char parent_path[TM_PATH_MAX];
+
+    const char *base_path = block_path;
+
+    if (disk_rpmb_parent_path(block_path, parent_path, sizeof(parent_path))) {
+        base_path = parent_path;
+    }
+
     text[0] = '\0';
 
-    snprintf(path, sizeof(path), "%s/device/vendor", block_path);
+    snprintf(path, sizeof(path), "%s/device/vendor", base_path);
+
+    if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+
+        trim_disk_text(text);
+
+        // 0x144d / 0X144D：PCI 厂商号，不是名字，继续往 manfid 找
+        if (text[0] != '\0' &&
+            !(text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))) {
+
+            snprintf(out, capacity, "%s", text);
+
+            return;
+        }
+    }
+
+    unsigned long manfid = 0;
+
+    snprintf(path, sizeof(path), "%s/device/manfid", base_path);
+
+    if (read_hex_number_file(path, &manfid)) {
+
+        const char *vendor = mmc_vendor_name_from_manfid(manfid);
+
+        if (vendor != NULL) {
+
+            snprintf(out, capacity, "%s", vendor);
+
+            return;
+        }
+    }
+}
+
+/**
+ * 型号串能不能直接上页面。
+ *
+ * eMMC 的 `device/name` 在部分读卡器 / SD 卡上会读到 `0000` 这种占位值；
+ * 它既不是型号，也不该把块名顶掉。要求至少有一个字母，纯数字一律退回块名。
+ */
+static bool disk_model_is_usable(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+
+    for (const char *cursor = text; cursor[0] != '\0'; cursor++) {
+
+        if (isalpha((unsigned char) cursor[0])) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * USB 桥常见的通用型号串：内核只报了设备类别，不是这块盘的真实名字。
+ *
+ * 例如很多 USB-SATA / UAS 硬盘盒会给出：
+ *   vendor = USB
+ *   model  = Mass Storage Device   或   USB Device
+ * 这类值如果直接拼进界面，看起来和块名 sda 一样没有辨识度，
+ * 因此按“名称没拿到”处理，交给 build_disk_devices() 用固定产品名兜底。
+ */
+static bool disk_model_is_generic_usb(const char *model)
+{
+    if (model == NULL || model[0] == '\0') {
+        return true;
+    }
+
+    static const char *const generic[] = {
+        "mass storage device",
+        "mass storage",
+        "usb device",
+        "usb mass storage",
+        "usb mass storage device",
+        "generic usb disk",
+        "usb disk",
+    };
+
+    for (size_t i = 0; i < sizeof(generic) / sizeof(generic[0]); i++) {
+
+        if (strcasecmp(model, generic[i]) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/** USB 盘拿不到真实型号时统一使用的可读产品名；不要退回块名 sda。 */
+static const char *const USB_DISK_FALLBACK_NAME = "Mass Storage Device USB Device";
+
+/**
+ * 这块 MMC 设备是 eMMC 还是外插 SD 卡。
+ *
+ * 两者的块名都叫 mmcblkX，`target` 也都落在 sdhci 控制器下，只看路径分不开。
+ * 内核在 `device/uevent` 里给了准确的卡类型：
+ *   eMMC -> MMC_TYPE=MMC
+ *   SD   -> MMC_TYPE=SD
+ */
+static bool disk_mmc_card_is_sd(const char *block_path)
+{
+    char path[TM_PATH_MAX];
+    char text[TM_OUT_VALUE_MAX];
+
+    snprintf(path, sizeof(path), "%s/device/uevent", block_path);
 
     if (read_text_file(path, text, (int) sizeof(text)) <= 0) {
+        return false;
+    }
+
+    return text_contains_ci(text, "MMC_TYPE=SD");
+}
+
+/**
+ * 读型号名。
+ *
+ * 优先 `device/model`（UFS / SATA / NVMe 的型号在这里）。eMMC 没有 model，
+ * 只有 `device/name` —— 它是 CID 里的产品代号，不是块名。旧机读到的是
+ * `hC8aP>`，这是 SK hynix 64GB eMMC 的真实产品代号，不是乱码；末尾的
+ * `>` 是 CID 产品名字段的第 6 个字节，显示时去掉，避免看起来像损坏。
+ *
+ * 两处都读不到才返回空串，由上层退回块名。
+ */
+static void read_disk_model(const char *block_path, char *out, size_t capacity)
+{
+    if (out == NULL || capacity == 0) {
         return;
     }
 
-    trim_disk_text(text);
+    out[0] = '\0';
 
-    // 0x144d / 0X144D：PCI 厂商号，不是名字，直接用它是错的
-    if (text[0] == '\0' || (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))) {
+    if (block_path == NULL || block_path[0] == '\0') {
         return;
     }
 
-    snprintf(out, capacity, "%s", text);
+    static const char *const suffixes[] = { "/device/model", "/device/name" };
+
+    char path[TM_PATH_MAX];
+
+    // RPMB 的 device 链接指回父块设备，型号要去父盘读，否则只能退回块名
+    char parent_path[TM_PATH_MAX];
+
+    const char *base_path = block_path;
+
+    if (disk_rpmb_parent_path(block_path, parent_path, sizeof(parent_path))) {
+        base_path = parent_path;
+    }
+
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+
+        char text[TM_OUT_VALUE_MAX];
+
+        snprintf(path, sizeof(path), "%s%s", base_path, suffixes[i]);
+
+        if (read_text_file(path, text, (int) sizeof(text)) <= 0) {
+            continue;
+        }
+
+        trim_disk_text(text);
+
+        // eMMC name 的尾部 '>' 属于 CID 字段分隔，不是型号的一部分
+        if (i == 1) {
+
+            size_t length = strlen(text);
+
+            while (length > 0 && text[length - 1] == '>') {
+                text[--length] = '\0';
+            }
+
+            trim_disk_text(text);
+        }
+
+        if (text[0] != '\0' && disk_model_is_usable(text)) {
+
+            snprintf(out, capacity, "%s", text);
+
+            return;
+        }
+    }
 }
 
 /**
@@ -1349,7 +1638,7 @@ static void collect_disk_mounts(const TmDeviceRef *disks, int disk_count,
  *
  * 字段（键名与客户端 PerformanceSnapshot 的解析逐项一致）：
  *   name              型号串（读不到退回块名，不发空串）
- *   media             介质：HDD / SSD / UFS / eMMC
+ *   media             介质：HDD / SSD / UFS / eMMC / SD card
  *   bus               总线：NVMe / SCSI / MMC / VIRTIO / USB
  *   capacity_bytes    容量（字节）
  *   formatted_bytes   已格式化容量（该盘上已挂载文件系统的容量之和）
@@ -1396,6 +1685,12 @@ int build_disk_devices(TmOutDevice *out, int capacity,
 
         device_begin(device, devices[i].id, TM_DEV_TYPE_DISK);
 
+        // 设备序号：与 D 行 id 的 diskN 后缀一致。所有硬件块都带自己的 <kind>_id，
+        // 上层不必再解析 id 字符串，也不会出现 CPU 有 cpu_id、磁盘却没有的情况。
+        device_put_int(device, "disk_id", i, TM_FIELD_STATUS_UNSUPPORTED);
+
+        bool is_rpmb = disk_is_rpmb_name(devices[i].name);
+
         char path[TM_PATH_MAX];
 
         // 介质与总线分开报：只看块名前缀会把 UFS（挂在 SCSI 子系统下）当成 SATA SSD，
@@ -1408,6 +1703,10 @@ int build_disk_devices(TmOutDevice *out, int capacity,
 
         read_link_text(path, target, (int) sizeof(target));
 
+        // 这块盘是不是 USB 总线接的。名字兜底和后面的类型文案共用同一条判据，
+        // 避免名字已经写成 USB、括号里却标成 SCSI。
+        bool usb_attached = disk_is_usb_attached(devices[i].path, target);
+
         // 接口类型（NVMe / UFS / 其他）：判据同样落在这条链接上，
         // 具体规则集中在 disk_interface_type() 里，免得介质判定和名字前缀各写一套
         char interface_type[TM_OUT_VALUE_MAX];
@@ -1415,11 +1714,15 @@ int build_disk_devices(TmOutDevice *out, int capacity,
         disk_interface_type(devices[i].path, devices[i].name, interface_type,
                             sizeof(interface_type));
 
-        // 设备名 = 接口前缀 + 厂商 + 型号，例如：
-        //   NVMe SAMSUNG MZVLQ512HBLU-00B00
-        //   UFS  SAMSUNG KLUEG4RHHF-F0G1
-        //   SAMSUNG NUEWBJ-DEWDC     （既不是 NVMe 也不是 UFS：不加前缀）
-        // 型号里已经带了厂商名（NVMe 的 model 常常就是 "SAMSUNG MZVLQ…"）时不再重复拼一遍
+        // 设备名规则：
+        //   有型号：接口前缀 + 厂商 + 型号
+        //     NVMe SAMSUNG MZVLQ512HBLU-00B00
+        //     UFS  SAMSUNG KLUEG4RHHF-F0G1
+        //     eMMC SK hynix hC8aP          （厂商来自 manfid，型号来自 device/name）
+        //     NUEWBJ-DEWDC                 （厂商缺失时只拼型号；没有前缀就不加）
+        //   没有型号：前缀、厂商都不启用，name 直接退回块名 node。
+        // 型号里已经带了厂商名（NVMe 的 model 常常就是 "SAMSUNG MZVLQ…"）时不再重复拼一遍。
+        // 前缀规则仍由 disk_interface_type() 决定（NVMe / UFS），这里只负责是否启用。
         char model[TM_OUT_VALUE_MAX];
 
         char vendor[TM_OUT_VALUE_MAX];
@@ -1427,13 +1730,17 @@ int build_disk_devices(TmOutDevice *out, int capacity,
         model[0] = '\0';
         vendor[0] = '\0';
 
-        snprintf(path, sizeof(path), "%s/device/model", devices[i].path);
-
-        if (read_text_file(path, model, (int) sizeof(model)) > 0) {
-            trim_disk_text(model);
-        }
+        read_disk_model(devices[i].path, model, sizeof(model));
 
         read_disk_vendor(devices[i].path, vendor, sizeof(vendor));
+
+        // USB 硬盘盒常把“设备类别”当型号（Mass Storage Device / USB Device）。
+        // 这类值不是真实产品名，按没拿到名称处理，后面统一走固定兜底名，
+        // 不能让它拼成 "USB Mass Storage Device" 这种半成品。
+        if (usb_attached && disk_model_is_generic_usb(model)) {
+            model[0] = '\0';
+            vendor[0] = '\0';
+        }
 
         char display[TM_OUT_VALUE_MAX * 2];
 
@@ -1441,19 +1748,42 @@ int build_disk_devices(TmOutDevice *out, int capacity,
 
         size_t display_used = 0;
 
-        disk_name_append(display, sizeof(display), &display_used, interface_type);
+        if (model[0] != '\0') {
 
-        if (vendor[0] != '\0' && !starts_with_ci(model, vendor)) {
-            disk_name_append(display, sizeof(display), &display_used, vendor);
+            disk_name_append(display, sizeof(display), &display_used, interface_type);
+
+            if (vendor[0] != '\0' && !starts_with_ci(model, vendor)) {
+                disk_name_append(display, sizeof(display), &display_used, vendor);
+            }
+
+            disk_name_append(display, sizeof(display), &display_used, model);
+
+            // RPMB 与父 eMMC 共用型号，必须补一个 RPMB 后缀，
+            // 否则它和整块 eMMC 会显示成同一个名字。
+            if (is_rpmb) {
+                disk_name_append(display, sizeof(display), &display_used, "RPMB");
+            }
+
+        } else if (is_rpmb) {
+
+            // 父盘型号也读不到时，至少把 RPMB 这个身份写出来，不能退回 mmcblk0rpmb
+            disk_name_append(display, sizeof(display), &display_used, "RPMB");
         }
 
-        disk_name_append(display, sizeof(display), &display_used, model);
+        // 型号缺失时：普通盘退回块名 sda / mmcblk1，右上角不至于空着；
+        // USB 盘退回固定产品名。有些 USB 桥 / UAS 盘不暴露 model / vendor，
+        // 只留 sda 这种块名看不出是移动存储，因此按 USB 身份补一个可读名字。
+        // 这条兜底只对 USB 生效，且只在 display 完全为空（型号没拿到）时生效。
+        const char *fallback_name = devices[i].name;
 
-        // 型号与厂商都缺（比如 /sys 被裁过的老机器）就退回块名 sda，右上角不至于空着
-        device_put(device, "name", display[0] != '\0' ? display : devices[i].name);
+        if (usb_attached && display[0] == '\0') {
+            fallback_name = USB_DISK_FALLBACK_NAME;
+        }
+
+        device_put(device, "name", display[0] != '\0' ? display : fallback_name);
 
         // 块设备名（sda / sdb / mmcblk0 / nvme0n1）：页面标题写"磁盘 0 (sda)"用。
-        // 它与 name 是两件事：name 是"厂商 + 型号"，不含块名（只有型号都缺时才退回块名）。
+        // 它与 name 是两件事：name 是"前缀 + 厂商 + 型号"，只有型号缺失时才退回块名。
         device_put(device, "node", devices[i].name);
 
         // 硬件标识（wwid / 序列号）：页面不显示，只给上层曲线缓存做最高优先级的键，
@@ -1483,7 +1813,14 @@ int build_disk_devices(TmOutDevice *out, int capacity,
         const char *media = NULL;
         const char *bus = NULL;
 
-        if (text_contains_ci(target, "nvme") || strncmp(devices[i].name, "nvme", 4) == 0) {
+        if (is_rpmb) {
+
+            // RPMB 是 eMMC 里的独立重放保护分区，介质仍然是 eMMC；
+            // 不能把 RPMB 当成存储介质写进类型，否则会和 eMMC(MMC) 的语义冲突。
+            media = "eMMC";
+            bus = "MMC";
+
+        } else if (text_contains_ci(target, "nvme") || strncmp(devices[i].name, "nvme", 4) == 0) {
 
             bus = "NVMe";
             media = "SSD";
@@ -1496,14 +1833,15 @@ int build_disk_devices(TmOutDevice *out, int capacity,
 
         } else if (text_contains_ci(target, "mmc") || text_contains_ci(target, "sdhci")) {
 
-            media = "eMMC";
+            // eMMC 与外插 SD 卡共用 mmcblkX / sdhci，卡类型必须看 uevent 的 MMC_TYPE
+            media = disk_mmc_card_is_sd(devices[i].path) ? "SD card" : "eMMC";
             bus = "MMC";
 
         } else if (text_contains_ci(target, "virtio")) {
 
             bus = "VIRTIO";
 
-        } else if (disk_is_usb_attached(devices[i].path, target)) {
+        } else if (usb_attached) {
 
             // 移动硬盘 / U 盘：括号里写 (USB)；介质仍由 queue/rotational 判 SSD / HDD
             bus = "USB";

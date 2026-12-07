@@ -172,6 +172,15 @@ data class PerformanceSnapshot(
     val networks: List<NetworkSnapshot> = emptyList(),
 
     /**
+     * 底层报上来的全部网络适配器（不受性能页注册规则过滤）。
+     *
+     * 与 [networks] 的区别：性能页左栏只收"正在工作 / 有地址"的网卡，
+     * 网络详细信息表要展示所有 /sys/class/net 接口（含 p2p / dummy / gre / 未连网 wlan / VPN 等），
+     * 所以在这里保留一份原始列表。不带调试注入的空网卡。
+     */
+    val allNetworks: List<NetworkSnapshot> = emptyList(),
+
+    /**
      * 显卡设备列表（一张机器可能核显 + 独显两张，也可能读不到）。
      *
      * 与磁盘 / 网卡同一个规矩：空表 = 性能页连 GPU 入口都不出现。
@@ -355,6 +364,10 @@ data class PerformanceSnapshot(
             val systemFields = packet.deviceOf(LinuxProtocol.DEVICE_TYPE_SYSTEM)?.fields
                 ?: packet.info
 
+            // 原始网卡列表只解析一次：性能页注册过滤与「网络详细信息」全量表共用。
+            val rawNetworks = packet.devicesOf(LinuxProtocol.DEVICE_TYPE_NETWORK)
+                .map { buildNetworkSnapshot(it) }
+
             return PerformanceSnapshot(
                 // 设备内字段用了短名（speed_mhz），旧格式是 cpu_speed_mhz，两种都认
                 cpuUsagePercent = cpuFields.floatOf("usage_percent")
@@ -424,8 +437,10 @@ data class PerformanceSnapshot(
                     .map { buildDiskSnapshot(it) },
 
                 // 网卡同样多实例：有网卡才有 N 行，没有就空表（WLAN 入口不出现）。
-                networks = packet.devicesOf(LinuxProtocol.DEVICE_TYPE_NETWORK)
-                    .map { buildNetworkSnapshot(it) },
+                networks = rawNetworks,
+
+                // 全量适配器：性能页左栏过滤掉的那些也保留给网络详细信息表。
+                allNetworks = rawNetworks,
 
                 // 显卡同一套：底层报几张就有几个入口，一张都没报就没有 GPU 页。
                 gpus = packet.devicesOf(LinuxProtocol.DEVICE_TYPE_GPU)
@@ -444,7 +459,7 @@ data class PerformanceSnapshot(
          *   system_disk / page_file / activity_percent / avg_response_ms /
          *   read_bytes_per_sec / write_bytes_per_sec
          *
-         * media 与 bus 是两个独立字段（HDD|SSD|UFS|eMMC / NVMe|SCSI|MMC|…），
+         * media 与 bus 是两个独立字段（HDD|SSD|UFS|eMMC|SD card / NVMe|SCSI|MMC|…），
          * 页面上的 "SSD (NVMe)" 由 DiskSnapshot.typeText() 合成，这里不拼字符串。
          */
         private fun buildDiskSnapshot(device: LinuxDevice): DiskSnapshot {
@@ -497,7 +512,7 @@ data class PerformanceSnapshot(
                 // 设备 id 由后端编（network0 / network1 …），管理器拿它做曲线缓存的键
                 id = device.id,
 
-                // 接口类型：WIFI / ETHERNET / CELLULAR / OTHER，上层按它决定注册哪一类
+                // 接口类型：WIFI / ETHERNET / VPN / CELLULAR / BLUETOOTH
                 role = device.fields.textValueOf("role"),
 
                 // 接口节点名（wlan0 / eth0 / rmnet_data0 …）；老后端可能还叫 iface
@@ -511,8 +526,6 @@ data class PerformanceSnapshot(
                 vendor = device.fields.textValueOf("vendor"),
 
                 wifiFunction = device.fields.textValueOf("wifi_function"),
-
-                wifiActive = device.fields.intOf("wifi_active")?.let { it != 0 },
 
                 ssid = device.fields.textValueOf("ssid"),
 
@@ -528,11 +541,33 @@ data class PerformanceSnapshot(
                 // 手机网络靠它筛掉只有 fe80:: 的 rmnet 空壳；老后端不发这一格就是 null。
                 hasDataAddress = device.fields.intOf("has_data_address")?.let { it != 0 },
 
+                active = device.fields.intOf("active")?.let { it != 0 },
+
                 signalPercent = device.fields.floatOf("signal_percent"),
 
                 sendBytesPerSec = device.fields.doubleOf("send_bytes_per_sec"),
 
                 receiveBytesPerSec = device.fields.doubleOf("receive_bytes_per_sec"),
+
+                linkSpeedMbps = device.fields.longOf("link_speed_mbps"),
+
+                operState = device.fields.textValueOf("oper_state"),
+
+                sendBytesTotal = device.fields.longOf("tx_bytes_total"),
+
+                receiveBytesTotal = device.fields.longOf("rx_bytes_total"),
+
+                sendBytesInterval = device.fields.longOf("tx_bytes_interval"),
+
+                receiveBytesInterval = device.fields.longOf("rx_bytes_interval"),
+
+                sendPacketsTotal = device.fields.longOf("tx_packets_total"),
+
+                receivePacketsTotal = device.fields.longOf("rx_packets_total"),
+
+                sendPacketsInterval = device.fields.longOf("tx_packets_interval"),
+
+                receivePacketsInterval = device.fields.longOf("rx_packets_interval"),
 
                 // 原样带上每个字段的状态：没权限 / 首帧缺基准写 "-"，平台没有才写「不支持」
                 statuses = device.statuses
@@ -1438,12 +1473,15 @@ private fun memoryUnitName(unitBytes: Long): String = when (unitBytes) {
  * - UNSUPPORTED（平台确实没有这一格）→ 写「不支持」；
  * - 有值就显示值，0 Kbps 是合法值，不能当成没有。
  *
- * [role] 是底层给的事实分型（WIFI / ETHERNET / CELLULAR / OTHER）：
- * 底层把 /sys/class/net 里的接口**全部**报上来（虚拟网卡也算 OTHER），
- * 由 PerformanceManager 决定把哪一类注册成性能页设备 —— 现在注册三类：
- * 无线局域网（WIFI，页面叫 WLAN / Wi-Fi，要连上网），手机移动网络（CELLULAR，
- * 页面叫手机网络，要有地址），有线这一族（ETHERNET 与 OTHER，页面统一叫以太网，
- * 也要有地址）。
+ * 例外是「网络详细信息」大表格：后端详情字段缺键时 UI 统一写 0；只有单播 /
+ * 非单播 12 行由 UI 写 "-"，表示 Android 没有暴露这组计数。
+ *
+ * [role] 是底层给的事实分型（WIFI / ETHERNET / CELLULAR / BLUETOOTH / VPN）：
+ * 底层只报登记后剩下的接口（dummy / gre / ifb / r_rmnet 等内核默认壳已在登记前排除，
+ * br* 网桥保留），由 PerformanceManager 决定把哪一类注册成性能页设备 —— 现在注册四类：
+ * 无线局域网（WIFI，页面叫 WLAN / Wi-Fi，要连上网）、手机移动网络（CELLULAR，
+ * 页面叫手机网络，要有地址）、蓝牙 PAN（BLUETOOTH，要有地址）、有线这一族
+ * （ETHERNET 与 VPN，页面统一叫以太网，也要有地址）。
  */
 data class NetworkSnapshot(
     val id: String? = null,
@@ -1456,8 +1494,6 @@ data class NetworkSnapshot(
     val vendor: String? = null,
     /** 无线功能：station / hotspot / direct / aware；非无线或老后端为 null。 */
     val wifiFunction: String? = null,
-    /** 底层事实：这个无线功能当前是否真的在工作（热点开启 / STA 连上 / P2P 组建立）。 */
-    val wifiActive: Boolean? = null,
     val ssid: String? = null,
     val linkType: String? = null,
     val freqMhz: String? = null,
@@ -1470,9 +1506,40 @@ data class NetworkSnapshot(
      * 只有手机网络的注册过滤用这一格 —— 无线那边看的是 SSID（连上网才有）。
      */
     val hasDataAddress: Boolean? = null,
+
+    /**
+     * 无线链路当前是否在工作（0/1，底层用 operstate + carrier + 真地址算）。
+     *
+     * 这是基础设备快照里的便宜事实：SSID 已经搬到 typeCode=8 的按需快照，
+     * 注册过滤不能再靠 SSID，否则每次轮询都要跑 iw。
+     */
+    val active: Boolean? = null,
+
     val signalPercent: Float? = null,
     val sendBytesPerSec: Double? = null,
     val receiveBytesPerSec: Double? = null,
+
+    /** 协商速率（Mbps）：WLAN 取 iw bitrate，以太网取 sysfs speed；读不到是 null。 */
+    val linkSpeedMbps: Long? = null,
+
+    /** sysfs operstate 原文：up / down / dormant / unknown；读不到是 null。 */
+    val operState: String? = null,
+
+    /** 累计字节（自接口创建起，成功读到的真实 0 就是 0）。 */
+    val sendBytesTotal: Long? = null,
+    val receiveBytesTotal: Long? = null,
+
+    /** 距上一帧的字节增量；首帧没有基准时是 null，不拿 0 冒充“没流量”。 */
+    val sendBytesInterval: Long? = null,
+    val receiveBytesInterval: Long? = null,
+
+    /** 累计包数。 */
+    val sendPacketsTotal: Long? = null,
+    val receivePacketsTotal: Long? = null,
+
+    /** 距上一帧的包增量；首帧没有基准时是 null。 */
+    val sendPacketsInterval: Long? = null,
+    val receivePacketsInterval: Long? = null,
 
     /**
      * 每个字段的原始状态（键名与 C 的 F 行一致）。
@@ -1538,8 +1605,15 @@ data class NetworkSnapshot(
         return label.startsWith("p2p")
     }
 
-    /** 无线当前是否真的在工作：底层给了 wifi_active 就信它，老后端退回“有 SSID”。 */
-    fun isWifiActiveNow(): Boolean = wifiActive ?: !ssid.isNullOrBlank()
+    /**
+     * 无线当前是否真的在工作。
+     *
+     * 基础快照重新带回 SSID / link_type / signal_percent；这里优先看
+     * `active`，同时保留 SSID 作为兜底，避免 p2p0 这类没有 IP、carrier
+     * 又不一定为 1 的接口被注册过滤误杀。
+     */
+    fun isWifiActiveNow(): Boolean =
+        !isWifiAware() && (active == true || !ssid.isNullOrBlank())
 
     /**
      * 底层给的角色键：去空白、转大写；没给就是 null。
@@ -1559,26 +1633,37 @@ data class NetworkSnapshot(
     fun isCellular(): Boolean = roleKey() == NET_ROLE_CELLULAR
 
     /**
-     * 是不是有线以太网（底层挂在真实总线上的那一种）。
+     * 是不是蓝牙 PAN（个人区域网络）接口。
      *
-     * 只认 role=ETHERNET；role=OTHER 的那些也算"以太网适配器"，见 [isWired]。
+     * 底层对 bt-pan / bt-pan0 / bnep* 单独报 role=BLUETOOTH；它不是 WLAN，
+     * 没有 SSID / 信号强度，也不能按以太网显示。
+     */
+    fun isBluetooth(): Boolean = roleKey() == NET_ROLE_BLUETOOTH
+
+    /**
+     * 是不是以太网（含物理网口、USB 网络、br* 网桥等）。
+     *
+     * 只认 role=ETHERNET；role=OTHER 只可能是老后端，[isWired] 仍兼容。
+     * 内核默认虚拟壳已在底层登记前排除，这里不再判断 virtual。
      */
     fun isEthernet(): Boolean = roleKey() == NET_ROLE_ETHERNET
 
-    /** 是不是底层分不出型号的其它接口（tun / ipsec / dummy / 没有 device 链接的有线网口 …）。 */
+    /** 是不是老后端分不出型号的其它接口；新后端不再产生 OTHER。 */
     fun isOther(): Boolean = roleKey() == NET_ROLE_OTHER
 
     /**
-     * 是不是 tun 隧道接口（tun0 / tun1 …）。
+     * 是不是 VPN 隧道接口（tun0 / tun1 …）。
      *
-     * 隧道接口在 sysfs 上没有 device 链接，底层 role 落到 OTHER，而 OTHER 被 [isWired]
-     * 归进"以太网这一族"，页面上就统一写成「以太网」。这里只按名字认 `tun` + 纯数字，
-     * 命中后**只改显示文案**（类型名 / 连接类型写成「以太网（VPN）」），
-     * 不动 [isWired] 与注册过滤 —— 其它以太网设备照旧写「以太网」。
+     * 新后端直接给 role=VPN；老后端把 tun 落在 OTHER，所以还要按名字认
+     * `tun` + 纯数字兜底。命中后页头标题与连接类型写「以太网（VPN）」，
+     * 但底部/侧栏列表短名仍写「以太网」，见 PerformanceManager.networkShortTypeName。
+     * 性能页注册列表按"有地址"放行，不再一律隐藏。
      *
      * 不认 `tunl0`、`tun-abc` 这类名字：不是 tun0…tunN 的命名，仍按普通以太网显示。
      */
     fun isVpnTunnel(): Boolean {
+
+        if (roleKey() == NET_ROLE_VPN) return true
 
         val label = (node ?: name)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
 
@@ -1592,14 +1677,12 @@ data class NetworkSnapshot(
     /**
      * 是不是"以太网这一类"：ETHERNET 与 OTHER 合在一起。
      *
-     * 手机 / 平板上的 USB 网卡、扩展坞网口，有的带 device 链接（判成 ETHERNET），
-     * 有的没有（落到 OTHER）。对用户来说都是一根网线，页面没必要分两套，
+     * 新后端把 USB 网卡、扩展坞网口、br* 网桥等都报 ETHERNET；
+     * role=OTHER 只可能是老后端。对用户来说都是一类，页面没必要分两套，
      * 所以类型名统一写「以太网」，序号也在这两类之间连续数（以太网、以太网 1 …）。
      *
-     * 需要知道的一层：tun0 / ipsec0 这类 VPN 接口也在 OTHER 里，只要有真地址
-     * 就会显示成「以太网」—— 这是"其它适配器也算以太网"这个口径的直接结果。
-     * tun0…tunN 的显示文案在 [isVpnTunnel] 处单独标成「以太网（VPN）」，
-     * 其它虚拟接口（ipsec / docker0 / dummy …）仍写「以太网」。
+     * 需要知道的一层：tun0 这类 VPN 接口新后端直接报 role=VPN，不再落进 OTHER；
+     * 老后端仍可能把 tun 混在 OTHER 里，页头标题由 [isVpnTunnel] 改写成「以太网（VPN）」。
      */
     fun isWired(): Boolean = isEthernet() || isOther()
 
@@ -1615,28 +1698,54 @@ data class NetworkSnapshot(
         hasDataAddress ?: (!ipv4.isNullOrBlank() || !ipv6.isNullOrBlank())
 
     /**
+     * 以太网这一族：ETHERNET（含 br* 网桥 / USB 网络）与显示成「以太网（VPN）」的 tun 隧道。
+     *
+     * 页面上 VPN 归在以太网类型里，所以 SSID / 信号强度这两行也必须跟以太网一样
+     * 整行不画；不能因为 role=VPN 没落进 [isWired] 就把无线的字段漏出来。
+     */
+    private fun isEthernetFamily(): Boolean = isWired() || isVpnTunnel()
+
+    /**
      * SSID 这一行要不要出现。
      *
-     * 只有无线有 SSID。手机网络与以太网都没有这个概念，整行不画 ——
+     * 只有无线有 SSID。手机网络、以太网、VPN、蓝牙 PAN 都没有这个概念，整行不画 ——
      * 写成"不支持"只是噪音。以后若要给移动网络补"运营商 / 网络名"，
      * 另起一行，别直接复用 SSID 这行。
      */
-    val showsSsidRow: Boolean get() = !isCellular() && !isWired()
+    val showsSsidRow: Boolean
+        get() = !isCellular() && !isEthernetFamily() && !isBluetooth()
 
     /**
      * 信号强度这一行要不要出现。
      *
-     * 现在底层只能读无线的信号（iw 那条路），移动网络与以太网都没有这份数据，
-     * 所以这两类整行不画。判据写成"有没有值"而不是按类型写死：
-     * 以后底层把 signal_percent 补上来，这行自动出现，这里不用再改。
+     * 无线（含 WLAN Direct）有这一行；手机网络、以太网、VPN、蓝牙 PAN 整行不画。
+     * 无线当前没读到信号时仍保留这一行并写"不支持 / -"，让用户知道是没读到，
+     * 而不是这个页面没有这项。
      */
     val showsSignalRow: Boolean
-        get() = signalPercent != null || (!isCellular() && !isWired())
+        get() = !isEthernetFamily() && !isBluetooth()
+                && (signalPercent != null || !isCellular())
 
     // ---------- 显示文案 ----------
 
-    /** 页面右上角的适配器名：Linux 侧给的规范化 name，没有才回 node。 */
-    fun nameText(): String = textOrMissing(name ?: node, "name")
+    /**
+     * 页面右上角的适配器名：Linux 侧给的规范化 name，没有才回 node。
+     *
+     * 蓝牙 PAN 的节点名（bt-pan0 / bnep0）和型号都不适合直接给用户看；
+     * 底层没拿到型号时用固定设备名兜底，这里再兜一层，避免旧后端只发 node。
+     */
+    fun nameText(): String {
+
+        val raw = name?.trim()?.takeIf { it.isNotEmpty() }
+
+        val display = if (isBluetooth() && (raw == null || raw == node)) {
+            BLUETOOTH_DEVICE_NAME
+        } else {
+            raw
+        }
+
+        return textOrMissing(display ?: if (isBluetooth()) BLUETOOTH_DEVICE_NAME else node, "name")
+    }
 
     /** 接口节点名（wlan0 / eth0 …）：左栏列表与“适配器名称”明细行只用它。 */
     fun nodeText(): String = textOrMissing(node ?: name, "node")
@@ -1650,8 +1759,9 @@ data class NetworkSnapshot(
      * 无线：底层给什么写什么（802.11ax / 802.11ac …），读不到写"不支持"。
      * 手机网络：底层现在拿不到制式（4G / 5G / LTE 要 TelephonyManager 那边的数据，
      * 走的是另一条通路），按产品口径默认写「手机网络」。
+     * 蓝牙 PAN：固定写「蓝牙 PAN」，它没有 802.11 代际和以太网协商速率。
      * 以太网：底层不发 link_type（网线也没有 802.11 代际这回事），默认写「以太网」；
-     * 其中 tun0…tunN 的隧道接口写「以太网（VPN）」，判据见 [isVpnTunnel]。
+     * 其中 tun0…tunN 的隧道接口写「VPN」，判据见 [isVpnTunnel]。
      * 等以后底层把 link_type 发上来（比如 "5G NR" / "1000BASE-T"），
      * 第一个分支就直接显示真值 —— 升级点只在这一处。
      */
@@ -1663,6 +1773,7 @@ data class NetworkSnapshot(
             isVpnTunnel() -> NETWORK_WIRED_VPN_LINK_TEXT
             !value.isNullOrEmpty() -> value
             isCellular() -> NETWORK_CELLULAR_LINK_TEXT
+            isBluetooth() -> AppStrings.s(R.string.perf_type_bluetooth_pan)
             isWired() -> NETWORK_WIRED_LINK_TEXT
             else -> missingText("link_type")
         }
@@ -1715,6 +1826,11 @@ internal const val NET_ROLE_CELLULAR = "CELLULAR"
 
 internal const val NET_ROLE_ETHERNET = "ETHERNET"
 
+internal const val NET_ROLE_BLUETOOTH = "BLUETOOTH"
+
+internal const val NET_ROLE_VPN = "VPN"
+
+/** 老后端的兜底角色；新后端不再产生。 */
 internal const val NET_ROLE_OTHER = "OTHER"
 
 /** 无线功能键（与 C 侧 `wifi_function` 同一个字，一边改两边都得改）。 */
@@ -1728,6 +1844,12 @@ internal const val WIFI_FUNCTION_AWARE = "aware"
 
 /** tun 隧道接口的名字前缀：只认 tun + 纯数字（tun0 / tun1 …），见 [NetworkSnapshot.isVpnTunnel]。 */
 internal const val TUN_IFACE_PREFIX = "tun"
+
+/**
+ * 蓝牙 PAN 拿不到硬件型号时的默认适配器名。
+ * 与 C 侧 `TM_NET_BLUETOOTH_DEVICE_NAME` 保持一致。
+ */
+internal const val BLUETOOTH_DEVICE_NAME = "Bluetooth Device (Personal Area Network)"
 
 /**
  * 手机网络的"连接类型"默认文案。
@@ -1748,8 +1870,8 @@ internal val NETWORK_WIRED_LINK_TEXT: String get() = AppStrings.s(R.string.perf_
 /**
  * tun 隧道接口的"连接类型"文案：以太网这一族里唯一要区分的子类。
  *
- * 隧道接口在底层被归到 OTHER（没有 device 链接），显示口径仍是"以太网这一类"，
- * 但要按名字标出 VPN，见 [NetworkSnapshot.isVpnTunnel]；类型名与连接类型共用同一条文案。
+ * 隧道接口在底层是独立角色 VPN，显示口径也统一叫「VPN」，不再写成「以太网（VPN）」；
+ * 类型名与连接类型共用同一条文案，见 [NetworkSnapshot.isVpnTunnel]。
  */
 internal val NETWORK_WIRED_VPN_LINK_TEXT: String get() = AppStrings.s(R.string.perf_ethernet_vpn)
 
@@ -2075,6 +2197,69 @@ internal val GPU_NO_VALUE_TEXT: String get() = AppStrings.s(R.string.perf_none_s
  */
 internal fun gpuMemoryText(bytes: Long?): String =
     bytes?.takeIf { it >= 0L }?.let { gpuMemoryValueText(it) } ?: GPU_UNSUPPORTED_TEXT
+
+/**
+ * 网络扩展快照（typeCode=8）里一台接口的慢字段。
+ *
+ * 这些字段要跑 `iw` / `cmd wifi status`，只在网络页或网络详细信息页打开时取，
+ * 不进入每帧的性能轮询。按 `node` 与基础快照里的 [NetworkSnapshot] 对齐；
+ * `node` 缺失时退回设备 id。
+ */
+data class NetworkDetailSnapshot(
+    val node: String,
+    val role: String? = null,
+    val wifiFunction: String? = null,
+    val ssid: String? = null,
+    val linkType: String? = null,
+    val freqMhz: String? = null,
+    val signalPercent: Float? = null,
+    val linkSpeedMbps: Long? = null,
+    val active: Boolean? = null,
+    val statuses: Map<String, String> = emptyMap()
+) {
+
+    companion object {
+
+        /**
+         * 从 typeCode=8 的包解析成"按接口节点索引"的表。
+         *
+         * 包不完整 / 老后端回 UNSUPPORTED → null，调用方保留上一份缓存，
+         * 不拿空表把已经显示的 SSID / 信号擦掉。
+         */
+        fun from(packet: LinuxPacket?): Map<String, NetworkDetailSnapshot>? {
+
+            if (packet == null || !packet.isOk) return null
+
+            if (packet.typeCode != LinuxRequestType.DEVICE_NETWORK_DETAIL) return null
+
+            return packet.devicesOf(LinuxProtocol.DEVICE_TYPE_NETWORK)
+                .mapNotNull { device ->
+                    fun valueOf(key: String): String? =
+                        device.fields[key]?.takeUnless { it.startsWith("!") }
+
+                    val node = valueOf("node")
+                        ?: valueOf("iface")
+                        ?: device.id
+
+                    node to NetworkDetailSnapshot(
+                        node = node,
+                        role = valueOf("role")?.takeIf { it.isNotBlank() },
+                        wifiFunction = valueOf("wifi_function")?.takeIf { it.isNotBlank() },
+                        ssid = valueOf("ssid")?.takeIf { it.isNotBlank() },
+                        linkType = valueOf("link_type")?.takeIf { it.isNotBlank() },
+                        freqMhz = valueOf("freq_mhz")?.takeIf { it.isNotBlank() },
+                        signalPercent = valueOf("signal_percent")?.toFloatOrNull(),
+                        linkSpeedMbps = valueOf("link_speed_mbps")?.toLongOrNull(),
+                        active = valueOf("active")?.let {
+                            it == "1" || it.equals("true", ignoreCase = true)
+                        },
+                        statuses = device.statuses
+                    )
+                }
+                .toMap()
+        }
+    }
+}
 
 private fun gpuMemoryValueText(bytes: Long): String =
     String.format(Locale.US, "%.1f GB", bytes.toDouble() / (1024.0 * 1024.0 * 1024.0))

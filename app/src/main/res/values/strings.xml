@@ -88,6 +88,41 @@
     <string name="perf_title">Task Manager</string>
     <string name="perf_network_details">Network details</string>
     <string name="perf_back">Back to Performance</string>
+
+    <!-- Network details: large table -->
+    <string name="netdetail_property">Property</string>
+    <string name="netdetail_adapter_count">%1$s adapters</string>
+    <string name="netdetail_usage">Network utilization</string>
+    <string name="netdetail_link_speed">Link speed</string>
+    <string name="netdetail_state">State</string>
+    <string name="netdetail_tx_throughput">Send throughput</string>
+    <string name="netdetail_rx_throughput">Receive throughput</string>
+    <string name="netdetail_total_throughput">Throughput</string>
+    <string name="netdetail_tx_bytes">Bytes sent</string>
+    <string name="netdetail_rx_bytes">Bytes received</string>
+    <string name="netdetail_total_bytes">Bytes</string>
+    <string name="netdetail_tx_bytes_interval">Bytes sent per interval</string>
+    <string name="netdetail_rx_bytes_interval">Bytes received per interval</string>
+    <string name="netdetail_total_bytes_interval">Bytes per interval</string>
+    <string name="netdetail_tx_unicast">Unicast sent</string>
+    <string name="netdetail_rx_unicast">Unicast received</string>
+    <string name="netdetail_unicast">Unicast</string>
+    <string name="netdetail_tx_unicast_interval">Unicast sent per interval</string>
+    <string name="netdetail_rx_unicast_interval">Unicast received per interval</string>
+    <string name="netdetail_unicast_interval">Unicast per interval</string>
+    <string name="netdetail_tx_non_unicast">Non-unicast sent</string>
+    <string name="netdetail_rx_non_unicast">Non-unicast received</string>
+    <string name="netdetail_non_unicast">Non-unicast</string>
+    <string name="netdetail_tx_non_unicast_interval">Non-unicast sent per interval</string>
+    <string name="netdetail_rx_non_unicast_interval">Non-unicast received per interval</string>
+    <string name="netdetail_non_unicast_interval">Non-unicast per interval</string>
+    <string name="netdetail_note">Android does not expose unicast / non-unicast counters; those rows show “-”.</string>
+    <string name="netdetail_state_connected">Connected</string>
+    <string name="netdetail_state_disconnected">Disconnected</string>
+    <string name="netdetail_state_dormant">Connected (dormant)</string>
+    <string name="netdetail_state_unknown">Unknown</string>
+    <string name="netdetail_speed_gbps">%1$s Gbps</string>
+    <string name="netdetail_speed_mbps">%1$s Mbps</string>
     <!-- 带位置参数的条目：%1$s 由代码传入 -->
     <string name="perf_seconds_count">%1$s seconds</string>
     <string name="perf_send_receive">Send: %1$s  Receive: %2$s</string>
@@ -516,6 +551,19 @@
     <string name="setting_appearance">Appearance</string>
     <string name="setting_theme">App theme</string>
     <string name="setting_theme_desc">Select the color theme used by the app</string>
+    <string name="setting_color">Color</string>
+    <string name="setting_color_system">System default</string>
+    <string name="setting_color_teal">Teal</string>
+    <string name="setting_color_blue">Indigo</string>
+    <string name="setting_color_purple">Purple</string>
+    <string name="setting_color_amber">Amber</string>
+    <string name="setting_color_green">Green</string>
+    <string name="setting_color_cyan">Cyan</string>
+    <string name="setting_color_rose">Rose</string>
+    <string name="setting_color_orange">Orange</string>
+    <string name="setting_color_slate">Slate</string>
+    <string name="setting_table_accent_color">Table accent color</string>
+    <string name="setting_table_accent_color_desc">Use a fixed high-contrast blue for process and user table cells to make scanning and comparison easier. Turn off to follow the theme color.</string>
     <string name="setting_general">General</string>
     <string name="setting_start_page">Default start page</string>
     <string name="setting_start_page_desc">Page opened by default when the app starts</string>
@@ -554,6 +602,25 @@
     <string name="setting_credentials_desc">The identity Task Manager runs as, and the resources it can manage</string>
     <string name="setting_identity">User identity</string>
     <string name="setting_identity_desc">Identity used to read and manage system resources; identities without enough permission are rejected and the previous choice is kept</string>
+    <string name="setting_adb_shell">ADB Shell</string>
+    <string name="setting_adb_shell_desc">Run as ADB Shell; if adb shell itself is root, run with root privileges</string>
+    <string name="setting_adb_shell_ready">Authorized (uid=%1$d)</string>
+    <string name="setting_adb_shell_root_ready">Authorized (uid 0 / root)</string>
+    <string name="setting_adb_shell_available">Authorized</string>
+    <string name="setting_adb_shell_stop_action">Stop</string>
+    <string name="setting_adb_shell_view_ops">View steps</string>
+    <string name="setting_adb_shell_guide_title">Start the ADB Shell service through ADB</string>
+    <string name="setting_adb_shell_guide_intro">This app includes a service that you start through ADB. It does not depend on Shizuku or a root manager. A normal adb shell runs the service as uid 2000; after adb root it runs as uid 0. The main app still runs with its own permissions, and privileged operations are forwarded to this service.</string>
+    <string name="setting_adb_shell_guide_step1">1. On your computer, confirm the device is connected: adb devices</string>
+    <string name="setting_adb_shell_guide_step2">2. Enter adb shell and run the command below (copy the whole line):</string>
+    <string name="setting_adb_shell_guide_step3">3. After the command finishes, this app opens automatically: the ADB Shell row changes to Authorized, and ADB(Shell) can be selected as the user identity.</string>
+    <string name="setting_adb_shell_guide_root_note">For root privileges, run adb root on the computer first, then start the service with the same command; still select ADB(Shell) as the user identity.</string>
+    <string name="setting_adb_shell_guide_note">The service stays alive until the device reboots or you stop it. If the port is reported as occupied, run the stop command first, then start it again.</string>
+    <string name="setting_adb_shell_stop_label">Stop the service:</string>
+    <string name="setting_adb_shell_copy">Copy command</string>
+    <string name="setting_adb_shell_copied">Copied</string>
+    <string name="setting_adb_shell_close">Close</string>
+    <string name="setting_identity_need_adb_shell">“%1$s” needs the app service started through ADB first. Tap View steps in the ADB Shell row above, run the command shown there, then select this identity.</string>
     <string name="setting_shizuku_root_only">Authorized, but the Shizuku service runs as root: it offers root capabilities, not Shell (adb)</string>
     <string name="setting_shizuku_ready">Access restricted interfaces as shell / adb; authorized</string>
     <string name="setting_shizuku_missing">Shizuku app not found: install Shizuku first so this app can use the shell / adb identity</string>
@@ -563,6 +630,15 @@
     <string name="setting_request_perm">Request permission</string>
     <string name="setting_root_ready">Manage system resources as superuser; the device must be rooted and allow this app to elevate</string>
     <string name="setting_root_via_shizuku">Root capability already granted through Shizuku (root), so root can be selected directly</string>
+
+    <string name="setting_selinux">SELinux</string>
+    <string name="setting_selinux_desc">Controls how SELinux enforces its security policy. Changing this requires root; disabled mode usually stays in effect until a reboot.</string>
+    <string name="setting_selinux_need_root">Root access and the root user identity are required to change SELinux state.</string>
+    <string name="setting_selinux_mode_enforcing">Enforcing</string>
+    <string name="setting_selinux_mode_permissive">Permissive</string>
+    <string name="setting_selinux_mode_disabled">Disabled</string>
+    <string name="setting_selinux_mode_unknown">Unknown</string>
+    <string name="setting_selinux_current">Current: %1$s</string>
     <string name="setting_reset">Reset settings</string>
     <string name="setting_reset_desc">Reset all settings to their defaults</string>
     <string name="setting_feedback">Feedback</string>
@@ -604,7 +680,8 @@
     <string name="setting_option_precision_one">One decimal</string>
     <string name="setting_option_precision_two">Two decimals</string>
     <string name="setting_option_identity_normal">Normal permissions</string>
-    <string name="setting_option_identity_shell">Shell (adb)</string>
+    <string name="setting_option_identity_adb_shell">ADB(Shell)</string>
+    <string name="setting_option_identity_shell">Shizuku</string>
     <string name="setting_option_identity_root">root</string>
     <string name="main_processes">Processes</string>
     <string name="data_unsupported">Unsupported</string>
@@ -795,6 +872,7 @@
     <string name="dbg_upstream_output">Upstream service output</string>
     <string name="dbg_request_line">Request: REQ #%1$d %2$s mask=%3$s</string>
     <string name="dbg_reply">Reply: %1$s</string>
+    <string name="dbg_backend_version">Backend version: %1$d</string>
     <string name="dbg_first_row">First row pid=%1$d, %2$d fields:</string>
     <string name="dbg_no_value_fields">Fields without value:</string>
     <string name="dbg_raw_lines">Raw lines: %1$d</string>
@@ -817,6 +895,7 @@
     <string name="perf_type_cellular">Cellular</string>
     <string name="perf_type_ethernet">Ethernet</string>
     <string name="perf_type_wlan_direct">Wi-Fi Direct</string>
+    <string name="perf_type_bluetooth_pan">Bluetooth PAN</string>
     <string name="perf_ethernet_vpn">Ethernet (VPN)</string>
     <string name="data_isolated">Isolated</string>
     <string name="data_not_isolated">Not isolated</string>
@@ -840,6 +919,9 @@
     <string name="lsvc_shizuku_not_granted">Shizuku is not granted; skipping this path</string>
     <string name="lsvc_shizuku_uid_mismatch">The target is uid=0 but Shizuku is currently uid=2000; skipping this path</string>
     <string name="lsvc_shizuku_spawn_failed">Shizuku failed to start the process</string>
+    <string name="lsvc_adb_shell_unavailable">ADB Shell service is not running; skipping this path</string>
+    <string name="lsvc_adb_shell_spawn_failed">ADB Shell service failed to start the process (%1$s)</string>
+    <string name="lsvc_adb_shell_fallback">ADB Shell service could not start the backend; falling back to the app identity</string>
     <string name="lsvc_root_spawn_failed">Root failed to start the process</string>
     <string name="lsvc_returned_null">" (returned null)"</string>
     <string name="lsvc_reason_paren">" (%1$s)"</string>
@@ -895,6 +977,8 @@
     <string name="asvc_elevation_selfcheck_error">Elevation self-check error: %1$s %2$s</string>
     <string name="asvc_shizuku_selfcheck_skipped">Shizuku self-check skipped: not granted</string>
     <string name="asvc_shizuku_selfcheck_error">Shizuku self-check error: %1$s</string>
+    <string name="asvc_adb_shell_selfcheck_skipped">ADB Shell self-check skipped: service not running</string>
+    <string name="asvc_adb_shell_selfcheck_error">ADB Shell self-check error: %1$s</string>
     <string name="asvc_root_selfcheck_skipped">Root self-check skipped: no su or not granted</string>
     <string name="asvc_root_selfcheck_error">Root self-check error: %1$s</string>
     <string name="asvc_selfcheck">Self-check: %1$s</string>

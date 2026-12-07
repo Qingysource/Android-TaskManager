@@ -19,29 +19,23 @@
  */
 bool read_cpu_usage(TmCpuUsage *out);
 
- /**
-  * 枚举处理器实例：一个 physical_package_id 算一颗芯片（插槽）。
-  *
-  * 为什么不是按 cpuN 枚举：sysfs 里的 cpuN 是逻辑处理器，几十个核会变成几十个设备，
-  * 而客户端要的是"这颗芯片的利用率 / 频率 / 拓扑 / 缓存"。同一颗芯片里的多个核
-  * 只记进 cpu_ids 成员列表，不拆成多个设备。
-  *
-  * @param cpu_ids_out 可选；第 i 个设备的成员逻辑核号列表，形如 0,1,2,3
-  * @return 设备条数；拓扑完全读不到时整台机器按一颗芯片处理
-  */
- /**
-  * 枚举 CPU 设备：一颗芯片一台，同芯片的逻辑核收进 logical_ids。
-  *
-  * 为什么按 physical_package_id 去重：Android 手机的 8 个核同属一颗芯片，
-  * 按核心拆会变成 8 台 CPU 设备，还会把整机利用率重复报 8 次。去重以后
-  * 一台设备就是用户理解的一颗处理器；双路设备才有第 2 台。
-  *
-  * 拓扑读不到时退化：整机当一颗芯片，位置用 cpu0 的目录。
-  *
-  * @param out      实例数组，由本函数填 id / device_id / package_id / path / logical_ids
-  * @param capacity 数组长度
-  * @return 实例条数（0 = 这台机器一个核都没有）
-  */
+/**
+ * 枚举 CPU 设备：一颗 SoC 一台，同芯片的逻辑核收进 logical_ids。
+ *
+ * 为什么不能按 physical_package_id 去重：Android 手机的 8 个核同属一颗芯片，
+ * 而且部分老高通内核（例如 trinket / SM6125）把两个 CPU 簇写成 package 0 和 1。
+ * 按它去重会得到「插槽 2」，还会把同一颗芯片拆成两台 CPU 设备。
+ *
+ * 为什么不是按 cpuN 枚举：sysfs 里的 cpuN 是逻辑处理器，几十个核会变成几十个设备，
+ * 而客户端要的是"这颗芯片的利用率 / 频率 / 拓扑 / 缓存"。同一颗芯片里的多个核
+ * 只记进 logical_ids 成员列表，不拆成多个设备。
+ *
+ * 拓扑读不到时同样退化：整机当一颗芯片，位置用 cpu0 的目录。
+ *
+ * @param out      实例数组，由本函数填 id / device_id / package_id / path / logical_ids
+ * @param capacity 数组长度
+ * @return 实例条数（0 = 这台机器一个核都没有）
+ */
 int enumerate_cpu_devices(TmCpuDevice *out, int capacity);
 
 // ============================================================
@@ -100,17 +94,17 @@ extern bool g_cpu_name_context_dirty;
   *   cpu_temp_c      /sys/class/thermal 里 type 含 cpu 的热区求平均（℃）
   *   name            全部同名只写一个；不同名按 "名1 名2" 拼，缺名的写 NAME
   *   virtualization  只问第一颗（主处理器）
-  *   sockets         物理处理器实例数（枚举到几颗就是几，不是核心数）
-  *   cores           各芯片物理核心总数（内核的插槽 + 核号去重口径）
-  *   logical_cpus    合并后的逻辑核总数
-  *   l1/l2/l3_cache  各芯片相加（两颗各 1 KB → 2 KB）
-  *   cpu_ids         按内核顺序拼：第 0 颗的核在前、第 1 颗的在后，不打乱
+  *   sockets         处理器插槽数（Android 单 SoC 恒为 1，不是核心数）
+  *   cores           物理核心总数（内核的插槽 + 核号去重口径）
+  *   logical_cpus    逻辑核总数
+  *   l1/l2/l3_cache  三级缓存总量
+  *   cpu_ids         按内核顺序拼的逻辑核号
   *   logical_usage   逐核利用率，与 cpu_ids 一一对应，同一个顺序
   *   logical_kernel  逐核内核时间，与 cpu_ids 一一对应，同一个顺序
   *
-  * 名字 / 虚拟化 / 缓存仍是"自己探测优先，外部返回 OK 才覆盖"，多颗时逐颗问一遍。
+  * 名字 / 虚拟化 / 缓存仍是"自己探测优先，外部返回 OK 才覆盖"。单 SoC 只问一次。
   *
-  * @param registry 已枚举好的实例表（内部仍按芯片存，合并只发生在输出这一层）
+  * @param registry 已枚举好的实例表（内部按 SoC 存，合并只发生在输出这一层）
   * @param usage    这一帧的利用率（整机 + 每逻辑核）
   * @return 1 = 填了一台；0 = 没有 CPU 实例或容量不足
   */

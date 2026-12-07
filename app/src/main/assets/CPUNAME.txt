@@ -20,24 +20,65 @@ sm8475 Qualcomm(R) Snapdragon(R) 8+ Gen 1
 sm8550 Qualcomm(R) Snapdragon(R) 8 Gen 2
 sm8635 Qualcomm(R) Snapdragon(R) 8s Gen 3
 sm8650 Qualcomm(R) Snapdragon(R) 8 Gen 3
+sm8650-ac Qualcomm(R) Snapdragon(R) 8 Gen 3 for Galaxy
 sm8735 Qualcomm(R) Snapdragon(R) 8s Gen 4
 sm8750 Qualcomm(R) Snapdragon(R) 8 Elite
+sm8750-ac Qualcomm(R) Snapdragon(R) 8 Elite for Galaxy
 sm8845 Qualcomm(R) Snapdragon(R) 8 Gen 5
 sm8850 Qualcomm(R) Snapdragon(R) 8 Elite Gen 5
+sm8850-1-ab Qualcomm(R) Snapdragon(R) 8 Elite Gen 5 V Series
 sm8950 Qualcomm(R) Snapdragon(R) 8 Elite Gen 6
 sm8975 Qualcomm(R) Snapdragon(R) 8 Elite Extreme Gen 6
+# 2022 年以前仍按数字命名：
+sm8150 Qualcomm(R) Snapdragon(R) 855
+sm8150-ac Qualcomm(R) Snapdragon(R) 855+
+# SM8150-AC 同时对应 855+/860；本表取首发名 855+，不新增 860 覆盖同一 key
+sm8250 Qualcomm(R) Snapdragon(R) 865
+sm8250-ab Qualcomm(R) Snapdragon(R) 865+
+sm8250-ac Qualcomm(R) Snapdragon(R) 870
+sm8350 Qualcomm(R) Snapdragon(R) 888
+sm8350-ac Qualcomm(R) Snapdragon(R) 888+
 
 # Qualcomm - Snapdragon 7
-sm7350 Qualcomm(R) Snapdragon(R) 780G
+sm7125 Qualcomm(R) Snapdragon(R) 720G
+sm7150 Qualcomm(R) Snapdragon(R) 730
+sm7150-aa Qualcomm(R) Snapdragon(R) 730
+sm7150-ab Qualcomm(R) Snapdragon(R) 730G
+sm7150-ac Qualcomm(R) Snapdragon(R) 732G
+sm7225 Qualcomm(R) Snapdragon(R) 750G 5G
+sm7250 Qualcomm(R) Snapdragon(R) 765 5G
+sm7250-aa Qualcomm(R) Snapdragon(R) 765 5G
+sm7250-ab Qualcomm(R) Snapdragon(R) 765G 5G
+sm7250-ac Qualcomm(R) Snapdragon(R) 768G 5G
+sm7325 Qualcomm(R) Snapdragon(R) 778G 5G
+sm7325-ae Qualcomm(R) Snapdragon(R) 778G+ 5G
+sm7325-af Qualcomm(R) Snapdragon(R) 782G
+sm7350 Qualcomm(R) Snapdragon(R) 780G 5G
 sm7450 Qualcomm(R) Snapdragon(R) 7 Gen 1
 sm7475 Qualcomm(R) Snapdragon(R) 7+ Gen 2
 sm7435 Qualcomm(R) Snapdragon(R) 7s Gen 2
 sm7550 Qualcomm(R) Snapdragon(R) 7 Gen 3
+sm7635 Qualcomm(R) Snapdragon(R) 7s Gen 3
+sm7635-ac Qualcomm(R) Snapdragon(R) 7s Gen 4
 sm7675 Qualcomm(R) Snapdragon(R) 7+ Gen 3
 sm7750 Qualcomm(R) Snapdragon(R) 7 Gen 4
 
 # Qualcomm - Snapdragon 6
+sm4250 Qualcomm(R) Snapdragon(R) 460
+sm4350 Qualcomm(R) Snapdragon(R) 480 5G
+sm4350-ac Qualcomm(R) Snapdragon(R) 480+ 5G
+sm6115 Qualcomm(R) Snapdragon(R) 662
+sm6115-ac Qualcomm(R) Snapdragon(R) 6s 4G Gen 1
+sm6125 Qualcomm(R) Snapdragon(R) 665
+sm6150 Qualcomm(R) Snapdragon(R) 675
+sm6150-ac Qualcomm(R) Snapdragon(R) 678
+sm6225 Qualcomm(R) Snapdragon(R) 680
+sm6225-ad Qualcomm(R) Snapdragon(R) 685
+sm6225-af Qualcomm(R) Snapdragon(R) 6s 4G Gen 2
 sm6350 Qualcomm(R) Snapdragon(R) 690 5G
+sm6370 Qualcomm(R) Snapdragon(R) 6s 4G Gen 3
+sm6375 Qualcomm(R) Snapdragon(R) 695 5G
+sm6375-ac Qualcomm(R) Snapdragon(R) 6s Gen 3
 sm6450 Qualcomm(R) Snapdragon(R) 6 Gen 1
 sm6475 Qualcomm(R) Snapdragon(R) 6 Gen 3
 sm6650 Qualcomm(R) Snapdragon(R) 6 Gen 4
@@ -47,21 +88,54 @@ sm6435 Qualcomm(R) Snapdragon(R) 6s Gen 4
 # Qualcomm - Snapdragon 4
 sm4375 Qualcomm(R) Snapdragon(R) 4 Gen 1
 sm4450 Qualcomm(R) Snapdragon(R) 4 Gen 2
+sm4450-af Qualcomm(R) Snapdragon(R) 4 Gen 4
+sm4635 Qualcomm(R) Snapdragon(R) 4s Gen 2
+sm4850 Qualcomm(R) Snapdragon(R) 4 Gen 5
 
 # Qualcomm - Classic Snapdragon
 msm8916 Qualcomm(R) Snapdragon(R) 410
+# MSM8916 还被 412/415 共用；取最早上市的 410
+msm8917 Qualcomm(R) Snapdragon(R) 425
+msm8920 Qualcomm(R) Snapdragon(R) 427
+msm8937 Qualcomm(R) Snapdragon(R) 430
+msm8940 Qualcomm(R) Snapdragon(R) 435
+msm8936 Qualcomm(R) Snapdragon(R) 610
 msm8939 Qualcomm(R) Snapdragon(R) 615
+# MSM8939 v2 对应 616；本表取首发名 615
 msm8952 Qualcomm(R) Snapdragon(R) 617
 msm8953 Qualcomm(R) Snapdragon(R) 625
+msm8953pro Qualcomm(R) Snapdragon(R) 626
+msm8956 Qualcomm(R) Snapdragon(R) 650
 msm8976 Qualcomm(R) Snapdragon(R) 652
+msm8976pro Qualcomm(R) Snapdragon(R) 653
+msm8974 Qualcomm(R) Snapdragon(R) 800
+msm8974ab Qualcomm(R) Snapdragon(R) 801
+msm8974ac Qualcomm(R) Snapdragon(R) 801
+apq8084 Qualcomm(R) Snapdragon(R) 805
+msm8992 Qualcomm(R) Snapdragon(R) 808
+msm8994 Qualcomm(R) Snapdragon(R) 810
+msm8996 Qualcomm(R) Snapdragon(R) 820
+msm8996pro Qualcomm(R) Snapdragon(R) 821
 msm8998 Qualcomm(R) Snapdragon(R) 835
+sdm429 Qualcomm(R) Snapdragon(R) 429
+sdm439 Qualcomm(R) Snapdragon(R) 439
+sdm450 Qualcomm(R) Snapdragon(R) 450
+sdm630 Qualcomm(R) Snapdragon(R) 630
+sdm632 Qualcomm(R) Snapdragon(R) 632
+sdm636 Qualcomm(R) Snapdragon(R) 636
 sdm660 Qualcomm(R) Snapdragon(R) 660
+sdm661 Qualcomm(R) Snapdragon(R) 661
 sdm670 Qualcomm(R) Snapdragon(R) 670
+sdm675 Qualcomm(R) Snapdragon(R) 675
 sdm710 Qualcomm(R) Snapdragon(R) 710
 sdm712 Qualcomm(R) Snapdragon(R) 712
 sdm730 Qualcomm(R) Snapdragon(R) 730
 sdm730g Qualcomm(R) Snapdragon(R) 730G
 sdm845 Qualcomm(R) Snapdragon(R) 845
+sdm850 Qualcomm(R) Snapdragon(R) 850
+
+# Qualcomm - 平台代号（部分老内核的 Hardware 只报代号，不报 SM/MSM 型号）
+trinket Qualcomm(R) Snapdragon(R) 665
 
 # MediaTek - Dimensity 9000 系列（旗舰）
 mt6983 MediaTek Dimensity 9000

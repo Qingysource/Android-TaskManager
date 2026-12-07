@@ -34,6 +34,7 @@ add_executable(
     Backend/ProcessControl.c
     Backend/DeviceSnapshot.c
     Backend/DeviceExtendedSnapshot.c
+    Backend/NetworkDetailSnapshot.c
     Backend/CPUDevice.c
     Backend/CPUExtended.c
     Backend/MemoryDevice.c
@@ -41,6 +42,7 @@ add_executable(
     Backend/GPUDevice.c
     Backend/NetworkDevice.c
     Backend/SystemDevice.c
+    Backend/SelinuxControl.c
 )
 
 # 输出为 libtask_backend.so

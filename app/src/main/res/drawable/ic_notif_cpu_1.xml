@@ -2,14 +2,25 @@
 <!--
     CPU 通知图标 · 第 2 档（20%–39%）。
 
-    透明背景，只有白色横条；条数就是档位，从下往上垒。
-    第 2 档点亮最下面 2 条。
+    透明背景，白色横条从下往上垒；外框 + 5 条空槽边框标出满格容量。
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="64dp"
     android:height="64dp"
     android:viewportWidth="64"
     android:viewportHeight="64">
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B3FFFFFF"
+        android:strokeWidth="2"
+        android:pathData="M6,4H58V60H6Z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#59FFFFFF"
+        android:strokeWidth="1.5"
+        android:pathData="M12,9H52V15H12ZM12,19H52V25H12ZM12,29H52V35H12ZM12,39H52V45H12ZM12,49H52V55H12Z" />
 
     <path
         android:fillColor="#FFFFFF"

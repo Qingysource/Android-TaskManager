@@ -377,7 +377,7 @@ fun StartupAppScreen() {
 
     errorMessage?.let { reason ->
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { errorMessage = null },
             title = { Text(AppStrings.s(R.string.details_operation_failed)) },
             text = { OperationFailureBody(reason) },
@@ -1085,7 +1085,7 @@ private fun StartupColumnsDialog(
     onToggle: (StartupColumn) -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -1272,3 +1272,4 @@ private fun startupTypeText(triggers: Set<StartupTrigger>): String {
 
 private fun formatStartupTime(ms: Long): String =
     SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(Date(ms))
+

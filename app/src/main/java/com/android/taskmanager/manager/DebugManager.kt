@@ -12,8 +12,11 @@
  *
  * 文件只看“存在且是普通文件”，不看内容、不看大小——它的作用只是把入口放出来，
  * 不是存配置。删除这个文件，入口随即消失；已经停在调试页的界面会退回进程页。
+ *
+ * 这个开关被 MainActivity 与浮窗两处入口共用，属于应用级访问控制，不属于
+ * DebugScreen 的界面状态，因此放在 manager 层；DebugScreen 只负责页面内容。
  */
-package com.android.taskmanager
+package com.android.taskmanager.manager
 
 import android.content.Context
 
@@ -30,7 +33,7 @@ import kotlinx.coroutines.delay
 
 import java.io.File
 
-object DebugAccess {
+object DebugManager {
 
     /** 入口文件：必须是这个名字，且没有后缀。 */
     const val FILE_NAME: String = "Debug"
@@ -62,14 +65,14 @@ fun rememberDebugEntryAvailable(): Boolean {
     val context = LocalContext.current
 
     var available by remember(context) {
-        mutableStateOf(DebugAccess.isAvailable(context))
+        mutableStateOf(DebugManager.isAvailable(context))
     }
 
     LaunchedEffect(context) {
 
         while (true) {
 
-            available = DebugAccess.isAvailable(context)
+            available = DebugManager.isAvailable(context)
 
             delay(1000)
         }

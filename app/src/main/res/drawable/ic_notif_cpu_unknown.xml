@@ -2,8 +2,8 @@
 <!--
     CPU 通知图标 · 无数值。
 
-    透明背景，只有白色横条。无数值不属于任何档位，
-    只保留最下面一根 25% 透明度的白条作占位，避免通知右侧完全空白；
+    透明背景，外框 + 5 条空槽边框标出满格容量；
+    无数值不属于任何档位，只保留最下面一根 25% 透明度的白条作占位，
     不拿 0% 或第 1 档冒充。
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
@@ -11,6 +11,18 @@
     android:height="64dp"
     android:viewportWidth="64"
     android:viewportHeight="64">
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#B3FFFFFF"
+        android:strokeWidth="2"
+        android:pathData="M6,4H58V60H6Z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#59FFFFFF"
+        android:strokeWidth="1.5"
+        android:pathData="M12,9H52V15H12ZM12,19H52V25H12ZM12,29H52V35H12ZM12,39H52V45H12ZM12,49H52V55H12Z" />
 
     <path
         android:fillColor="#40FFFFFF"

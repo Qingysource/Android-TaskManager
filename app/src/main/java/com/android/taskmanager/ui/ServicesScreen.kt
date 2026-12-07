@@ -462,7 +462,7 @@ fun ServicesScreen(
 
     errorMessage?.let { reason ->
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { errorMessage = null },
             title = { Text(AppStrings.s(R.string.details_operation_failed)) },
             text = { OperationFailureBody(reason) },
@@ -1031,7 +1031,7 @@ private fun ServiceMenuDialog(
     onGotoDetails: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -1159,7 +1159,7 @@ private fun ServiceColumnsDialog(
     onToggle: (ServiceColumn) -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -1325,3 +1325,4 @@ private fun saveServiceView(
         }
     )
 }
+

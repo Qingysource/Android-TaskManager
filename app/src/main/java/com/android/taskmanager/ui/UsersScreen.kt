@@ -7,6 +7,11 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,11 +38,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ManageAccounts
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -92,6 +98,7 @@ import com.android.taskmanager.manager.PageManagers
 import com.android.taskmanager.manager.UsersToolbarAction
 import com.android.taskmanager.manager.UsersToolbarState
 import com.android.taskmanager.service.UIService
+import com.android.taskmanager.tableHeatColor
 import com.android.taskmanager.service.UsersViewStore
 import java.util.Locale
 import kotlin.math.abs
@@ -903,7 +910,7 @@ fun UsersScreen(
 
     disconnectConfirmUserId?.let { userId ->
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { disconnectConfirmUserId = null },
             title = {
                 Text(AppStrings.s(R.string.users_disconnect_title))
@@ -1069,7 +1076,7 @@ fun UsersScreen(
 
     killTarget?.let { process ->
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { killTarget = null },
             title = {
                 Text(
@@ -1116,7 +1123,7 @@ fun UsersScreen(
 
     dumpResult?.let { result ->
 
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { dumpResult = null },
             title = { Text(AppStrings.s(R.string.details_dump_title)) },
             text = {
@@ -1587,11 +1594,24 @@ private fun UsersUserRow(
 
     val totalWidth = columns.sumOf { widths[it] ?: it.defaultWidthDp }.dp
 
-    val background = if (selected) {
-        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-    } else {
-        Color.Transparent
-    }
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "usersUserArrow"
+    )
+
+    val background by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        } else {
+            Color.Transparent
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "usersUserSelection"
+    )
 
     // pointerInput 只在 key 变化时重启；用 rememberUpdatedState 保证点击时调用的是最新回调，
     // 否则行展开后仍会调用第一次组合时捕获的旧 onToggle，表现为“只能展开、关不上”。
@@ -1632,13 +1652,11 @@ private fun UsersUserRow(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = if (expanded) {
-                    Icons.Default.KeyboardArrowDown
-                } else {
-                    Icons.Default.KeyboardArrowRight
-                },
+                imageVector = Icons.Default.KeyboardArrowRight,
                 contentDescription = null,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier
+                    .size(16.dp)
+                    .rotate(arrowRotation),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
@@ -1797,11 +1815,15 @@ private fun UsersProcessRow(
 
     val totalWidth = columns.sumOf { widths[it] ?: it.defaultWidthDp }.dp
 
-    val background = if (selected) {
-        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-    } else {
-        Color.Transparent
-    }
+    val background by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+        } else {
+            Color.Transparent
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "usersProcessSelection"
+    )
 
     // 同一进程 key 不变时 pointerInput 不会重启，长按必须取最新快照，否则菜单里是旧数值
     val currentSelect by rememberUpdatedState(onSelect)
@@ -2121,18 +2143,15 @@ private fun UsersValueCell(
 
     val safeFraction = fraction?.toFloat()?.coerceIn(0.0f, 1.0f)
 
+    // 默认跟随设置页强调色；打开「表格强调颜色」后退回旧版用户页那支固定醒目蓝。
+    val heat = tableHeatColor(safeFraction)
+
     // 和进程页同一种画法：底色铺满整格，文字靠右，0 也给最浅一档，null 不画。
     Box(
         Modifier
             .width(widthDp.dp)
             .fillMaxHeight()
-            .background(
-                if (safeFraction != null) {
-                    USERS_HEAT_BLUE.copy(alpha = 0.07f + 0.29f * safeFraction)
-                } else {
-                    Color.Transparent
-                }
-            )
+            .background(heat)
             .padding(horizontal = 4.dp),
         contentAlignment = Alignment.CenterEnd
     ) {
@@ -2150,9 +2169,6 @@ private fun UsersValueCell(
         )
     }
 }
-
-/** 与进程页同一支蓝，用户页的数值热度也用它。 */
-private val USERS_HEAT_BLUE = Color(0xFF1E88E5)
 
 /**
  * 「发送消息」编辑框：标题默认「来自 <当前用户名> 的消息」，正文空白。
@@ -2178,7 +2194,7 @@ private fun UsersSendMessageDialog(
 
     var body by remember(targetUserId) { mutableStateOf("") }
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(AppStrings.s(R.string.users_send_message_title))
@@ -2249,7 +2265,7 @@ private fun UsersActionDialog(
     onManage: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -2332,7 +2348,7 @@ private fun UsersProcessMenuDialog(
     onDump: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -2485,7 +2501,7 @@ private fun UsersFailureDialog(
     onDismiss: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         // 结果通知：只有点「确定」才关，点空白 / 返回键不消失
         onDismissRequest = { },
         title = {
@@ -2514,7 +2530,7 @@ private fun UsersColumnsDialog(
     onResourceValues: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         text = {
             Column(
@@ -2559,7 +2575,7 @@ private fun UsersResourceMenuDialog(
     onPick: (UsersResourceKind) -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(AppStrings.s(R.string.users_proc_resource_title)) },
         text = {
@@ -2604,7 +2620,7 @@ private fun UsersResourceModeDialog(
         UsersResourceKind.NETWORK -> AppStrings.s(R.string.users_resource_network)
     }
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
@@ -2637,15 +2653,17 @@ private fun UsersPropertiesDialog(
     onDismiss: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(AppStrings.s(R.string.users_proc_properties_title)) },
         text = {
-            Column(
-                Modifier
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState())
-            ) {
+            // 整段包在 SelectionContainer 里：长按任意一项即可选中并复制。
+            SelectionContainer {
+                Column(
+                    Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
 
                 UsersPropertyLine(AppStrings.s(R.string.dcol_name), process.name)
 
@@ -2676,6 +2694,7 @@ private fun UsersPropertiesDialog(
                     AppStrings.s(R.string.users_col_disk),
                     formatRatePerSecond(process.diskBytesPerSecond)
                 )
+                }
             }
         },
         confirmButton = {
@@ -2806,7 +2825,7 @@ private fun UsersLocationDialog(
     onOpenPackage: () -> Unit
 ) {
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(AppStrings.s(R.string.details_location_choice_title)) },
         text = {
@@ -3125,3 +3144,4 @@ private fun formatBytes(bytes: Long): String {
         else -> String.format(Locale.getDefault(), "%.0f KB", bytes / 1024.0)
     }
 }
+

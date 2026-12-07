@@ -54,6 +54,7 @@ import android.os.UserManager
 import android.util.Base64
 import android.util.Log
 import com.android.taskmanager.UpstreamIdentityMode
+import com.android.taskmanager.service.AdbShellManager
 import com.android.taskmanager.service.RootManager
 import com.android.taskmanager.service.ShizukuManager
 import com.android.taskmanager.service.StartupViewStore
@@ -261,6 +262,7 @@ class AndroidService : Service() {
             .takeIf {
                 it == UpstreamIdentityMode.AUTO ||
                     it == UpstreamIdentityMode.SHELL ||
+                    it == UpstreamIdentityMode.ADB_SHELL ||
                     it == UpstreamIdentityMode.ROOT
             } ?: UpstreamIdentityMode.AUTO
 
@@ -2602,6 +2604,12 @@ class AndroidService : Service() {
 
         val command = listOf("/system/bin/sh", "-c", script)
 
+        // ADB Shell 是用户明确选择的独立通道：不偷偷回退到 Shizuku / root，
+        // 否则设置页写着 ADB(Shell)、实际却用别的授权在跑。
+        if (identityMode == UpstreamIdentityMode.ADB_SHELL) {
+            return execCapture(AdbShellManager.newShellProcess(command), timeoutMs, "adb-shell")
+        }
+
         val preferRoot = identityMode == UpstreamIdentityMode.ROOT
 
         val shizukuFitsTarget = !preferRoot ||
@@ -3053,19 +3061,23 @@ class AndroidService : Service() {
 
                 val command = listOf("/system/bin/sh", "-c", "id")
 
-                // 自检顺序只按"目标 uid"排，不按权限来源：
-                // - 目标是 uid 0 时，只有 Shizuku 自己跑成 root 才算数，否则先 su；
-                // - 目标是 uid 2000 / auto 时，先试 Shizuku（已授权就不用再弹授权框）。
-                val preferRoot = identityMode == UpstreamIdentityMode.ROOT
+                if (identityMode == UpstreamIdentityMode.ADB_SHELL) {
+                    probeWithAdbShell(command) ?: AppStrings.s(R.string.asvc_elevation_selfcheck_failed)
+                } else {
+                    // 自检顺序只按"目标 uid"排，不按权限来源：
+                    // - 目标是 uid 0 时，只有 Shizuku 自己跑成 root 才算数，否则先 su；
+                    // - 目标是 uid 2000 / auto 时，先试 Shizuku（已授权就不用再弹授权框）。
+                    val preferRoot = identityMode == UpstreamIdentityMode.ROOT
 
-                val shizukuFitsTarget = !preferRoot ||
-                    runCatching { ShizukuManager.status.value.isRoot }.getOrDefault(false)
+                    val shizukuFitsTarget = !preferRoot ||
+                        runCatching { ShizukuManager.status.value.isRoot }.getOrDefault(false)
 
-                val first = if (shizukuFitsTarget) probeWithShizuku(command) else probeWithRoot(command)
+                    val first = if (shizukuFitsTarget) probeWithShizuku(command) else probeWithRoot(command)
 
-                val second = if (shizukuFitsTarget) probeWithRoot(command) else probeWithShizuku(command)
+                    val second = if (shizukuFitsTarget) probeWithRoot(command) else probeWithShizuku(command)
 
-                first ?: second ?: AppStrings.s(R.string.asvc_elevation_selfcheck_failed)
+                    first ?: second ?: AppStrings.s(R.string.asvc_elevation_selfcheck_failed)
+                }
 
             } catch (e: Throwable) {
 
@@ -3082,6 +3094,31 @@ class AndroidService : Service() {
             isDaemon = true
             name = "TMAndroid-IdentityProbe"
         }.start()
+    }
+
+    /**
+     * 用本应用自己的 ADB Shell 服务端跑一次 `id`。
+     *
+     * 这条通道不可用时直接返回 null，不回退 Shizuku / root：
+     * 用户选的就是 ADB(Shell)，偷偷换通道会让页面显示的身份与实际进程不符。
+     */
+    private fun probeWithAdbShell(command: List<String>): String? {
+
+        val status = AdbShellManager.refreshStatus(force = true)
+
+        if (!status.available) {
+            record(AppStrings.s(R.string.asvc_adb_shell_selfcheck_skipped))
+            return null
+        }
+
+        val process = try {
+            AdbShellManager.newShellProcess(command)
+        } catch (e: Throwable) {
+            record(AppStrings.s(R.string.asvc_adb_shell_selfcheck_error, e.javaClass.simpleName))
+            null
+        } ?: return null
+
+        return AppStrings.s(R.string.asvc_selfcheck, readIdentity(process))
     }
 
     /**

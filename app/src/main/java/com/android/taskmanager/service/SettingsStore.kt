@@ -133,7 +133,7 @@ object SettingsStore {
     /**
      * 启动时只需要知道的那几个值。
      *
-     * 为什么单独定义一个模型：MainActivity 不该为了"首屏 + 置顶 + 主题"去认识 14 项设置，
+     * 为什么单独定义一个模型：MainActivity 不该为了"首屏 + 置顶 + 主题 + 强调色"去认识全部设置，
      * 更不该 import 整个 SettingsValues。要哪个给哪个，以后加设置项 Main 也不用动。
      */
     data class StartupSettings(
@@ -166,7 +166,21 @@ object SettingsStore {
          * 启动时就要定下来：第一帧界面必须已经是对的颜色，
          * 否则会出现"先白一下再变黑"的闪屏——那条路不值得省一次读盘。
          */
-        val appTheme: String
+        val appTheme: String,
+
+        /**
+         * 应用强调色（`system` / `teal` / ...）。
+         *
+         * 和 appTheme 一起在第一帧前定下来，避免先闪一下默认紫色再换成用户选的色。
+         */
+        val appColor: String,
+
+        /**
+         * 表格强调颜色：进程页 / 用户页统计格是否固定用旧版醒目蓝。
+         *
+         * 启动时就要定下来：首屏很可能就是进程页，不能先按主题色画一帧再跳成蓝。
+         */
+        val tableAccentColor: Boolean
     )
 
     /** 快速读取失败时的启动默认值（直接取 SettingsDefaults，不另写一份字面量）。 */
@@ -175,7 +189,9 @@ object SettingsStore {
         alwaysOnTop = SettingsDefaults.windowAlwaysOnTop,
         a11yTopWindow = SettingsDefaults.a11yTopWindow,
         lastPage = SettingsDefaults.lastPage,
-        appTheme = SettingsDefaults.appTheme
+        appTheme = SettingsDefaults.appTheme,
+        appColor = SettingsDefaults.appColor,
+        tableAccentColor = SettingsDefaults.tableAccentColor
     )
 
     /**
@@ -199,7 +215,9 @@ object SettingsStore {
             alwaysOnTop = values.windowAlwaysOnTop,
             a11yTopWindow = values.a11yTopWindow,
             lastPage = values.lastPage,
-            appTheme = values.appTheme
+            appTheme = values.appTheme,
+            appColor = values.appColor,
+            tableAccentColor = values.tableAccentColor
         )
     } catch (e: Exception) {
         startupDefaults
@@ -427,6 +445,7 @@ object SettingsStore {
     /** 某一项的取值白名单；Boolean 项返回空表（不做白名单校验）。 */
     private fun allowedValues(key: SettingKey): List<String> = when (key) {
         SettingKey.APP_THEME -> SettingsCatalog.THEMES
+        SettingKey.APP_COLOR -> SettingsCatalog.COLORS
         SettingKey.DEFAULT_START_PAGE -> SettingsCatalog.START_PAGES
         SettingKey.UPDATE_SPEED -> SettingsCatalog.UPDATE_SPEEDS
         SettingKey.CPU_USAGE_PRECISION -> SettingsCatalog.CPU_USAGE_PRECISIONS
@@ -467,7 +486,10 @@ object SettingsStore {
         "两位" to SettingsCatalog.PRECISION_TWO,
 
         "普通权限" to SettingsCatalog.CREDENTIAL_NORMAL,
-        "Shell(adb)" to SettingsCatalog.CREDENTIAL_SHELL
+        "Shell(adb)" to SettingsCatalog.CREDENTIAL_SHELL,
+
+        // 上一版颜色设置使用过 blue_grey，统一迁移成参考实现的 slate
+        "blue_grey" to SettingsCatalog.COLOR_SLATE
     )
 
     /** 把旧版中文设置值就地映射成英文 code；没命中的值保持原样，交给后面的白名单校验。 */
@@ -475,6 +497,7 @@ object SettingsStore {
 
         val keys = listOf(
             SettingKey.APP_THEME,
+            SettingKey.APP_COLOR,
             SettingKey.DEFAULT_START_PAGE,
             SettingKey.UPDATE_SPEED,
             SettingKey.CPU_USAGE_PRECISION,
@@ -510,6 +533,10 @@ object SettingsStore {
 
         if (result.appTheme !in SettingsCatalog.THEMES) {
             result = result.copy(appTheme = SettingsDefaults.appTheme)
+        }
+
+        if (result.appColor !in SettingsCatalog.COLORS) {
+            result = result.copy(appColor = SettingsDefaults.appColor)
         }
 
         if (result.defaultStartPage !in SettingsCatalog.START_PAGES) {
@@ -628,6 +655,10 @@ object SettingsStore {
         return when (key) {
             SettingKey.APP_THEME -> values.copy(appTheme = asString(values.appTheme))
 
+            SettingKey.APP_COLOR -> values.copy(appColor = asString(values.appColor))
+
+            SettingKey.TABLE_ACCENT_COLOR -> values.copy(tableAccentColor = asBoolean(values.tableAccentColor))
+
             SettingKey.DEFAULT_START_PAGE -> values.copy(defaultStartPage = asString(values.defaultStartPage))
 
             SettingKey.UPDATE_SPEED -> values.copy(updateSpeed = asString(values.updateSpeed))
@@ -730,6 +761,14 @@ object CredentialStore : ICredentialStoreApi {
 
     // 存档字段名：写进 JSON 的 key，独立于设置项的 storageKey，避免撞名
     private const val KEY_IDENTITY = "last_identity"
+
+    /**
+     * 用户"希望恢复的身份"：正常情况下与 [KEY_IDENTITY] 相同；
+     * 只有 ADB(Shell) 因服务端没启动而临时回退普通权限时，这里仍保留 ADB(Shell)，
+     * 下次启动会再探测一次服务端，而不是把用户的选择永久抹掉。
+     */
+    private const val KEY_PREFERRED_IDENTITY = "preferred_identity"
+
     private const val KEY_SHIZUKU_GRANTED = "shizuku_granted"
     private const val KEY_ROOT_GRANTED = "root_granted"
     private const val KEY_SHIZUKU_ROOT = "shizuku_root"
@@ -775,8 +814,13 @@ object CredentialStore : ICredentialStoreApi {
             .takeIf { it in SettingsCatalog.CREDENTIAL_IDENTITIES }
             ?: SettingsCatalog.CREDENTIAL_NORMAL
 
+        val preferredIdentity = migrateLegacyIdentity(
+            json.optString(KEY_PREFERRED_IDENTITY, "")
+        ).takeIf { it in SettingsCatalog.CREDENTIAL_IDENTITIES }
+
         val record = CredentialRecord(
             identity = identity,
+            preferredIdentity = preferredIdentity,
             shizukuGranted = json.optBoolean(KEY_SHIZUKU_GRANTED, false),
             rootGranted = json.optBoolean(KEY_ROOT_GRANTED, false),
             shizukuRoot = json.optBoolean(KEY_SHIZUKU_ROOT, false)
@@ -805,8 +849,13 @@ object CredentialStore : ICredentialStoreApi {
             val identity = record.identity.takeIf { it in SettingsCatalog.CREDENTIAL_IDENTITIES }
                 ?: SettingsCatalog.CREDENTIAL_NORMAL
 
+            val preferredIdentity = record.preferredIdentity
+                ?.takeIf { it in SettingsCatalog.CREDENTIAL_IDENTITIES }
+                ?: identity
+
             val json = JSONObject()
                 .put(KEY_IDENTITY, identity)
+                .put(KEY_PREFERRED_IDENTITY, preferredIdentity)
                 .put(KEY_SHIZUKU_GRANTED, record.shizukuGranted)
                 .put(KEY_ROOT_GRANTED, record.rootGranted)
                 .put(KEY_SHIZUKU_ROOT, record.shizukuRoot)

@@ -605,9 +605,17 @@ fun DebugScreen() {
 
                                 appendLine(AppStrings.s(R.string.dbg_reply, packet.summary()))
 
-                                packet.info.entries.forEach { (key, value) ->
-                                    appendLine("$key = $value")
+                                // 查询能力顺带返回后端实现版本：放在字段表前面单独一行，
+                                // 不用再从 I 行里翻。旧后端没有这个键就跳过。
+                                packet.backendVersion?.let { version ->
+                                    appendLine(AppStrings.s(R.string.dbg_backend_version, version))
                                 }
+
+                                packet.info.entries
+                                    .filter { it.key != "backendVersion" }
+                                    .forEach { (key, value) ->
+                                        appendLine("$key = $value")
+                                    }
 
                                 append(
                                     AppStrings.s(R.string.dbg_field_table, LinuxField.KEYS.size, java.lang.Long.toHexString(LinuxField.ALL))

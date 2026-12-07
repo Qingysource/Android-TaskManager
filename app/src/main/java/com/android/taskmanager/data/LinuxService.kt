@@ -35,6 +35,7 @@ import com.android.taskmanager.R
 import com.android.taskmanager.DetailColumnId
 import com.android.taskmanager.ILinuxServiceApi
 import com.android.taskmanager.UpstreamIdentityMode
+import com.android.taskmanager.service.AdbShellManager
 import com.android.taskmanager.service.RootManager
 import com.android.taskmanager.service.ShizukuManager
 
@@ -391,8 +392,16 @@ object LinuxRequestType {
      */
     const val PROCESS_OVERVIEW = 7
 
+    /**
+     * 网络扩展快照：SSID / 802.11 代际 / 信号 / 无线协商速率等慢字段。
+     *
+     * 与 [DEVICE_SNAPSHOT] 并列，不参与每帧轮询；只在网络页或网络详细信息页
+     * 打开时请求，客户端短期缓存。请求 `REQ <seq> 8 0x0`，应答全是 D/F 行。
+     */
+    const val DEVICE_NETWORK_DETAIL = 8
+
     /** 合法范围（解析时用来拒绝未知 typeCode 的脏包）。 */
-    val VALID: IntRange = QUERY_PROCESS..PROCESS_OVERVIEW
+    val VALID: IntRange = QUERY_PROCESS..DEVICE_NETWORK_DETAIL
 
     fun nameOf(typeCode: Int): String = when (typeCode) {
         QUERY_PROCESS -> "QUERY_PROCESS"
@@ -402,6 +411,7 @@ object LinuxRequestType {
         DEVICE_SNAPSHOT -> "DEVICE_SNAPSHOT"
         DEVICE_EXTENDED_SNAPSHOT -> "DEVICE_EXTENDED_SNAPSHOT"
         PROCESS_OVERVIEW -> "PROCESS_OVERVIEW"
+        DEVICE_NETWORK_DETAIL -> "DEVICE_NETWORK_DETAIL"
         else -> "UNKNOWN($typeCode)"
     }
 }
@@ -445,8 +455,11 @@ object LinuxControlCode {
     /** 写一份精简 native 内存转储：arg = pid, start_ticks, 输出路径。 */
     const val MEM_DUMP = 10
 
+    /** SELinux 模式：arg = get / enforcing / permissive / disabled。 */
+    const val SELINUX_MODE = 11
+
     /** 合法范围。 */
-    val VALID: IntRange = KILL_PROCESS..MEM_DUMP
+    val VALID: IntRange = KILL_PROCESS..SELINUX_MODE
 
     fun nameOf(code: Int): String = when (code) {
         KILL_PROCESS -> "KILL_PROCESS"
@@ -459,6 +472,7 @@ object LinuxControlCode {
         SCHED_INFO -> "SCHED_INFO"
         WAIT_CHAIN -> "WAIT_CHAIN"
         MEM_DUMP -> "MEM_DUMP"
+        SELINUX_MODE -> "SELINUX_MODE"
         else -> "UNKNOWN($code)"
     }
 }
@@ -595,6 +609,14 @@ data class LinuxPacket(
         }
 
     fun infoOf(key: String): String? = info[key]
+
+    /**
+     * 后端实现版本：查询能力（typeCode=2）返回的 `backendVersion`。
+     *
+     * 这是 ELF 采集逻辑的版本，不是协议版本；老后端没有这个键时为 null。
+     */
+    val backendVersion: Int?
+        get() = info["backendVersion"]?.toIntOrNull()
 
     /**
      * 某一类型的全部设备。
@@ -741,6 +763,14 @@ object LinuxProtocol {
      */
     fun buildDeviceExtendedSnapshot(seq: Long): String =
         "$REQ_PREFIX $seq ${LinuxRequestType.DEVICE_EXTENDED_SNAPSHOT} 0x0"
+
+    /**
+     * 组一个网络扩展快照请求：`REQ <seq> 8 0x0`。
+     *
+     * 与设备扩展快照同一套“按需取、不带参数”的通道；只有网络页打开时才发。
+     */
+    fun buildDeviceNetworkDetail(seq: Long): String =
+        "$REQ_PREFIX $seq ${LinuxRequestType.DEVICE_NETWORK_DETAIL} 0x0"
 
     /**
      * 组一个控制请求：`REQ <seq> 3 0x0 <code> [arg]`
@@ -1318,6 +1348,12 @@ class LinuxService : Service(), ILinuxServiceApi {
     /** 保护 nextSeq / pending / activePending 三件套。 */
     private val requestLock = Any()
 
+    /**
+     * 请求串行锁：整条通道只有一个接收槽，两个请求并发会互相把对方的包打断。
+     * 性能轮询与按需的网络扩展快照可能来自不同线程，必须在这里排队。
+     */
+    private val exchangeLock = Any()
+
     /** 请求序号，从 1 开始递增（0 保留给"无序号"的突发调试）。 */
     private var nextSeq = 0L
 
@@ -1382,6 +1418,7 @@ class LinuxService : Service(), ILinuxServiceApi {
             .takeIf {
                 it == UpstreamIdentityMode.AUTO ||
                     it == UpstreamIdentityMode.SHELL ||
+                    it == UpstreamIdentityMode.ADB_SHELL ||
                     it == UpstreamIdentityMode.ROOT
             } ?: UpstreamIdentityMode.AUTO
 
@@ -1551,29 +1588,41 @@ class LinuxService : Service(), ILinuxServiceApi {
         // auto ：能力优先，Shizuku（shell 或 root 都算）-> su -> 应用身份。
         if (privilegedMode) {
 
-            when (identityMode) {
+            // ADB Shell 通道：服务端是用户通过 adb 拉起的独立进程，UID 由 adb shell 决定。
+            // 这条通道不能用 Shizuku / su 兜底，否则设置页写 ADB(Shell)、进程却是别的身份。
+            if (identityMode == UpstreamIdentityMode.ADB_SHELL) {
 
-                UpstreamIdentityMode.SHELL -> {
+                if (startWithAdbShell(command, elf)) return true
 
-                    if (startWithShizuku(command, elf, requireRoot = false)) return true
+                append(AppStrings.s(R.string.lsvc_adb_shell_fallback))
 
-                    append(AppStrings.s(R.string.lsvc_shizuku_uid2000_fallback))
-                }
+                // 不 return：让下面统一的"应用自身 UID"兜底继续跑，至少保证后端能被拉起
+            } else {
 
-                UpstreamIdentityMode.ROOT -> {
+                when (identityMode) {
 
-                    if (startWithShizuku(command, elf, requireRoot = true)) return true
+                    UpstreamIdentityMode.SHELL -> {
 
-                    if (startWithRoot(command, elf)) return true
+                        if (startWithShizuku(command, elf, requireRoot = false)) return true
 
-                    append(AppStrings.s(R.string.lsvc_shizuku_root_failed_fallback))
-                }
+                        append(AppStrings.s(R.string.lsvc_shizuku_uid2000_fallback))
+                    }
 
-                else -> {
+                    UpstreamIdentityMode.ROOT -> {
 
-                    if (startWithShizuku(command, elf, requireRoot = false)) return true
+                        if (startWithShizuku(command, elf, requireRoot = true)) return true
 
-                    if (startWithRoot(command, elf)) return true
+                        if (startWithRoot(command, elf)) return true
+
+                        append(AppStrings.s(R.string.lsvc_shizuku_root_failed_fallback))
+                    }
+
+                    else -> {
+
+                        if (startWithShizuku(command, elf, requireRoot = false)) return true
+
+                        if (startWithRoot(command, elf)) return true
+                    }
                 }
             }
         }
@@ -1602,6 +1651,49 @@ class LinuxService : Service(), ILinuxServiceApi {
 
             false
         }
+    }
+
+    /**
+     * 用本应用自己的 ADB Shell 服务端起后端。
+     *
+     * 服务端 UID 可能是 2000（普通 adb）或 0（adb root）；这里不挑身份，
+     * 只把用户实际拉起的服务端身份原样报给调试页。
+     *
+     * @return true = 已起并开始读输出；false = 服务端没在跑 / 启动失败
+     */
+    private fun startWithAdbShell(command: List<String>, elf: File): Boolean {
+
+        val status = AdbShellManager.refreshStatus(force = true)
+
+        if (!status.available) {
+            append(AppStrings.s(R.string.lsvc_adb_shell_unavailable))
+            return false
+        }
+
+        val process = try {
+            AdbShellManager.newShellProcess(command)
+        } catch (e: Throwable) {
+            append(
+                AppStrings.s(
+                    R.string.lsvc_adb_shell_spawn_failed,
+                    "${e.javaClass.simpleName}: ${e.message ?: ""}"
+                )
+            )
+            null
+        } ?: return false
+
+        backend = process
+        backendPrivileged = true
+
+        backendIdentityText = "uid=${status.uid}"
+
+        append(AppStrings.s(R.string.lsvc_started_as_identity, backendIdentityText, elf.absolutePath))
+
+        startReader(process)
+
+        Log.i(TAG, "Linux backend 已以 ADB Shell 服务端的 ${backendIdentityText} 启动")
+
+        return true
     }
 
     /**
@@ -1992,6 +2084,53 @@ class LinuxService : Service(), ILinuxServiceApi {
     }
 
     /**
+     * 取一包网络扩展快照（typeCode=8，网络页 / 网络详细信息页按需用）。
+     *
+     * 请求 `REQ <seq> 8 0x0`，没有附加参数。应答全是 D/F 行，按接口节点
+     * 给 SSID / 链路代际 / 信号 / 无线协商速率。这里只负责收发，
+     * “什么时候取、缓存多久”由页面管理器决定。
+     *
+     * @return 完整包；后端没就绪 / 超时 / 老后端回 UNSUPPORTED → null
+     */
+    fun networkDetailSnapshotPacket(timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS): LinuxPacket? {
+
+        if (!isBackendReady) {
+            append(AppStrings.s(R.string.lsvc_defer_device_ext))
+
+            return null
+        }
+
+        val seq = nextSeqOf()
+
+        val packet = exchange(
+            seq,
+            LinuxProtocol.buildDeviceNetworkDetail(seq),
+            LinuxRequestType.DEVICE_NETWORK_DETAIL,
+            0L,
+            timeoutMs
+        )
+
+        if (packet != null && !packet.isOk) {
+            append(
+                AppStrings.s(
+                    R.string.lsvc_device_ext_discarded,
+                    packet.failureReason ?: packet.summary()
+                )
+            )
+        }
+
+        return packet
+    }
+
+    /**
+     * 清洗好的网络扩展数据：node → [NetworkDetailSnapshot]。
+     *
+     * 页面只需要这一张表，不直接拼请求、不解析 D/F 行。
+     */
+    fun networkDetailSnapshot(timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS): Map<String, NetworkDetailSnapshot>? =
+        NetworkDetailSnapshot.from(networkDetailSnapshotPacket(timeoutMs))
+
+    /**
      * 取一次进程快照。
      *
      * 请求措辞：`REQ <seq> 1 <maskHex> <scope>` —— 第 5 个字段是范围，
@@ -2273,6 +2412,20 @@ class LinuxService : Service(), ILinuxServiceApi {
         typeCode: Int,
         mask: Long,
         timeoutMs: Long
+    ): LinuxPacket? = synchronized(exchangeLock) {
+
+        exchangeLocked(seq, requestText, typeCode, mask, timeoutMs)
+    }
+
+    /**
+     * [exchange] 的实际实现；调用方已持有 [exchangeLock]。
+     */
+    private fun exchangeLocked(
+        seq: Long,
+        requestText: String,
+        typeCode: Int,
+        mask: Long,
+        timeoutMs: Long
     ): LinuxPacket? {
 
         if (!isProcessAlive(backend)) {
@@ -2384,7 +2537,8 @@ class LinuxService : Service(), ILinuxServiceApi {
             // 否则要白等满一个超时。设备扩展快照（6）与 5 是同一套收包约定，
             // 必须一起放进来 —— 漏了它，count>0 的成功包会被当成"以包头收尾"的半包。
             if (header.typeCode == LinuxRequestType.DEVICE_SNAPSHOT ||
-                header.typeCode == LinuxRequestType.DEVICE_EXTENDED_SNAPSHOT
+                header.typeCode == LinuxRequestType.DEVICE_EXTENDED_SNAPSHOT ||
+                header.typeCode == LinuxRequestType.DEVICE_NETWORK_DETAIL
             ) {
 
                 if (header.status != LinuxPacketStatus.OK || header.count <= 0) {
