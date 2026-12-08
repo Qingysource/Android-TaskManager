@@ -8,7 +8,31 @@ Android 7.0（API 24）及以上的设备监控与进程管理应用。界面使
 
 应用不联网：不访问互联网、不连接远程服务器，也不包含广告、统计、遥测、崩溃上报或在线检查更新。唯一使用套接字的地方是 ADB Shell 的本机回环通道（`127.0.0.1`），数据不会离开设备。
 
+## About
+
+Android TaskManager is an independent Android system monitoring and process management application, inspired by the design philosophy, functionality, and user experience of Windows Task Manager.
+
+It brings a familiar desktop-style task management experience to Android, implemented independently using native Android technologies and APIs.
+
+This project is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
+
+Windows and Windows Task Manager are trademarks of Microsoft Corporation.
+
+## Trademarks and Disclaimer
+
+Android TaskManager is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
+
+Windows and Microsoft are trademarks of Microsoft Corporation.
+
+References to Windows Task Manager are made solely to describe general functionality and design inspiration. All product names and trademarks belong to their respective owners.
+
 ## 简体中文版
+
+### 商标与声明
+
+本软件参考 Windows TaskManager（Windows 任务管理器）的设计理念与交互方式，但它是独立开发的开源项目，不是微软的软件，也不代表微软，与 Microsoft Corporation 没有隶属、背书或赞助关系。
+
+Windows 是微软的产品商标，Windows TaskManager 是 Microsoft Corporation 的商标。文中提及 Windows TaskManager 仅用于说明功能与设计参考；所有产品名称和商标归各自权利人所有。
 
 ### 功能状态
 
