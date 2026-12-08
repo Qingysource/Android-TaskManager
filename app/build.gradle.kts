@@ -1,6 +1,25 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+}
+
+/*
+ * 正式版签名材料放在工程根目录的 keystore.properties（已被 .gitignore 忽略）：
+ *   storeFile=release.jks
+ *   storePassword=...
+ *   keyAlias=...
+ *   keyPassword=...
+ * 文件不存在时 release 仍然可以 assemble（产出 unsigned APK），
+ * 只是不能直接安装/上架；需要正式包时再补这个文件。
+ */
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -19,6 +38,17 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         // 调试版：保留调试符号与断点能力，不做 R8 优化。
         debug {
@@ -31,6 +61,11 @@ android {
         // 正式发布版：开启 R8 全量优化；对外发布只使用这一份产物。
         release {
             isDebuggable = false
+            signingConfig = signingConfigs.findByName("release")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             optimization {
                 enable = true
                 // 注意：不要在这里设置 packageScope。

@@ -547,6 +547,22 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
 
+        // 系统语言/深浅色都会走到这里。表头与明细脚注是 Service 缓存的本地化文本，
+        // 必须随配置一起失效；否则 Activity 已经切成新语言，Service 仍显示旧表头。
+        detailColumnsCache = null
+
+        synchronized(detailLock) {
+            detailNote = when {
+                detailRows.isEmpty() -> AppStrings.s(R.string.svc_rows_empty_waiting)
+                !detailRowsFromSnapshot -> AppStrings.s(R.string.svc_rows_from_upstream, detailRows.size)
+                else -> AppStrings.s(R.string.svc_rows_count, detailRows.size)
+            }
+        }
+
+        // 通知渠道名只在创建时写入系统；同名渠道重新提交即可更新名称/说明，
+        // 用户自己调过的通知重要性不会被覆盖。
+        createServiceChannelIfNeeded(force = true)
+
         refreshServiceNotification(force = true)
     }
 
@@ -1911,8 +1927,20 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     //   2) 排序：UIService。页面点表头只上报列 id，真正重排发生在下一次刷新；
     //   3) 定时刷新：UIService。间隔来自设置"实时更新速度"，见 startPolling() 的 tick。
 
+    /**
+     * 列定义缓存。
+     *
+     * 表头是本地化文案，而 Service 的生命周期跨系统语言切换；如果只在构造时取一次，
+     * 切换语言后表头会一直停留在旧语言。缓存本身保留（每行都要遍历列，不能每次重建），
+     * 但 [onConfigurationChanged] 会把它清空，下一次访问按新语言重建。
+     */
+    private var detailColumnsCache: List<DetailColumn>? = null
+
     /** 全部列的定义：表头文案、列宽、按数值还是按字符串排序。 */
-    private val detailColumns: List<DetailColumn> = listOf(
+    private val detailColumns: List<DetailColumn>
+        get() = detailColumnsCache ?: buildDetailColumns().also { detailColumnsCache = it }
+
+    private fun buildDetailColumns(): List<DetailColumn> = listOf(
         DetailColumn(DetailColumnId.NAME, AppStrings.s(R.string.dcol_name), numeric = false, width = 180),
         // 包名列比原来宽 60：现在这一格是"包名（应用名）"，例如 com.android.settings（设置）
         DetailColumn(DetailColumnId.PACKAGE_NAME, AppStrings.s(R.string.dcol_package), numeric = false, width = 220),
@@ -2379,13 +2407,17 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         refreshServiceNotification()
     }
 
-    /** 建常驻通知渠道（Android 8 起通知必须归属渠道；IMPORTANCE_LOW = 不出声、不弹横幅）。 */
-    private fun createServiceChannelIfNeeded() {
+    /** 建常驻通知渠道（Android 8 起通知必须归属渠道；IMPORTANCE_LOW = 不出声、不弹横幅）。
+     *
+     * [force] = true 时即使渠道已存在也重新提交一次，用来在系统语言切换后更新渠道名称与说明；
+     * 不会改变用户手动调整过的重要性、声音等设置。
+     */
+    private fun createServiceChannelIfNeeded(force: Boolean = false) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
 
         val manager = getSystemService(NotificationManager::class.java) ?: return
 
-        if (manager.getNotificationChannel(serviceChannelId) != null) return
+        if (!force && manager.getNotificationChannel(serviceChannelId) != null) return
 
         manager.createNotificationChannel(
             NotificationChannel(

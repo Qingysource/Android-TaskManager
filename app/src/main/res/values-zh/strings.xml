@@ -123,10 +123,10 @@
     <string name="perf_send_receive">发送: %1$s  接收: %2$s</string>
     <string name="perf_seconds_short">%1$s 秒</string>
     <string name="perf_minutes_short">%1$s 分钟</string>
-    <string name="perf_window_paused">利用率 % (已暂停)</string>
-    <string name="perf_window_30">30 秒内的利用率 %</string>
-    <string name="perf_window_60">60 秒内的利用率 %</string>
-    <string name="perf_window_240">4 分钟内的利用率 %</string>
+    <string name="perf_window_paused">利用率百分比（已暂停）</string>
+    <string name="perf_window_30">利用率百分比（最近 30 秒）</string>
+    <string name="perf_window_60">利用率百分比（最近 60 秒）</string>
+    <string name="perf_window_240">利用率百分比（最近 4 分钟）</string>
 
     <!-- ========== 通用 ========== -->
     <string name="common_back">返回</string>

@@ -1616,14 +1616,6 @@ internal fun openDumpFolder(context: Context, filePath: String) {
     }
 }
 
-/** 字节数转人看的单位（转储结果里显示大小用）。 */
-private fun formatByteCount(bytes: Long): String = when {
-    bytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
-    bytes >= 1024L * 1024L -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
-    bytes >= 1024L -> String.format("%.1f KB", bytes / 1024.0)
-    else -> "$bytes B"
-}
-
 /** 详细信息页的对话框外壳（与设置页的 SettingsDialog 是同一套样子，只换了尺寸细节）。
  *
  * 同一份内容、两种渲染：

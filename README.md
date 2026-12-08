@@ -275,6 +275,26 @@ gradlew.bat --stop
 gradlew.bat :app:testDebugUnitTest
 ```
 
+正式发布版（release）：
+
+- `app/build.gradle.kts` 里有独立的 `release` 构建类型：`debuggable=false`、R8 全量优化；`app/proguard-rules.pro` 保留了 `app_process` 入口和 Shizuku 反射调用所需的类名。
+- 签名材料不提交到仓库。在工程根目录放 `keystore.properties`（已被 `.gitignore` 忽略）：
+
+```properties
+storeFile=release.jks
+storePassword=你的密码
+keyAlias=你的别名
+keyPassword=你的密码
+```
+
+```bash
+gradlew.bat :app:assembleRelease --offline
+# 有 keystore.properties：app/build/outputs/apk/release/app-release.apk
+# 没有签名文件：app-release-unsigned.apk（只能构建，不能直接安装/上架）
+```
+
+每次对外发布前请同步修改 `versionCode` 和 `versionName`；Android 不允许同一个 `versionCode` 重复上架。
+
 修改 C 代码时的构建注意事项：
 
 - CMake 直接把 ELF 输出到 `src/main/jniLibs/<abi>/`，而 AGP 的 `merge*JniLibFolders` 在构建早期对该目录做快照。只改 C 的构建可能把旧 ELF 打进 APK。
@@ -322,7 +342,7 @@ app/src/main/
 | ABI | `arm64-v8a` + `x86_64` |
 | 后端 | CMake 3.22，`-Os -g0 -Wl,--gc-sections`，零第三方依赖 |
 | 提权 | Root（`su -c id` 探测，带超时）、Shizuku 13.1.5、ADB Shell 回环通道 |
-| 发布 | R8 全量优化开启；不要设置 `packageScope`，它会启用实验性的 gradual shrinking |
+| 发布 | R8 全量优化开启；签名通过可选的 `keystore.properties` 配置；不要设置 `packageScope`，它会启用实验性的 gradual shrinking |
 
 ### 后续工作
 
@@ -602,6 +622,26 @@ Run unit tests:
 gradlew.bat :app:testDebugUnitTest
 ```
 
+Release build:
+
+- `app/build.gradle.kts` defines a separate `release` build type: `debuggable=false` and full R8 optimization. `app/proguard-rules.pro` keeps the `app_process` entry classes and the Shizuku classes reached through reflection.
+- Signing material is never committed. Put `keystore.properties` in the project root (already ignored by `.gitignore`):
+
+```properties
+storeFile=release.jks
+storePassword=your-password
+keyAlias=your-alias
+keyPassword=your-password
+```
+
+```bash
+gradlew.bat :app:assembleRelease --offline
+# With keystore.properties: app/build/outputs/apk/release/app-release.apk
+# Without it: app-release-unsigned.apk (builds, but cannot be installed or published)
+```
+
+Bump `versionCode` and `versionName` before every public release; the same `versionCode` cannot be uploaded twice.
+
 Notes for C changes:
 
 - CMake writes the ELF directly into `src/main/jniLibs/<abi>/`, while AGP's `merge*JniLibFolders` snapshots that folder early in the build. A C-only change may ship the previous ELF.
@@ -649,7 +689,7 @@ app/src/main/
 | ABIs | `arm64-v8a` + `x86_64` |
 | Backend | CMake 3.22, `-Os -g0 -Wl,--gc-sections`, no third-party dependencies |
 | Privilege | Root (`su -c id` probe with timeout), Shizuku 13.1.5, ADB Shell loopback channel |
-| Release | R8 full optimization enabled; do not set `packageScope`, which enables experimental gradual shrinking |
+| Release | R8 full optimization; optional signing via `keystore.properties`. Do not set `packageScope`, which enables experimental gradual shrinking |
 
 ### Roadmap
 
