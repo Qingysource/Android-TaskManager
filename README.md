@@ -1,8 +1,8 @@
-# Android TaskManager
+# Task Manager For Android
 
 [English](#english-version) | [简体中文](#简体中文版)
 
-Android 7.0（API 24）及以上的设备监控与进程管理应用。界面使用 Jetpack Compose（Material 3），数据由独立的 C 后端读取 `/proc`、`/sys`、`/proc/iomem` 等内核接口，而不是只依赖 `ActivityManager` 的摘要数据。
+Android 11.0（API 30）及以上的设备监控与进程管理应用。界面使用 Jetpack Compose（Material 3），数据由独立的 C 后端读取 `/proc`、`/sys`、`/proc/iomem` 等内核接口，而不是只依赖 `ActivityManager` 的摘要数据。
 
 应用支持 Root、Shizuku、ADB Shell 三种提权通道；没有提权条件时仍可运行，但只能看到应用自身 UID 可见的数据。
 
