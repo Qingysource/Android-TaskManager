@@ -111,6 +111,7 @@ import com.android.taskmanager.DetailColumnId
 import com.android.taskmanager.ProcessActionResult
 import com.android.taskmanager.ProcessKillTarget
 import com.android.taskmanager.ProcessDumpResult
+import com.android.taskmanager.KernelDumpMode
 import com.android.taskmanager.ProcessSchedInfo
 import com.android.taskmanager.ProcessWaitChain
 import com.android.taskmanager.ProcessWaitEntry
@@ -291,6 +292,11 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         /** 内存转储落到共享存储的哪个目录（`/storage/emulated/<用户 id>/Download`）。 */
         private const val DUMP_DIRECTORY_NAME = "dump"
+
+        /** 内核转储固定写到 /data/local/tmp；共享存储对整机可见，不适合放内核内存。 */
+        private const val KERNEL_DUMP_DIRECTORY = "/data/local/tmp/LiveKernelDumps"
+
+        private const val KERNEL_DUMP_FILE_NAME = "livedump.DMP"
 
         /** 当前运行的实例；未启动 / 已销毁时为 null。 */
         @Volatile
@@ -1176,7 +1182,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      *
      * 这里只做"进程启动就要用"的两件事：主题、轮询间隔（含"已暂停"）。
      * 窗口置顶 / 无障碍通路在运行中由 [onSettingChanged] 立即建窗或收窗；
-     * 内存转储四项是"整机 / 分页"策略，目前还没有消费端（只有详情页按需转储单个进程），
+     * 内存转储两项是"整机 / 分页"策略，目前还没有消费端（只有详情页按需转储单个进程），
      * 所以启动时不从这里下发。
      */
     private fun applySettingsToRuntime(values: SettingsValues) {
@@ -1193,9 +1199,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         if (interval > 0L) startPolling(interval) else stopPolling()
 
-        // TODO(预留): 使用时最小化 / 最小化时隐藏 -> 由 Compose 窗口层读取本快照实现
-        // TODO(预留): 整机 / 分页内存转储四项 -> 等对应策略接入后从这里下发
-        //            （单进程按需转储已由 dumpDetailProcessMemory() 提供，不走这四项设置）
+        // 「使用时最小化」由 Compose 窗口层读取本快照实现：
+        // 进程页的「切换到」先拉起目标应用，再按设置隐藏当前 Activity / 收起顶层浮窗。
+        // TODO(预留): 整机 / 分页内存转储两项 -> 等对应策略接入后从这里下发
+        //            （单进程按需转储已由 dumpDetailProcessMemory() 提供，不走这两项设置）
     }
 
     /**
@@ -1874,7 +1881,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     //   用途：按时间线展示应用的资源使用历史
     //   上游：Android 通道（UsageStats，需要 PACKAGE_USAGE_STATS 特殊授权）+ 本服务的采样缓存
     //   对外：IPageDataApi.appHistoryBegin() / appHistoryTable()
-    //   状态：已接入；分页读取由 appHistoryBegin() + appHistoryTable() 完成
+    //   状态：已接入；应用历史页按 showAllProcessHistory 决定是否只显示非系统应用
 
     // ── 页面数据区 · 启动应用（StartupAppScreen）──────────────────
     //   用途：开机自启 / 后台拉起项的管理
@@ -1883,10 +1890,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     //   状态：已接入；按包 / 组件聚合并给出启动项状态
 
     // ── 页面数据区 · 用户（UsersScreen）───────────────────────────
-    //   用途：系统用户 / 账户列表（设置项 showFullAccountName 预留，页面暂未接入）
+    //   用途：系统用户 / 账户列表（设置项 showFullAccountName 控制用户行标题）
     //   上游：Android 通道（UserManager）+ Linux 通道（/etc/passwd，需权限）
     //   对外：IPageDataApi.usersTable()
-    //   状态：已接入；showFullAccountName 目前只落盘，页面尚未按它裁剪显示
+    //   状态：已接入；用户页按 showFullAccountName 显示「用户名（用户 N）」或「用户 N」
 
     // ── 页面数据区 · 详细信息（DetailsScreen）─────────────────────
     //   用途：一张"进程属性表"——每一列是一个统计信息，每一行是一个进程
@@ -5566,6 +5573,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         12 -> AppStrings.s(R.string.svc_out_of_memory)
         22 -> AppStrings.s(R.string.svc_bad_argument)
         30 -> AppStrings.s(R.string.svc_read_only_fs)
+        28 -> AppStrings.s(R.string.svc_no_space)
         else -> AppStrings.s(R.string.svc_errno_generic, errno)
     }
 
@@ -7161,7 +7169,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /**
      * 写一份精简 native 内存转储。
      *
-     * 落在**共享存储**的 Download 下（`/storage/emulated/<用户 id>/Download/…`），
+     * 落在**共享存储**根下的 `dump/`（`/storage/emulated/<用户 id>/dump/进程名.DMP`），
      * 用户拔线用文件管理器就能拿到；`Environment.getExternalStorageDirectory()`
      * 在机主（用户 0）上就是 `/storage/emulated/0`，多用户 / 分身会自动给出对应目录，
      * 不把 0 写死。
@@ -7173,7 +7181,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 大小直接用后端回包的 bytes，不靠 `File.length()`：Android 11+ 没拿到
      * 全盘权限时，应用读别的目录里的文件会被当成 0 字节，那会把成功的转储误报成空文件。
      */
-    override fun dumpDetailProcessMemory(pid: Int, startTicks: Long): ProcessDumpResult {
+    override fun dumpDetailProcessMemory(pid: Int, startTicks: Long, name: String): ProcessDumpResult {
 
         if (pid <= 0 || startTicks < 0L) {
             return ProcessDumpResult(false, reason = AppStrings.s(R.string.svc_no_start_time))
@@ -7186,9 +7194,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 应用这边不去 mkdir，也不去申请存储权限 —— shell / root 模式下不需要。
         val directory = File(Environment.getExternalStorageDirectory(), DUMP_DIRECTORY_NAME)
 
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-
-        val file = File(directory, "taskmanager_${pid}_$stamp.dmp")
+        val file = File(directory, processDumpFileName(name, pid))
 
         val packet = linux.memoryDump(pid, startTicks, file.absolutePath, LinuxService.MEMORY_DUMP_TIMEOUT_MS)
 
@@ -7218,6 +7224,87 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             path = file.absolutePath,
             bytes = packet.info["bytes"]?.trim()?.toLongOrNull() ?: 0L,
             segments = packet.info["segments"]?.trim()?.toIntOrNull() ?: 0
+        )
+    }
+
+    /**
+     * 创建实时内核内存转储。
+     *
+     * 只有 kthreadd 的菜单会走到这里。后端以 root / shell 身份打开 /proc/kcore：
+     * - FULL：按 ELF 程序头逐段复制内核内存，写成可被 crash / gdb 读取的 ELF core；
+     * - STACK：遍历 /proc/<pid>/task/<tid>/stack，导出所有内核线程栈的文本。
+     *
+     * 内核没有开放 /proc/kcore、ELF 头不合法或一段都读不出来时，后端回 UNSUPPORTED，
+     * 这里统一翻成「当前内核不支持内核实时转储」，而不是拿 errno 兜圈子。
+     *
+     * 输出固定放在 `/data/local/tmp/LiveKernelDumps/livedump.DMP`（重名时
+     * `livedump (2).DMP`），不写共享存储：内核内存对整机敏感，不能放在
+     * 任何应用都能浏览的目录里。
+     */
+    override fun dumpKernelMemory(mode: KernelDumpMode): ProcessDumpResult {
+
+        val linux = LinuxService.instanceOrNull()
+            ?: return ProcessDumpResult(
+                ok = false,
+                reason = AppStrings.s(R.string.svc_linux_not_ready),
+                kernelMode = mode
+            )
+
+        // 内核内存不能落在共享存储：固定写到 /data/local/tmp/LiveKernelDumps。
+        // 文件名由后端决定（livedump.DMP / livedump (2).DMP …），这里只给基础路径。
+        val file = File(KERNEL_DUMP_DIRECTORY, KERNEL_DUMP_FILE_NAME)
+
+        // bit0 = 低内存时中止；bit1 = 捕获用户页面。
+        // 完整 kcore 的 PT_LOAD 都是内核虚拟地址，bit1 目前只作为后端预留开关传入。
+        val flags = (if (settingsSnapshot.abortOnInsufficientMemory) 1 else 0) or
+            (if (settingsSnapshot.captureUserPages) 2 else 0)
+
+        val packet = linux.kernelDump(mode.code, file.absolutePath, flags)
+
+        if (packet == null) {
+
+            file.delete()
+
+            return ProcessDumpResult(
+                ok = false,
+                reason = AppStrings.s(R.string.svc_linux_no_reply),
+                kernelMode = mode
+            )
+        }
+
+        if (packet.status == LinuxPacketStatus.UNSUPPORTED) {
+
+            file.delete()
+
+            return ProcessDumpResult(
+                ok = false,
+                reason = AppStrings.s(R.string.kernel_dump_unsupported),
+                kernelMode = mode,
+                unsupported = true
+            )
+        }
+
+        if (!packet.isOk) {
+
+            file.delete()
+
+            val errno = packet.info["errno"]?.trim()?.toIntOrNull() ?: 1
+
+            return ProcessDumpResult(
+                ok = false,
+                reason = errnoReason(errno),
+                permissionDenied = errno == 1 || errno == 13,
+                kernelMode = mode
+            )
+        }
+
+        return ProcessDumpResult(
+            ok = true,
+            // 后端可能因为重名改成 livedump (2).DMP，以它回包里的实际路径为准
+            path = packet.info["path"]?.trim().orEmpty().ifBlank { file.absolutePath },
+            bytes = packet.info["bytes"]?.trim()?.toLongOrNull() ?: 0L,
+            segments = packet.info["segments"]?.trim()?.toIntOrNull() ?: 0,
+            kernelMode = mode
         )
     }
 
@@ -8151,5 +8238,33 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
 
         return rows.sortedWith(comparator)
     }
+}
+
+/**
+ * 进程转储文件名：按 Windows 任务管理器习惯用「进程名.DMP」。
+ *
+ * 进程名来自 /proc，可能带斜杠（内核线程）或控制字符；只替换文件系统真正
+ * 不接受的字符，保留 `:`（Android 进程名里的 `pkg:remote` 很常见，共享存储
+ * 的文件系统允许它）。名字为空或全是非法字符时退回 `process_<pid>`。
+ */
+private fun processDumpFileName(name: String, pid: Int): String {
+
+    val replaced = buildString {
+
+        for (ch in name.trim()) {
+
+            append(
+                when {
+                    ch == '/' || ch == '\\' -> '_'
+                    ch.code < 0x20 || ch.code == 0x7f -> '_'
+                    else -> ch
+                }
+            )
+        }
+    }.trim().trim('.')
+
+    val base = replaced.ifEmpty { "process_$pid" }.take(120)
+
+    return "$base.DMP"
 }
 

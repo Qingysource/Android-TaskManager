@@ -95,9 +95,10 @@
  * typeCode = 8  网络扩展快照（网络页 / 网络详细信息页按需用）
  *     请求 `REQ <seq> 8 0x0`，无附加参数。应答为 D/F 行，每个接口一台
  *     NETWORK 设备，带 ssid / link_type / freq_mhz / signal_percent /
- *     wifi_function / link_speed_mbps / active。这些字段都要跑 iw 或
- *     `cmd wifi status`，不放进 typeCode=5 的每帧轮询；只有打开网络页或
- *     网络详细信息页时才取一次，由客户端短期缓存。
+ *     wifi_function / link_speed_mbps / active。无线字段由 NetworkDevice.c
+ *     内部的后台线程轮询 iw / `cmd wifi status` 后缓存，typeCode=5 与
+ *     typeCode=8 都只读这份缓存，不在请求路径上等外部命令；typeCode=8
+ *     额外补 freq_mhz / link_speed_mbps。
  *
  * 未知 typeCode → status=UNSUPPORTED + I error=unsupported request type N。
  *
@@ -267,7 +268,7 @@
  * ELF —— 改了 C 代码却仍看到旧行为时，先看这个数字，避免把"APK 没打进新 ELF"
  * 误判成采集逻辑没改对。
  */
-#define TM_BACKEND_VERSION 7
+#define TM_BACKEND_VERSION 8
 
 #define TM_REQ_QUERY_PROCESS 1
 
@@ -303,12 +304,13 @@
 #define TM_REQ_PROCESS_OVERVIEW 7
 
 /**
- * 网络扩展快照：只给网络页 / 网络详细信息页按需取一次。
+ * 网络扩展快照：给网络页 / 网络详细信息页补频段与无线协商速率。
  *
- * 为什么单开一个 typeCode：SSID、802.11 代际、信号、无线协商速率都要跑
- * `iw dev <if> link` / `iw dev <if> info` / `cmd wifi status`，每帧约 0.15 秒。
- * 这些值变化慢，不该拖住 0.5 秒的性能轮询；放进 typeCode=5 会让每次设备快照
- * 都付一遍子进程开销。请求 `REQ <seq> 8 0x0`，应答全是 D/F 行。
+ * SSID、802.11 代际、信号、频段、协商速率都要跑
+ * `iw dev <if> link` / `iw dev <if> info` / `cmd wifi status`。这些慢字段
+ * 现在由 NetworkDevice.c 的后台线程统一轮询并缓存，typeCode=5 与 8 都只读缓存；
+ * 单开 typeCode=8 是为了把 freq_mhz / link_speed_mbps 留给详情页，
+ * 不再让每帧基础快照多背两列。请求 `REQ <seq> 8 0x0`，应答全是 D/F 行。
  */
 #define TM_REQ_DEVICE_NETWORK_DETAIL 8
 
@@ -354,6 +356,16 @@
  * setenforce 命令：Android 镜像不保证带该工具，后端 ELF 直接读写节点即可。
  */
 #define TM_CTL_SELINUX_MODE 11
+
+/**
+ * 实时内核转储：arg1 = mode（1 完整 / 2 内核栈）, arg2 = 输出路径, arg3 = flags。
+ * flags bit0 = 低内存时中止，bit1 = 捕获用户页面。
+ *
+ * 完整模式读 /proc/kcore 的 ELF 程序头，只复制 PT_LOAD 段；内核没开放
+ * /proc/kcore 或 ELF 头不合法时回 UNSUPPORTED，由界面显示
+ * 「当前内核不支持内核实时转储」。
+ */
+#define TM_CTL_KERNEL_DUMP 12
 
 #define TM_STATUS_OK 0
 

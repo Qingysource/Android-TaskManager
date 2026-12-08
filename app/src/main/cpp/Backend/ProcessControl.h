@@ -86,4 +86,21 @@ int pc_wait_chain(int pid, char lines[PC_WAIT_THREAD_MAX][PC_WAIT_LINE_MAX]);
 bool pc_mem_dump(int pid, long long start_ticks, const char *path,
                  long long *bytes, int *segments, int *errno_out);
 
+/**
+ * 创建实时内核内存转储。
+ *
+ * @param mode        1 = 完整（/proc/kcore 的 PT_LOAD 段）, 2 = 内核栈（/proc/<pid>/task/<tid>/stack）
+ * @param path        输出文件绝对路径
+ * @param flags       bit0 = 低内存时中止，bit1 = 捕获用户页面
+ * @param bytes       实际写入的字节数
+ * @param segments    写入的段数（完整模式）/ 收集的线程栈数（栈模式）
+ * @param errno_out   失败原因
+ * @param actual_path 实际落盘路径（重名时可能是 livedump (2).DMP），调用方负责给足缓冲
+ * @param unsupported 非 0 表示内核没有开放 /proc/kcore 或读不出内核段，
+ *                    上层应显示「当前内核不支持内核实时转储」
+ */
+bool pc_kernel_dump(int mode, const char *path, int flags, long long *bytes,
+                    int *segments, int *errno_out, int *unsupported,
+                    char *actual_path, size_t actual_path_size);
+
 #endif /* TM_PROCESS_CONTROL_H */

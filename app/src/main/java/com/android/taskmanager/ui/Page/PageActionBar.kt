@@ -22,14 +22,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.collectAsState
 import com.android.taskmanager.manager.PageManagers
@@ -95,21 +93,8 @@ internal fun PageActionBar(
                         val manager = remember { PageManagers.startup() }
                         val state by manager.toolbar.collectAsState()
 
-                        state.bootUptimeMs?.let { uptime ->
-                            Text(
-                                text = AppStrings.s(
-                                    R.string.startup_uptime,
-                                    formatBootUptime(uptime)
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-
-                            Spacer(Modifier.width(8.dp))
-                        } ?: Spacer(Modifier.weight(1f))
+                        // 开机时长已由启动应用页画在表格上方，这里只把按钮留在右侧。
+                        Spacer(Modifier.weight(1f))
 
                         StartupAppToolbarIcons(
                             state = state,

@@ -980,3 +980,706 @@ bool pc_mem_dump(int pid, long long start_ticks, const char *path,
 
     return true;
 }
+
+// ============================================================
+// 实时内核转储
+// ============================================================
+
+/** /proc/kcore 最多接受多少个 PT_LOAD 段（正常内核几十到几百段）。 */
+#define PC_KERNEL_SEGMENT_MAX 4096
+
+/** 完整内核转储的单段读取块；太小会放大 pread 次数，太大占内存。 */
+#define PC_KERNEL_READ_CHUNK (256 * 1024)
+
+/** 内核栈文本的上限，避免个别内核把 /proc 遍历成无底洞。 */
+#define PC_KERNEL_STACK_MAX_BYTES (64LL * 1024 * 1024)
+
+/** 内核栈最多收集多少条线程。 */
+#define PC_KERNEL_STACK_MAX_TASKS 65536
+
+/** arm64 / x86_64 的用户空间上界；低于它的段属于用户页面。 */
+#define PC_USER_SPACE_LIMIT 0x0000800000000000ULL
+
+/** 一条 /proc/kcore 程序头对应的待复制段。 */
+typedef struct {
+    uint64_t source_offset;
+    uint64_t vaddr;
+    uint64_t filesz;
+    uint64_t memsz;
+    uint32_t flags;
+} PcKernelSegment;
+
+/** 读 /proc/meminfo 的 MemAvailable（KB）；读不到返回 -1。 */
+static long long pc_mem_available_kb(void)
+{
+    char text[1024];
+
+    if (pc_read_file("/proc/meminfo", text, (int) sizeof(text)) <= 0) {
+        return -1;
+    }
+
+    const char *key = strstr(text, "MemAvailable:");
+
+    if (key == NULL) {
+        return -1;
+    }
+
+    key += strlen("MemAvailable:");
+
+    while (*key == ' ' || *key == '\t') {
+        key++;
+    }
+
+    return (long long) strtoll(key, NULL, 10);
+}
+
+/** 低内存中止开关：可用内存低于 256 MB 时直接拒绝，不开始写大文件。 */
+static bool pc_kernel_memory_allows(int flags, int *errno_out)
+{
+    if ((flags & 1) == 0) {
+        return true;
+    }
+
+    long long available = pc_mem_available_kb();
+
+    if (available >= 0 && available < 256 * 1024LL) {
+
+        *errno_out = ENOMEM;
+
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * 打开内核转储输出文件，按 Windows 习惯处理重名：
+ * livedump.DMP → livedump (2).DMP → livedump (3).DMP …
+ *
+ * 用 O_EXCL 创建，命名和落盘是一个原子动作；/data/local/tmp 下的目录
+ * 普通应用可能读不到，所以重名判断必须在后端（root/shell）里做。
+ */
+static int pc_kernel_open_unique(const char *path, char *actual, size_t actual_size)
+{
+    if (actual_size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    snprintf(actual, actual_size, "%s", path);
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+    if (fd >= 0) {
+        return fd;
+    }
+
+    if (errno != EEXIST) {
+        return -1;
+    }
+
+    const char *slash = strrchr(path, '/');
+    const char *dot = strrchr(path, '.');
+
+    if (dot == NULL || (slash != NULL && dot < slash)) {
+        dot = path + strlen(path);
+    }
+
+    size_t stem_length = (size_t) (dot - path);
+    const char *extension = dot;
+
+    for (int index = 2; index <= 999; index++) {
+
+        snprintf(actual, actual_size, "%.*s (%d)%s",
+                 (int) stem_length, path, index, extension);
+
+        fd = open(actual, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+        if (fd >= 0) {
+            return fd;
+        }
+
+        if (errno != EEXIST) {
+            return -1;
+        }
+    }
+
+    errno = EEXIST;
+
+    return -1;
+}
+
+/**
+ * 完整模式：把 /proc/kcore 的 PT_LOAD 段重新写成一份紧凑的 ELF core。
+ *
+ * 为什么不是直接 `cp /proc/kcore`：kcore 的程序头按内核虚拟地址布局，
+ * 文件偏移可能大到几十 TB，直接复制会得到一个无法落盘的稀疏巨物；
+ * 这里只按程序头读取段数据，再按顺序重排 offset，输出仍是标准 ELF core，
+ * gdb / crash / readelf 都能按 p_vaddr 还原。
+ */
+static bool pc_kernel_full_dump(const char *path, int flags, long long *bytes,
+                                int *segments, int *errno_out, int *unsupported,
+                                char *actual_path, size_t actual_path_size)
+{
+    *bytes = 0;
+    *segments = 0;
+    *errno_out = 0;
+    *unsupported = 0;
+
+    if (actual_path_size > 0) {
+        actual_path[0] = '\0';
+    }
+
+    if (!pc_kernel_memory_allows(flags, errno_out)) {
+        return false;
+    }
+
+    int kcore_fd = open("/proc/kcore", O_RDONLY | O_CLOEXEC);
+
+    if (kcore_fd < 0) {
+
+        *errno_out = errno;
+
+        // /proc/kcore 不存在、被内核关掉或被 SELinux 整段挡住，都按"不支持"处理
+        *unsupported = 1;
+
+        return false;
+    }
+
+    PcElfHeader elf;
+    memset(&elf, 0, sizeof(elf));
+
+    ssize_t got = pread(kcore_fd, &elf, sizeof(elf), 0);
+
+    if (got < (ssize_t) sizeof(elf) ||
+        elf.ident[0] != 0x7f || elf.ident[1] != 'E' ||
+        elf.ident[2] != 'L' || elf.ident[3] != 'F' ||
+        elf.ident[4] != 2 ||
+        elf.phnum == 0 || elf.phnum > PC_KERNEL_SEGMENT_MAX ||
+        elf.phentsize < sizeof(PcPhdr) || elf.phoff == 0) {
+
+        close(kcore_fd);
+
+        *errno_out = EINVAL;
+        *unsupported = 1;
+
+        return false;
+    }
+
+    size_t ph_size = (size_t) elf.phnum * (size_t) elf.phentsize;
+
+    unsigned char *raw_phdrs = (unsigned char *) malloc(ph_size);
+
+    if (raw_phdrs == NULL) {
+
+        close(kcore_fd);
+
+        *errno_out = ENOMEM;
+
+        return false;
+    }
+
+    got = pread(kcore_fd, raw_phdrs, ph_size, (off_t) elf.phoff);
+
+    if (got < (ssize_t) ph_size) {
+
+        free(raw_phdrs);
+        close(kcore_fd);
+
+        *errno_out = EINVAL;
+        *unsupported = 1;
+
+        return false;
+    }
+
+    PcKernelSegment *list =
+        (PcKernelSegment *) malloc(sizeof(PcKernelSegment) * (size_t) elf.phnum);
+
+    if (list == NULL) {
+
+        free(raw_phdrs);
+        close(kcore_fd);
+
+        *errno_out = ENOMEM;
+
+        return false;
+    }
+
+    int count = 0;
+    long long total = 0;
+
+    for (int i = 0; i < (int) elf.phnum; i++) {
+
+        PcPhdr phdr;
+        memset(&phdr, 0, sizeof(phdr));
+
+        memcpy(&phdr, raw_phdrs + (size_t) i * (size_t) elf.phentsize, sizeof(phdr));
+
+        if (phdr.type != 1 || phdr.filesz == 0 || phdr.memsz == 0) {
+            continue;
+        }
+
+        // 不捕获用户页面时，跳过用户地址空间的段；kcore 通常只有内核段，
+        // 但个别内核也会把低地址映射列进程序头，这里按 vaddr 兜一层。
+        if ((flags & 2) == 0 && phdr.vaddr < PC_USER_SPACE_LIMIT) {
+            continue;
+        }
+
+        // 段头必须是自洽的：文件内的数据不能越过 ELF 声明的段范围
+        if (phdr.filesz > phdr.memsz || phdr.offset > (uint64_t) INT64_MAX) {
+            continue;
+        }
+
+        list[count].source_offset = phdr.offset;
+        list[count].vaddr = phdr.vaddr;
+        list[count].filesz = phdr.filesz;
+        list[count].memsz = phdr.memsz;
+        list[count].flags = phdr.flags;
+
+        total += (long long) phdr.filesz;
+
+        count++;
+    }
+
+    free(raw_phdrs);
+
+    if (count == 0 || total <= 0) {
+
+        free(list);
+        close(kcore_fd);
+
+        *errno_out = ENODATA;
+        *unsupported = 1;
+
+        return false;
+    }
+
+    pc_ensure_parent_dirs(path);
+
+    int out_fd = pc_kernel_open_unique(path, actual_path, actual_path_size);
+
+    if (out_fd < 0) {
+
+        *errno_out = errno;
+
+        free(list);
+        close(kcore_fd);
+
+        return false;
+    }
+
+    // 落盘前先看剩余空间：完整内核转储通常是 GB 级，写一半再 ENOSPC 更糟
+    struct statvfs vfs;
+    memset(&vfs, 0, sizeof(vfs));
+
+    if (fstatvfs(out_fd, &vfs) == 0) {
+
+        unsigned long long free_bytes =
+            (unsigned long long) vfs.f_bavail * (unsigned long long) vfs.f_frsize;
+
+        if (free_bytes > 0 && (unsigned long long) total + 64ULL * 1024 * 1024 > free_bytes) {
+
+            close(out_fd);
+            unlink(actual_path);
+
+            *errno_out = ENOSPC;
+
+            free(list);
+            close(kcore_fd);
+
+            return false;
+        }
+    }
+
+    PcElfHeader out_elf = elf;
+    out_elf.phoff = sizeof(PcElfHeader);
+    out_elf.ehsize = sizeof(PcElfHeader);
+    out_elf.phentsize = sizeof(PcPhdr);
+    out_elf.phnum = (uint16_t) count;
+    out_elf.shoff = 0;
+    out_elf.shentsize = 0;
+    out_elf.shnum = 0;
+    out_elf.shstrndx = 0;
+
+    if (!pc_write_all(out_fd, &out_elf, sizeof(out_elf))) {
+
+        *errno_out = EIO;
+
+        close(out_fd);
+        unlink(actual_path);
+        free(list);
+        close(kcore_fd);
+
+        return false;
+    }
+
+    long long offset = (long long) sizeof(PcElfHeader) + (long long) sizeof(PcPhdr) * count;
+
+    for (int i = 0; i < count; i++) {
+
+        PcPhdr phdr;
+        memset(&phdr, 0, sizeof(phdr));
+
+        phdr.type = 1;
+        phdr.flags = list[i].flags;
+        phdr.offset = (uint64_t) offset;
+        phdr.vaddr = list[i].vaddr;
+        phdr.filesz = list[i].filesz;
+        phdr.memsz = list[i].memsz;
+        phdr.align = 1;
+
+        if (!pc_write_all(out_fd, &phdr, sizeof(phdr))) {
+
+            *errno_out = EIO;
+
+            close(out_fd);
+            unlink(actual_path);
+            free(list);
+            close(kcore_fd);
+
+            return false;
+        }
+
+        offset += (long long) list[i].filesz;
+    }
+
+    unsigned char *buffer = (unsigned char *) malloc(PC_KERNEL_READ_CHUNK);
+
+    if (buffer == NULL) {
+
+        close(out_fd);
+        unlink(actual_path);
+        free(list);
+        close(kcore_fd);
+
+        *errno_out = ENOMEM;
+
+        return false;
+    }
+
+    long long written = 0;
+    long long real_bytes = 0;
+
+    for (int i = 0; i < count; i++) {
+
+        uint64_t copied = 0;
+
+        while (copied < list[i].filesz) {
+
+            size_t want = (size_t) (list[i].filesz - copied);
+
+            if (want > PC_KERNEL_READ_CHUNK) {
+                want = PC_KERNEL_READ_CHUNK;
+            }
+
+            ssize_t read_bytes = pread(kcore_fd, buffer, want,
+                                       (off_t) (list[i].source_offset + copied));
+
+            if (read_bytes <= 0) {
+
+                // 洞 / 不可读页保持全 0，ELF 结构仍然完整
+                memset(buffer, 0, want);
+
+            } else {
+
+                real_bytes += read_bytes;
+
+                if ((size_t) read_bytes < want) {
+                    memset(buffer + read_bytes, 0, want - (size_t) read_bytes);
+                }
+            }
+
+            if (!pc_write_all(out_fd, buffer, want)) {
+
+                *errno_out = EIO;
+
+                free(buffer);
+                close(out_fd);
+                unlink(actual_path);
+                free(list);
+                close(kcore_fd);
+
+                return false;
+            }
+
+            copied += want;
+            written += (long long) want;
+        }
+    }
+
+    free(buffer);
+    free(list);
+    close(kcore_fd);
+
+    if (close(out_fd) != 0) {
+
+        *errno_out = errno;
+
+        unlink(actual_path);
+
+        return false;
+    }
+
+    // 一个字节都没读出来：多半是内核没给读 kcore 的权限，按不支持处理
+    if (real_bytes <= 0) {
+
+        unlink(actual_path);
+
+        *errno_out = EACCES;
+        *unsupported = 1;
+
+        return false;
+    }
+
+    *bytes = written;
+    *segments = count;
+
+    return true;
+}
+
+/**
+ * 内核栈模式：逐线程导出 /proc/<pid>/task/<tid>/stack。
+ *
+ * 这不是把整份 kcore 再写一遍，而是只保留内核栈的符号化内容；
+ * 文件是文本，体积小，适合快速看"谁在等什么"。
+ */
+static bool pc_kernel_stack_dump(const char *path, int flags, long long *bytes,
+                                 int *segments, int *errno_out, int *unsupported,
+                                 char *actual_path, size_t actual_path_size)
+{
+    *bytes = 0;
+    *segments = 0;
+    *errno_out = 0;
+    *unsupported = 0;
+
+    if (actual_path_size > 0) {
+        actual_path[0] = '\0';
+    }
+
+    if (!pc_kernel_memory_allows(flags, errno_out)) {
+        return false;
+    }
+
+    pc_ensure_parent_dirs(path);
+
+    int out_fd = pc_kernel_open_unique(path, actual_path, actual_path_size);
+
+    if (out_fd < 0) {
+
+        *errno_out = errno;
+
+        return false;
+    }
+
+    DIR *proc = opendir("/proc");
+
+    if (proc == NULL) {
+
+        close(out_fd);
+        unlink(actual_path);
+
+        *errno_out = errno;
+        *unsupported = 1;
+
+        return false;
+    }
+
+    long long written = 0;
+    int count = 0;
+    struct dirent *entry = NULL;
+
+    while ((entry = readdir(proc)) != NULL) {
+
+        if (written >= PC_KERNEL_STACK_MAX_BYTES ||
+            count >= PC_KERNEL_STACK_MAX_TASKS) {
+            break;
+        }
+
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') {
+            continue;
+        }
+
+        int pid = atoi(entry->d_name);
+
+        if (pid <= 0) {
+            continue;
+        }
+
+        char task_dir_path[96];
+        snprintf(task_dir_path, sizeof(task_dir_path), "/proc/%d/task", pid);
+
+        DIR *tasks = opendir(task_dir_path);
+
+        if (tasks == NULL) {
+            continue;
+        }
+
+        struct dirent *task_entry = NULL;
+
+        while ((task_entry = readdir(tasks)) != NULL) {
+
+            if (written >= PC_KERNEL_STACK_MAX_BYTES ||
+                count >= PC_KERNEL_STACK_MAX_TASKS) {
+                break;
+            }
+
+            if (task_entry->d_name[0] < '0' || task_entry->d_name[0] > '9') {
+                continue;
+            }
+
+            int tid = atoi(task_entry->d_name);
+
+            if (tid <= 0) {
+                continue;
+            }
+
+            char stack_path[128];
+            snprintf(stack_path, sizeof(stack_path),
+                     "/proc/%d/task/%d/stack", pid, tid);
+
+            FILE *stack = fopen(stack_path, "r");
+
+            if (stack == NULL) {
+                continue;
+            }
+
+            char comm[64] = "";
+            char comm_path[128];
+            snprintf(comm_path, sizeof(comm_path),
+                     "/proc/%d/task/%d/comm", pid, tid);
+
+            if (pc_read_file(comm_path, comm, (int) sizeof(comm)) > 0) {
+
+                char *newline = strchr(comm, '\n');
+
+                if (newline != NULL) {
+                    *newline = '\0';
+                }
+
+            } else {
+                snprintf(comm, sizeof(comm), "?");
+            }
+
+            char header[256];
+            int header_length = snprintf(header, sizeof(header),
+                                         "==== pid=%d tid=%d comm=%s ====\n",
+                                         pid, tid, comm);
+
+            if (header_length > 0 &&
+                !pc_write_all(out_fd, header, (size_t) header_length)) {
+
+                fclose(stack);
+                closedir(tasks);
+                closedir(proc);
+                close(out_fd);
+                unlink(actual_path);
+
+                *errno_out = EIO;
+
+                return false;
+            }
+
+            written += header_length;
+
+            char line[512];
+            bool has_line = false;
+
+            while (fgets(line, (int) sizeof(line), stack) != NULL) {
+
+                size_t length = strlen(line);
+
+                if (length == 0) {
+                    continue;
+                }
+
+                if (written + (long long) length > PC_KERNEL_STACK_MAX_BYTES) {
+                    break;
+                }
+
+                if (!pc_write_all(out_fd, line, length)) {
+
+                    fclose(stack);
+                    closedir(tasks);
+                    closedir(proc);
+                    close(out_fd);
+                    unlink(actual_path);
+
+                    *errno_out = EIO;
+
+                    return false;
+                }
+
+                written += (long long) length;
+                has_line = true;
+            }
+
+            fclose(stack);
+
+            if (has_line) {
+                count++;
+            }
+        }
+
+        closedir(tasks);
+    }
+
+    closedir(proc);
+
+    if (close(out_fd) != 0) {
+
+        *errno_out = errno;
+        unlink(actual_path);
+
+        return false;
+    }
+
+    if (count == 0 || written <= 0) {
+
+        unlink(actual_path);
+
+        *errno_out = EACCES;
+        *unsupported = 1;
+
+        return false;
+    }
+
+    *bytes = written;
+    *segments = count;
+
+    return true;
+}
+
+bool pc_kernel_dump(int mode, const char *path, int flags, long long *bytes,
+                    int *segments, int *errno_out, int *unsupported,
+                    char *actual_path, size_t actual_path_size)
+{
+    *bytes = 0;
+    *segments = 0;
+    *errno_out = 0;
+    *unsupported = 0;
+
+    if (actual_path != NULL && actual_path_size > 0) {
+        actual_path[0] = '\0';
+    }
+
+    if (path == NULL || path[0] == '\0') {
+
+        *errno_out = EINVAL;
+
+        return false;
+    }
+
+    if (mode == 1) {
+        return pc_kernel_full_dump(path, flags, bytes, segments, errno_out,
+                                   unsupported, actual_path, actual_path_size);
+    }
+
+    if (mode == 2) {
+        return pc_kernel_stack_dump(path, flags, bytes, segments, errno_out,
+                                    unsupported, actual_path, actual_path_size);
+    }
+
+    *errno_out = EINVAL;
+
+    return false;
+}

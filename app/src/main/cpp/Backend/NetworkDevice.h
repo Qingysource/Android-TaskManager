@@ -7,7 +7,26 @@
 
 #include "Header.h"
 
+/** 启动预热上限：只影响进程第一次 READY 之前，不进入每帧快照路径。 */
+#define TM_NET_SLOW_WARMUP_MS 600
+
 /* ---- 对外接口 ---- */
+
+/**
+ * 启动无线慢字段的后台采样线程。
+ *
+ * 线程常驻轮询所有 WLAN 接口的 SSID / 连接类型 / 信号 / 频段 / 协商速率，
+ * 结果写入 NetworkDevice.c 内部缓存。必须在第一个设备快照请求之前调用。
+ */
+void network_sampler_start(void);
+
+/**
+ * 等后台线程完成第一轮轮询，最多等 timeout_ms。
+ *
+ * 只在启动阶段、发 READY 之前调用一次，避免第一屏网络字段全空；
+ * 运行中的设备快照不会调用它。
+ */
+void network_sampler_wait_ready(int timeout_ms);
 
 /**
  * 枚举网卡：扫 /sys/class/net，内核默认虚拟壳与回环都在登记前跳过。
@@ -30,7 +49,9 @@ int enumerate_network_devices(TmDeviceRef *out, int capacity);
  *   vendor         能确认时的厂商（Qualcomm / MediaTek / Broadcom / Realtek / Intel）
  *   name           显示名。WIFI 由 Linux 侧按厂商规则规范化；
  *                  其它类型保持旧逻辑
- *   wifi_function  station / hotspot / direct / aware（基础帧只按接口名给便宜初判）
+ *   wifi_function  station / hotspot / direct / aware（来自后台缓存）
+ *   ssid / link_type / signal_percent  无线慢字段，来自后台轮询缓存；
+ *                  缓存未就绪或过期时发 NO_BASELINE，不在请求线程里跑 iw
  *   ipv4 / ipv6    地址各取第一个
  *   has_data_address 这条链路有没有"真在用"的地址（0/1；非链路本地才算）
  *   active         无线是否在工作（0/1；operstate + carrier + 真地址，便宜判定）
@@ -39,7 +60,7 @@ int enumerate_network_devices(TmDeviceRef *out, int capacity);
  * 详情表专用字段（oper_state / link_speed_mbps / *_bytes_total / *_packets_total /
  * *_bytes_interval / *_packets_interval）只在有非零真值时发键；0、没基准、读失败
  * 一律不写，由客户端详情页按 0 展示。无线协商速率不在这里读 iw，改由
- * typeCode=8 的 [build_network_detail_devices] 按需补。
+ * typeCode=8 的 [build_network_detail_devices] 从同一份缓存补。
  */
 int build_network_devices(TmOutDevice *out, int capacity,
                                  const TmDeviceRef *devices, int count);
@@ -49,8 +70,8 @@ int build_network_devices(TmOutDevice *out, int capacity,
  *
  * 字段：node / role / wifi_function / ssid / link_type / freq_mhz /
  *       signal_percent / link_speed_mbps / active。
- * 无线字段要跑 iw 与 cmd wifi status，只在网络页打开时取；基础设备快照
- * （typeCode=5）不再调用这些慢路径。
+ * 无线字段全部读 NetworkDevice.c 内部的后台缓存，不再现场跑 iw / cmd wifi status；
+ * 基础设备快照（typeCode=5）与这里共用同一份缓存，字段口径一致。
  */
 int build_network_detail_devices(TmOutDevice *out, int capacity,
                                         const TmDeviceRef *devices, int count);

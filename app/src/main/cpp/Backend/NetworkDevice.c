@@ -18,6 +18,15 @@
 /** 蓝牙 PAN 拿不到硬件型号时的显示名；与 Kotlin 侧同名常量保持一致。 */
 #define TM_NET_BLUETOOTH_DEVICE_NAME "Bluetooth Device (Personal Area Network)"
 
+/** 无线慢字段缓存上限。只放 WLAN 接口，24 个足够覆盖真机全部 Wi-Fi 角色。 */
+#define TM_NET_SLOW_MAX 24
+
+/** 后台轮询周期：iw 单次约 0.1–0.2 秒，1 秒一拍不会把线程压满。 */
+#define TM_NET_SLOW_TICK_MS 1000
+
+/** 缓存新鲜期：超过这个时间没更新，快照就不再用旧值，按“本轮没拿到”处理。 */
+#define TM_NET_SLOW_STALE_MS 5000
+
 static TmNetSample g_net_prev[TM_NET_SAMPLE_MAX];
 
 
@@ -1952,6 +1961,427 @@ static bool net_signal_percent(const char *iface, const TmNetLink *link, double 
 }
 
 
+/* ============================================================
+ * 无线慢字段的后台缓存
+ *
+ * iw / cmd wifi status 是外部进程，单次几十到几百毫秒。它们不能出现在
+ * 设备快照（typeCode=5）和详情快照（typeCode=8）的请求路径上，否则
+ * 每一帧都要等 popen。这里按 Disk.c 的模型做一份常驻缓存：
+ *   - 一个后台线程轮询所有 WLAN 接口；
+ *   - 采集在锁外完成，提交/读取只持极短锁；
+ *   - 快照只读缓存，读不到就按 NO_BASELINE 发，不再现场跑 iw。
+ * ============================================================ */
+
+typedef struct {
+    char iface[TM_NET_IFACE_MAX];
+    TmNetLink link;
+    char wifi_function[24];
+    bool has_signal;
+    double signal_percent;
+    bool iw_denied;
+    bool valid;
+    long long updated_ms;
+} TmNetWifiCache;
+
+static TmNetWifiCache g_net_slow[TM_NET_SLOW_MAX];
+
+static int g_net_slow_count = 0;
+
+static pthread_mutex_t g_net_slow_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_cond_t g_net_slow_ready_cond = PTHREAD_COND_INITIALIZER;
+
+/** 第一轮完整轮询是否走完；只在锁内读写。 */
+static bool g_net_slow_ready = false;
+
+/** 采样线程是否已启动（只由启动函数和 main 读写，不进快照路径）。 */
+static bool g_net_slow_thread_on = false;
+
+/** 找已有的缓存槽（不新建）。调用方必须持锁。 */
+static TmNetWifiCache *net_slow_find_locked(const char *iface)
+{
+    if (iface == NULL || iface[0] == '\0') {
+        return NULL;
+    }
+
+    for (int i = 0; i < g_net_slow_count; i++) {
+
+        if (strcmp(g_net_slow[i].iface, iface) == 0) {
+            return &g_net_slow[i];
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * 采一个 WLAN 接口的全部慢字段。
+ *
+ * 顺序与旧版 build_network_* 完全一致：先 link，再 info 补热点/接口类型，
+ * 最后对 wlan0 用 cmd wifi status 兜底。所有命令都在锁外执行。
+ */
+static void net_collect_wifi_slow(const char *iface, TmNetWifiCache *entry)
+{
+    if (iface == NULL || entry == NULL) {
+        return;
+    }
+
+    memset(entry, 0, sizeof(*entry));
+
+    snprintf(entry->iface, sizeof(entry->iface), "%s", iface);
+
+    TmNetLink link;
+
+    memset(&link, 0, sizeof(link));
+
+    bool iw_denied = net_read_iw_link(iface, &link);
+
+    // 热点接口的 link 输出是 "Not connected"，SSID / type 只在 info 里。
+    iw_denied = net_read_iw_info(iface, &link) || iw_denied;
+
+    if (link.if_type[0] == '\0' || strcmp(link.if_type, "managed") == 0) {
+
+        if (net_read_android_wifi_status(iface, &link)) {
+            iw_denied = false;
+        }
+    }
+
+    net_clean_ssid(link.ssid);
+
+    char wifi_function[24];
+
+    wifi_function[0] = '\0';
+
+    net_wifi_function_of(iface, &link, wifi_function, (int) sizeof(wifi_function));
+
+    // 热点 / P2P GO 的 link 没有 tx bitrate；能读 station dump 就补一代。
+    if (link.link_standard[0] == '\0'
+        && (strcmp(wifi_function, "hotspot") == 0
+            || strcmp(wifi_function, "direct") == 0)) {
+
+        net_read_ap_standard(iface, link.link_standard,
+                             (int) sizeof(link.link_standard));
+    }
+
+    double signal = 0.0;
+
+    bool has_signal = net_signal_percent(iface, &link, &signal);
+
+    // 与 typeCode=8 同一口径：热点 / 直连自身没有 STA 链路信号时按满格。
+    if (strcmp(wifi_function, "hotspot") == 0) {
+
+        signal = 100.0;
+        has_signal = true;
+
+    } else if (strcmp(wifi_function, "direct") == 0 && !has_signal) {
+
+        signal = 100.0;
+        has_signal = true;
+    }
+
+    entry->link = link;
+    entry->has_signal = has_signal;
+    entry->signal_percent = signal;
+    entry->iw_denied = iw_denied;
+    entry->valid = true;
+
+    snprintf(entry->wifi_function, sizeof(entry->wifi_function), "%s", wifi_function);
+
+    long long at_ms = net_now_ms();
+
+    entry->updated_ms = (at_ms > 0) ? at_ms : 0;
+}
+
+/** 把一条采集结果提交到缓存。整结构拷贝，避免和快照共享指针。 */
+static void net_slow_commit(const TmNetWifiCache *entry)
+{
+    if (entry == NULL || entry->iface[0] == '\0') {
+        return;
+    }
+
+    pthread_mutex_lock(&g_net_slow_lock);
+
+    TmNetWifiCache *slot = net_slow_find_locked(entry->iface);
+
+    if (slot == NULL && g_net_slow_count < TM_NET_SLOW_MAX) {
+
+        slot = &g_net_slow[g_net_slow_count++];
+
+        memset(slot, 0, sizeof(*slot));
+
+        snprintf(slot->iface, sizeof(slot->iface), "%s", entry->iface);
+    }
+
+    if (slot != NULL) {
+        *slot = *entry;
+    }
+
+    pthread_mutex_unlock(&g_net_slow_lock);
+}
+
+/**
+ * 从缓存取一份新鲜值。
+ *
+ * @return true = 拿到 5 秒内的缓存；false = 没采到 / 缓存已过期。
+ *         失败时调用方应发 NO_BASELINE，绝不能在本函数里回退去跑 iw。
+ */
+static bool net_slow_copy(const char *iface, TmNetLink *link,
+                          char *wifi_function, int wifi_capacity,
+                          bool *has_signal, double *signal, bool *iw_denied)
+{
+    if (iface == NULL || link == NULL) {
+        return false;
+    }
+
+    bool found = false;
+
+    long long now = net_now_ms();
+
+    pthread_mutex_lock(&g_net_slow_lock);
+
+    const TmNetWifiCache *slot = net_slow_find_locked(iface);
+
+    if (slot != NULL && slot->valid && slot->updated_ms > 0 && now > 0
+        && (now - slot->updated_ms) <= TM_NET_SLOW_STALE_MS) {
+
+        *link = slot->link;
+
+        if (wifi_function != NULL && wifi_capacity > 0) {
+            snprintf(wifi_function, (size_t) wifi_capacity, "%s", slot->wifi_function);
+        }
+
+        if (has_signal != NULL) {
+            *has_signal = slot->has_signal;
+        }
+
+        if (signal != NULL) {
+            *signal = slot->signal_percent;
+        }
+
+        if (iw_denied != NULL) {
+            *iw_denied = slot->iw_denied;
+        }
+
+        found = true;
+    }
+
+    pthread_mutex_unlock(&g_net_slow_lock);
+
+    return found;
+}
+
+/** 后台线程：每轮重新枚举，WLAN 全部采一遍；热插拔靠每轮重扫自然跟上。 */
+static void *net_slow_sample_thread(void *arg)
+{
+    (void) arg;
+
+    while (true) {
+
+        TmDeviceRef refs[TM_NET_SCAN_MAX];
+
+        int count = enumerate_network_devices(refs, TM_NET_SCAN_MAX);
+
+        for (int i = 0; i < count; i++) {
+
+            const char *role = net_role_of(refs[i].path, refs[i].name);
+
+            if (strcmp(role, TM_NET_ROLE_WIFI) != 0) {
+                continue;
+            }
+
+            TmNetWifiCache entry;
+
+            // 采集在锁外，popen 再慢也只拖住本线程，不拖快照请求。
+            net_collect_wifi_slow(refs[i].name, &entry);
+
+            net_slow_commit(&entry);
+        }
+
+        pthread_mutex_lock(&g_net_slow_lock);
+
+        g_net_slow_ready = true;
+
+        pthread_cond_broadcast(&g_net_slow_ready_cond);
+
+        pthread_mutex_unlock(&g_net_slow_lock);
+
+        usleep(TM_NET_SLOW_TICK_MS * 1000);
+    }
+
+    return NULL;
+}
+
+/**
+ * 启动无线慢字段采样线程。必须在第一个设备快照请求之前调用。
+ * 起不来时保持 thread_on=false，快照会走 NO_BASELINE，不会现场跑 iw。
+ */
+void network_sampler_start(void)
+{
+    if (g_net_slow_thread_on) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_net_slow_lock);
+
+    g_net_slow_thread_on = true;
+
+    pthread_mutex_unlock(&g_net_slow_lock);
+
+    pthread_t thread;
+
+    if (pthread_create(&thread, NULL, net_slow_sample_thread, NULL) != 0) {
+
+        pthread_mutex_lock(&g_net_slow_lock);
+
+        g_net_slow_thread_on = false;
+
+        g_net_slow_ready = true;
+
+        pthread_cond_broadcast(&g_net_slow_ready_cond);
+
+        pthread_mutex_unlock(&g_net_slow_lock);
+
+        return;
+    }
+
+    pthread_detach(thread);
+}
+
+/**
+ * 等第一轮轮询完成，最多等 timeout_ms。
+ *
+ * 只在 main 发 READY 之前调用一次，用来避免第一屏网络字段全空；
+ * 运行中的设备快照永远不调用它。
+ */
+void network_sampler_wait_ready(int timeout_ms)
+{
+    if (timeout_ms < 0) {
+        timeout_ms = 0;
+    }
+
+    struct timespec deadline;
+
+    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+        return;
+    }
+
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long) (timeout_ms % 1000) * 1000000L;
+
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&g_net_slow_lock);
+
+    if (!g_net_slow_thread_on) {
+
+        pthread_mutex_unlock(&g_net_slow_lock);
+
+        return;
+    }
+
+    while (!g_net_slow_ready) {
+
+        if (pthread_cond_timedwait(&g_net_slow_ready_cond, &g_net_slow_lock,
+                                   &deadline) != 0) {
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&g_net_slow_lock);
+}
+
+
+/**
+ * 把缓存里的 WLAN 字段写到一台设备。
+ *
+ * 基础快照与详情快照共用同一份缓存和同一套状态判断；detail=true 时额外
+ * 发 freq_mhz / link_speed_mbps。这里没有任何 popen。
+ */
+static void net_emit_wifi_fields(TmOutDevice *device, const char *iface, bool detail)
+{
+    TmNetLink link;
+
+    memset(&link, 0, sizeof(link));
+
+    char wifi_function[24];
+
+    wifi_function[0] = '\0';
+
+    bool has_signal = false;
+
+    double signal = 0.0;
+
+    bool iw_denied = false;
+
+    bool cached = net_slow_copy(iface, &link, wifi_function,
+                                (int) sizeof(wifi_function),
+                                &has_signal, &signal, &iw_denied);
+
+    if (!cached) {
+
+        // 缓存还没起来 / 已过期：只发状态，不在请求线程里现场跑 iw。
+        device_put_value(device, "ssid",
+                         query_value_none(TM_QUERY_NO_BASELINE));
+
+        device_put_value(device, "link_type",
+                         query_value_none(TM_QUERY_NO_BASELINE));
+
+        device_put_value(device, "signal_percent",
+                         query_value_none(TM_QUERY_NO_BASELINE));
+
+        return;
+    }
+
+    if (wifi_function[0] != '\0') {
+        device_put(device, "wifi_function", wifi_function);
+    }
+
+    if (link.ssid[0] != '\0') {
+        device_put(device, "ssid", link.ssid);
+    } else {
+        device_put_value(device, "ssid",
+                         query_value_none(iw_denied
+                                          ? TM_QUERY_ACCESS_DENIED
+                                          : TM_QUERY_NO_BASELINE));
+    }
+
+    if (link.link_standard[0] != '\0') {
+        device_put(device, "link_type", link.link_standard);
+    } else {
+        device_put_value(device, "link_type",
+                         query_value_none(iw_denied
+                                          ? TM_QUERY_ACCESS_DENIED
+                                          : TM_QUERY_NO_BASELINE));
+    }
+
+    if (has_signal) {
+        device_put_value(device, "signal_percent",
+                         query_value_float(true, signal, 0, TM_QUERY_UNSUPPORTED));
+    } else {
+        device_put_value(device, "signal_percent",
+                         query_value_none(iw_denied
+                                          ? TM_QUERY_ACCESS_DENIED
+                                          : TM_QUERY_NO_BASELINE));
+    }
+
+    if (detail) {
+
+        if (link.freq_mhz[0] != '\0') {
+            device_put(device, "freq_mhz", link.freq_mhz);
+        }
+
+        if (link.has_link_speed) {
+            device_put_int(device, "link_speed_mbps",
+                           (long long) (link.link_speed_mbps + 0.5),
+                           TM_FIELD_STATUS_UNSUPPORTED);
+        }
+    }
+}
+
+
 /** IPv6 地址是不是只在本链路有效（链路本地 fe80::/10 与回环 ::1）：这类不算"能用"。 */
 static bool net_ipv6_is_local_only(const struct in6_addr *address)
 {
@@ -2583,91 +3013,11 @@ int build_network_devices(TmOutDevice *out, int capacity,
         }
 
         // 无线基础字段：SSID / 连接类型 / 信号强度重新放回 typeCode=5。
-        // 这三项仍是网络页和底栏直接要看的字段，不能只等详细信息页的 typeCode=8。
-        // freq / 协商速率继续留在 typeCode=8，避免基础快照再多带两列慢数据。
+        // 这三项由 NetworkDevice.c 内部的后台线程轮询并缓存，快照只读缓存；
+        // 这里不再直接跑 iw / cmd wifi status，避免每一帧都等外部进程。
+        // freq / 协商速率继续留在 typeCode=8。
         if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
-
-            TmNetLink link;
-
-            memset(&link, 0, sizeof(link));
-
-            bool iw_denied = net_read_iw_link(devices[i].name, &link);
-
-            // 热点接口的 link 输出是 "Not connected"，SSID / type 只在 info 里。
-            iw_denied = net_read_iw_info(devices[i].name, &link) || iw_denied;
-
-            if (link.if_type[0] == '\0' || strcmp(link.if_type, "managed") == 0) {
-
-                if (net_read_android_wifi_status(devices[i].name, &link)) {
-                    iw_denied = false;
-                }
-            }
-
-            net_clean_ssid(link.ssid);
-
-            char wifi_function[24];
-
-            wifi_function[0] = '\0';
-
-            net_wifi_function_of(devices[i].name, &link,
-                                 wifi_function, (int) sizeof(wifi_function));
-
-            if (wifi_function[0] != '\0') {
-                device_put(&out[i], "wifi_function", wifi_function);
-            }
-
-            // 热点 / P2P GO 的 link 没有 tx bitrate；能读 station dump 就补一代。
-            if (link.link_standard[0] == '\0'
-                && (strcmp(wifi_function, "hotspot") == 0
-                    || strcmp(wifi_function, "direct") == 0)) {
-
-                net_read_ap_standard(devices[i].name, link.link_standard,
-                                     (int) sizeof(link.link_standard));
-            }
-
-            if (link.ssid[0] != '\0') {
-                device_put(&out[i], "ssid", link.ssid);
-            } else {
-                device_put_value(&out[i], "ssid",
-                                 query_value_none(iw_denied
-                                                  ? TM_QUERY_ACCESS_DENIED
-                                                  : TM_QUERY_NO_BASELINE));
-            }
-
-            if (link.link_standard[0] != '\0') {
-                device_put(&out[i], "link_type", link.link_standard);
-            } else {
-                device_put_value(&out[i], "link_type",
-                                 query_value_none(iw_denied
-                                                  ? TM_QUERY_ACCESS_DENIED
-                                                  : TM_QUERY_NO_BASELINE));
-            }
-
-            double signal = 0.0;
-
-            bool has_signal = net_signal_percent(devices[i].name, &link, &signal);
-
-            // 与 typeCode=8 同一口径：热点 / 直连自身没有 STA 链路信号时按满格。
-            if (strcmp(wifi_function, "hotspot") == 0) {
-
-                signal = 100.0;
-                has_signal = true;
-
-            } else if (strcmp(wifi_function, "direct") == 0 && !has_signal) {
-
-                signal = 100.0;
-                has_signal = true;
-            }
-
-            if (has_signal) {
-                device_put_value(&out[i], "signal_percent",
-                                 query_value_float(true, signal, 0, TM_QUERY_UNSUPPORTED));
-            } else {
-                device_put_value(&out[i], "signal_percent",
-                                 query_value_none(iw_denied
-                                                  ? TM_QUERY_ACCESS_DENIED
-                                                  : TM_QUERY_NO_BASELINE));
-            }
+            net_emit_wifi_fields(&out[i], devices[i].name, false);
         }
 
         // 连接状态：operstate 是内核的权威状态（up / down / dormant / unknown），
@@ -2693,8 +3043,8 @@ int build_network_devices(TmOutDevice *out, int capacity,
         }
 
         // 无线在线判定：不跑 iw，只看 operstate + carrier + 有没有真地址。
-        // UI 的注册过滤原来靠 SSID；SSID 已搬到 typeCode=8，这里必须给一个
-        // 便宜且稳定的替代事实，否则 WLAN 会从底部设备条直接消失。
+        // UI 的注册过滤原来靠 SSID；SSID 现在来自后台缓存，首次启动可能还没就绪，
+        // 这里必须给一个便宜且稳定的替代事实，否则 WLAN 会从底部设备条直接消失。
         if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
 
             char carrier[8];
@@ -2718,7 +3068,7 @@ int build_network_devices(TmOutDevice *out, int capacity,
         }
 
         // 链接速度：基础快照只读以太网的 sysfs speed；无线协商速率来自
-        // iw 的 tx bitrate，放到 typeCode=8 里按需取，避免每帧 fork iw。
+        // 后台缓存，放到 typeCode=8 里发，避免每帧基础快照多背一列。
         if (strcmp(role, TM_NET_ROLE_WIFI) != 0) {
 
             double link_speed = -1.0;
@@ -2846,98 +3196,9 @@ int build_network_detail_devices(TmOutDevice *out, int capacity,
 
         if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
 
-            TmNetLink link;
-
-            memset(&link, 0, sizeof(link));
-
-            bool iw_denied = net_read_iw_link(devices[i].name, &link);
-
-            // 热点接口的 link 输出是 "Not connected"，SSID / type 只在 info 里
-            iw_denied = net_read_iw_info(devices[i].name, &link) || iw_denied;
-
-            if (link.if_type[0] == '\0' || strcmp(link.if_type, "managed") == 0) {
-
-                if (net_read_android_wifi_status(devices[i].name, &link)) {
-                    iw_denied = false;
-                }
-            }
-
-            net_clean_ssid(link.ssid);
-
-            char wifi_function[24];
-
-            wifi_function[0] = '\0';
-
-            net_wifi_function_of(devices[i].name, &link,
-                                 wifi_function, (int) sizeof(wifi_function));
-
-            if (wifi_function[0] != '\0') {
-                device_put(&out[i], "wifi_function", wifi_function);
-            }
-
-            if (link.ssid[0] != '\0') {
-                device_put(&out[i], "ssid", link.ssid);
-            } else {
-                device_put_value(&out[i], "ssid",
-                                 query_value_none(iw_denied
-                                                  ? TM_QUERY_ACCESS_DENIED
-                                                  : TM_QUERY_NO_BASELINE));
-            }
-
-            // 热点 / P2P GO 的 link 没有 tx bitrate：能读 hostapd / station dump
-            // 就补一代，读不到保持空。
-            if (link.link_standard[0] == '\0' &&
-                (strcmp(wifi_function, "hotspot") == 0 ||
-                 strcmp(wifi_function, "direct") == 0)) {
-
-                net_read_ap_standard(devices[i].name, link.link_standard,
-                                     (int) sizeof(link.link_standard));
-            }
-
-            if (link.link_standard[0] != '\0') {
-                device_put(&out[i], "link_type", link.link_standard);
-            } else {
-                device_put_value(&out[i], "link_type",
-                                 query_value_none(iw_denied
-                                                  ? TM_QUERY_ACCESS_DENIED
-                                                  : TM_QUERY_NO_BASELINE));
-            }
-
-            if (link.freq_mhz[0] != '\0') {
-                device_put(&out[i], "freq_mhz", link.freq_mhz);
-            }
-
-            double signal = 0.0;
-
-            bool has_signal = net_signal_percent(devices[i].name, &link, &signal);
-
-            // 热点自己没有 STA 链路信号；直连没有信号时按满格。
-            if (strcmp(wifi_function, "hotspot") == 0) {
-
-                signal = 100.0;
-                has_signal = true;
-
-            } else if (strcmp(wifi_function, "direct") == 0 && !has_signal) {
-
-                signal = 100.0;
-                has_signal = true;
-            }
-
-            if (has_signal) {
-                device_put_value(&out[i], "signal_percent",
-                                 query_value_float(true, signal, 0, TM_QUERY_UNSUPPORTED));
-            } else {
-                device_put_value(&out[i], "signal_percent",
-                                 query_value_none(iw_denied
-                                                  ? TM_QUERY_ACCESS_DENIED
-                                                  : TM_QUERY_NO_BASELINE));
-            }
-
-            if (link.has_link_speed) {
-                device_put_int(&out[i], "link_speed_mbps",
-                               (long long) (link.link_speed_mbps + 0.5),
-                               TM_FIELD_STATUS_UNSUPPORTED);
-            }
+            // type8 与 type5 共用同一份后台缓存：打开网络页时也不再现场跑 iw。
+            // freq_mhz / link_speed_mbps 只有详情快照才发。
+            net_emit_wifi_fields(&out[i], devices[i].name, true);
 
         } else {
 

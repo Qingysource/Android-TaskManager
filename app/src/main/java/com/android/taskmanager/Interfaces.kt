@@ -1477,7 +1477,7 @@ interface IPageDataApi {
     fun appHistoryBegin()
 
     /**
-     * 取「应用历史记录」页当前快照：一行一个已安装应用（含系统应用），
+     * 取「应用历史记录」页当前快照：一行一个已安装应用（是否含系统应用由页面按设置过滤），
      * CPU 时间 = 该包名下全部进程自本页开账以来的 CPU 增量之和；
      * 网络 = 自本页开账以来按 uid 汇总的移动 / Wi-Fi 下载、上载字节。
      *
@@ -1553,12 +1553,23 @@ interface IPageDataApi {
     fun detailProcessWaitChain(pid: Int): ProcessWaitChain?
 
     /**
-     * 写一份精简 native 内存转储（ELF core，只含可读映射）到应用私有目录。
+     * 写一份精简 native 内存转储（ELF core，只含可读映射）到共享存储。
      *
-     * 落盘路径由 UIService 决定（files/dump/tm_<pid>_<时间>.core），
+     * 文件名按 Windows 任务管理器习惯用「进程名.DMP」；落盘目录由 UIService 决定，
      * 用户可以在对话框里看到路径与大小；没有 root 时通常会被 EACCES 拒绝。
+     *
+     * @param name 进程名，只用来拼文件名（内部会替换掉路径分隔符等非法字符）
      */
-    fun dumpDetailProcessMemory(pid: Int, startTicks: Long): ProcessDumpResult
+    fun dumpDetailProcessMemory(pid: Int, startTicks: Long, name: String): ProcessDumpResult
+
+    /**
+     * 创建实时内核内存转储。
+     *
+     * 只有 kthreadd（pid 2）的菜单才会调用；后端从 /proc/kcore 按 ELF 程序头
+     * 取内核内存段，或遍历 /proc/<pid>/task/<tid>/stack 导出内核栈。
+     * 内核没有开放 /proc/kcore 时返回 [ProcessDumpResult.unsupported]。
+     */
+    fun dumpKernelMemory(mode: KernelDumpMode): ProcessDumpResult
 
     /** 某个进程是否还有可用的启动时刻（没有就不能做任何"动手"的操作）。 */
     fun detailProcessIsActionable(pid: Int, startTicks: Long): Boolean
@@ -1678,6 +1689,28 @@ data class ProcessRow(
      */
     fun identity(): String = if (startTicks >= 0L) "$pid/$startTicks" else "$pid"
 }
+
+/**
+ * 这一行是不是内核线程 kthreadd。
+ *
+ * 只对 pid 2 + 名称 kthreadd 同时成立的行开放实时内核转储菜单：
+ * 界面上其他进程仍是普通的「创建内存转储文件」，不能误把整机内核核心
+ * 挂到任意进程的右键菜单里。
+ */
+/**
+ * 名称是不是内核线程 kthreadd。
+ *
+ * 后端对内核线程走 ps 风格，名称列带方括号（`[kthreadd]`），
+ * 所以这里必须把方括号剥掉再比，不能用裸 `kthreadd` 直接判。
+ */
+internal fun isKernelThreadName(raw: String?): Boolean {
+
+    val name = raw?.trim()?.removeSurrounding("[", "]") ?: return false
+
+    return name == "kthreadd"
+}
+
+fun ProcessRow.isKernelDumpTarget(): Boolean = pid == 2 && isKernelThreadName(name)
 
 /**
  * 详细信息页表格的整张快照。
@@ -1920,6 +1953,17 @@ data class AndroidUsersTable(
 )
 
 /**
+ * 实时内核转储的两种模式。数值就是后端协议里的 mode。
+ *
+ * - FULL  ：完整实时内核内存转储（/proc/kcore 的全部 PT_LOAD 段）
+ * - STACK ：内核堆栈内存转储（逐线程导出 /proc/<pid>/task/<tid>/stack）
+ */
+enum class KernelDumpMode(val code: Int, val fileSuffix: String) {
+    FULL(1, "core"),
+    STACK(2, "stack.txt")
+}
+
+/**
  * 内存转储的结果。
  *
  * @param path       写到哪里（应用私有目录下的绝对路径）
@@ -1927,6 +1971,8 @@ data class AndroidUsersTable(
  * @param segments   写了几个内存段
  * @param permissionDenied 失败原因是存储权限不够（EACCES/EPERM）：
  *                   普通权限模式下可以据此再申请一次「所有文件访问」后重试
+ * @param kernelMode 非空表示这是一次实时内核转储
+ * @param unsupported 内核没有开放 /proc/kcore，或读不出任何内核内存段
  */
 data class ProcessDumpResult(
     val ok: Boolean,
@@ -1934,7 +1980,9 @@ data class ProcessDumpResult(
     val bytes: Long = 0L,
     val segments: Int = 0,
     val reason: String = "",
-    val permissionDenied: Boolean = false
+    val permissionDenied: Boolean = false,
+    val kernelMode: KernelDumpMode? = null,
+    val unsupported: Boolean = false
 )
 
 /**

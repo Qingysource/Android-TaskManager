@@ -985,6 +985,15 @@ private fun MainPage(
 ) {
     var selectedPage by rememberSaveable { mutableStateOf(initialPage) }
 
+    // kthreadd 菜单点了「更改内存转储设置」：切到设置页并把「实时内核内存转储」滚到可见处。
+    // 一次性标记，设置页滚完就回调清掉，避免下次进设置页又被强行滚动。
+    var settingsFocusKernelDump by remember { mutableStateOf(false) }
+
+    val openKernelDumpSettings: () -> Unit = {
+        settingsFocusKernelDump = true
+        selectedPage = TaskPage.Settings
+    }
+
     val context = LocalContext.current
 
     // 主界面标题栏里的页面按钮仍然由宿主摆放；状态由各页管理器发布。
@@ -1257,7 +1266,10 @@ private fun MainPage(
                             selectedPage,
                             settingsProvider,
                             onSettingChanged,
-                            onNavigate = { selectedPage = it }
+                            onNavigate = { selectedPage = it },
+                            onOpenKernelDumpSettings = openKernelDumpSettings,
+                            settingsFocusKernelDump = settingsFocusKernelDump,
+                            onKernelDumpFocusConsumed = { settingsFocusKernelDump = false }
                         )
                     }
                 }
@@ -1421,7 +1433,10 @@ private fun MainPage(
                             selectedPage,
                             settingsProvider,
                             onSettingChanged,
-                            onNavigate = { selectedPage = it }
+                            onNavigate = { selectedPage = it },
+                            onOpenKernelDumpSettings = openKernelDumpSettings,
+                            settingsFocusKernelDump = settingsFocusKernelDump,
+                            onKernelDumpFocusConsumed = { settingsFocusKernelDump = false }
                         )
                     }
                 }
@@ -1802,7 +1817,10 @@ private fun PageContent(
     page: TaskPage,
     settingsProvider: () -> SettingsValues,
     onSettingChanged: (SettingKey, Any) -> Unit,
-    onNavigate: (TaskPage) -> Unit
+    onNavigate: (TaskPage) -> Unit,
+    onOpenKernelDumpSettings: () -> Unit = {},
+    settingsFocusKernelDump: Boolean = false,
+    onKernelDumpFocusConsumed: () -> Unit = {}
 ) {
     when (pageStateOf(page)) {
         PageState.NOT_IMPLEMENTED -> {
@@ -1848,22 +1866,31 @@ private fun PageContent(
 
     when (page) {
         TaskPage.Processes -> ProcessScreen(
-            onOpenDetails = openDetailsFromOtherPage
+            minimizeWhenInUse = settingsProvider().minimizeWhenInUse,
+            onOpenDetails = openDetailsFromOtherPage,
+            onOpenKernelDumpSettings = onOpenKernelDumpSettings
         )
         TaskPage.Performance -> PerformanceScreen()
-        TaskPage.AppHistory -> ApphistoryScreen()
+        TaskPage.AppHistory -> ApphistoryScreen(
+            showAllProcessHistory = settingsProvider().showAllProcessHistory
+        )
         TaskPage.StartupApps -> StartupAppScreen()
         TaskPage.Users -> UsersScreen(
+            showFullAccountName = settingsProvider().showFullAccountName,
             onOpenDetails = openDetailsFromOtherPage
         )
-        TaskPage.Details -> DetailsScreen()
+        TaskPage.Details -> DetailsScreen(
+            onOpenKernelDumpSettings = onOpenKernelDumpSettings
+        )
         TaskPage.Services -> ServicesScreen(
             onOpenDetails = openDetailsFromOtherPage
         )
         TaskPage.Debug -> DebugScreen()
         TaskPage.Settings -> SettingsScreen(
             initialValues = settingsProvider(),
-            onSettingChanged = onSettingChanged
+            onSettingChanged = onSettingChanged,
+            focusKernelDump = settingsFocusKernelDump,
+            onFocusKernelDumpConsumed = onKernelDumpFocusConsumed
         )
     }
 }

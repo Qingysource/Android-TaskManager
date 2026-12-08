@@ -94,6 +94,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -105,6 +106,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.AlertDialog
@@ -271,7 +273,9 @@ fun DetailsScreen(
      * 所以浮窗里一律用"在当前 Compose 窗口内自绘的卡片"代替系统对话框 ——
      * 与设置页同一个做法（见 SettingsScreen 的 hostedInOverlay）。
      */
-    hostedInOverlay: Boolean = false
+    hostedInOverlay: Boolean = false,
+    /** kthreadd 菜单里的「更改内存转储设置」跳转。 */
+    onOpenKernelDumpSettings: () -> Unit = {}
 ) {
 
     // 快照：每轮刷新整体替换；内容相同（data class equals）时 Compose 不会触发无谓重组。
@@ -301,6 +305,9 @@ fun DetailsScreen(
 
     // 创建内存转储：不再确认，点菜单项直接开始；成功后弹结果框
     var dumpResult by remember { mutableStateOf<ProcessDumpResult?>(null) }
+
+    // kthreadd 的实时内核转储子菜单目标（非空 = 子菜单打开）
+    var kernelMenuTarget by remember { mutableStateOf<ProcessRow?>(null) }
 
     // 普通权限下转储被 EACCES 拒绝时，跳一次「所有文件访问」页并在授权后自动重试
     var dumpGrantTarget by remember { mutableStateOf<ProcessRow?>(null) }
@@ -360,7 +367,7 @@ fun DetailsScreen(
         killScope.launch {
 
             val result = withContext(Dispatchers.IO) {
-                UIService.instanceOrNull()?.dumpDetailProcessMemory(target.pid, target.startTicks)
+                UIService.instanceOrNull()?.dumpDetailProcessMemory(target.pid, target.startTicks, target.name)
                     ?: ProcessDumpResult(false, reason = AppStrings.s(R.string.details_service_not_ready))
             }
 
@@ -389,6 +396,39 @@ fun DetailsScreen(
                 dumpGrantTarget = null
 
                 killFailure = result.reason
+            }
+        }
+    }
+
+    /**
+     * 实时内核转储：kthreadd 菜单专用。
+     *
+     * 完整模式读 /proc/kcore；内核栈模式遍历 /proc 导出线程栈。
+     * 不支持时 UIService 已经把原因翻成「当前内核不支持内核实时转储」。
+     */
+    val performKernelDump: (KernelDumpMode) -> Unit = { mode ->
+
+        killScope.launch {
+
+            val result = withContext(Dispatchers.IO) {
+                UIService.instanceOrNull()?.dumpKernelMemory(mode)
+                    ?: ProcessDumpResult(
+                        false,
+                        reason = AppStrings.s(R.string.details_service_not_ready),
+                        kernelMode = mode
+                    )
+            }
+
+            if (result.ok) {
+                dumpResult = result
+            } else {
+                killFailure = result.reason.ifBlank {
+                    if (result.unsupported) {
+                        AppStrings.s(R.string.kernel_dump_unsupported)
+                    } else {
+                        AppStrings.s(R.string.details_operation_failed)
+                    }
+                }
             }
         }
     }
@@ -828,6 +868,7 @@ fun DetailsScreen(
             hostedInOverlay = hostedInOverlay,
             actionable = canAct,
             locationEnabled = hasProcessExecutablePath(target),
+            kernelDump = target.isKernelDumpTarget(),
 
             onDismiss = { actionTarget = null },
 
@@ -896,6 +937,8 @@ fun DetailsScreen(
                     }
 
                     DetailMenuAction.DUMP -> performDump(target)
+
+                    DetailMenuAction.KERNEL_DUMP -> kernelMenuTarget = target
 
                     // 原生进程直接打开；壳进程（app_process / tango_translator / zygote_tango）
                     // 先弹二选一：壳文件本身，还是它所属应用的 APK
@@ -1092,49 +1135,33 @@ fun DetailsScreen(
         )
     }
 
+    // ---------- kthreadd：实时内核转储子菜单 ----------
+    kernelMenuTarget?.let { target ->
+
+        DetailKernelDumpMenuDialog(
+            hostedInOverlay = hostedInOverlay,
+            onDismiss = { kernelMenuTarget = null },
+            onDump = { mode ->
+                kernelMenuTarget = null
+                performKernelDump(mode)
+            },
+            onChangeSettings = {
+                kernelMenuTarget = null
+                onOpenKernelDumpSettings()
+            }
+        )
+    }
+
     // ---------- 创建内存转储：成功 ----------
     // 没有确认层：菜单点了就直接转（失败按统一口径弹「无法完成该操作。」）。
     // 失败不走这里：统一进上面的 killFailure（标题「无法完成该操作。」+ 原因）。
     dumpResult?.let { result ->
 
-        DetailActionDialog(
-                hostedInOverlay = hostedInOverlay,
-
-                // 结果通知，不看一次不该消失；点空白等同"确定"
-                onDismissRequest = { dumpResult = null },
-
-                title = AppStrings.s(R.string.details_dump_progress_title),
-
-                body = {
-
-                    Text(
-                        text = AppStrings.s(R.string.details_dump_done_line),
-
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-
-                    Spacer(Modifier.height(8.dp))
-
-                    Text(
-                        text = AppStrings.s(R.string.details_dump_location, result.path),
-
-                        style = MaterialTheme.typography.bodySmall,
-
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                },
-
-                confirmText = AppStrings.s(R.string.common_ok),
-
-                onConfirm = { dumpResult = null },
-
-                // 第二个按钮：直接在系统文件管理器里打开 Download 目录
-                dismissText = AppStrings.s(R.string.details_dump_open_location),
-
-                onDismiss = {
-                    openDumpFolder(context, result.path)
-                    dumpResult = null
-                }
+        DumpSuccessDialog(
+            hostedInOverlay = hostedInOverlay,
+            kernelMode = result.kernelMode,
+            path = result.path,
+            onDismiss = { dumpResult = null }
         )
     }
 
@@ -1180,6 +1207,7 @@ private enum class DetailMenuAction {
     WAIT_CHAIN,
     DEBUG,
     DUMP,
+    KERNEL_DUMP,
     LOCATION,
     WEB_SEARCH,
     PROPERTIES,
@@ -1477,12 +1505,75 @@ private fun openFilePath(context: Context, path: String) {
 }
 
 /**
+ * 转储成功提示：进程页和详细信息页共用，版式照 Windows 任务管理器。
+ *
+ * 标题是「正在收集进程内存转储」（内核转储用对应的「正在创建…」），
+ * 正文只有「已成功创建文件。」和文件路径，不再塞大小 / 段数。
+ * 按钮顺序也是 Windows 的：确定在左，打开文件位置在右。
+ */
+@Composable
+internal fun DumpSuccessDialog(
+    hostedInOverlay: Boolean,
+    kernelMode: KernelDumpMode?,
+    path: String,
+    onDismiss: () -> Unit
+) {
+
+    val context = LocalContext.current
+
+    DetailActionDialog(
+        hostedInOverlay = hostedInOverlay,
+
+        // 结果通知，点空白等同"确定"
+        onDismissRequest = onDismiss,
+
+        title = AppStrings.s(
+            if (kernelMode != null) {
+                R.string.kernel_dump_progress_title
+            } else {
+                R.string.details_dump_progress_title
+            }
+        ),
+
+        body = {
+
+            Text(
+                text = AppStrings.s(R.string.details_dump_done_line),
+
+                style = MaterialTheme.typography.bodyMedium
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            Text(
+                text = AppStrings.s(R.string.details_dump_location, path),
+
+                style = MaterialTheme.typography.bodySmall,
+
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+
+        confirmText = AppStrings.s(R.string.common_ok),
+
+        onConfirm = onDismiss,
+
+        dismissText = AppStrings.s(R.string.details_dump_open_location),
+
+        onDismiss = {
+            openDumpFolder(context, path)
+            onDismiss()
+        }
+    )
+}
+
+/**
  * 「打开文件位置」：把转储所在的共享目录交给系统文件管理器。
  *
  * 共享存储走 ExternalStorageProvider 的 `primary:<相对路径>` 文档 URI，
  * 不依赖任何第三方文件管理器；没有应用能接收这个意图时，退回复制路径。
  */
-private fun openDumpFolder(context: Context, filePath: String) {
+internal fun openDumpFolder(context: Context, filePath: String) {
 
     val directory = filePath.substringBeforeLast('/', "")
 
@@ -1830,6 +1921,9 @@ private fun DetailMenuDialog(
     /** 进程有没有报出可执行路径：没有路径时「打开文件所在的位置」整项置灰 */
     locationEnabled: Boolean,
 
+    /** kthreadd：转储项换成带箭头的实时内核转储入口 */
+    kernelDump: Boolean,
+
     onDismiss: () -> Unit,
 
     onPick: (DetailMenuAction) -> Unit
@@ -1902,9 +1996,18 @@ private fun DetailMenuDialog(
             )
 
             DetailMenuItem(
-                label = AppStrings.s(R.string.details_menu_dump),
+                label = AppStrings.s(
+                    if (kernelDump) {
+                        R.string.details_menu_kernel_dump
+                    } else {
+                        R.string.details_menu_dump
+                    }
+                ),
                 enabled = actionable,
-                onClick = { onPick(DetailMenuAction.DUMP) }
+                arrow = kernelDump,
+                onClick = {
+                    onPick(if (kernelDump) DetailMenuAction.KERNEL_DUMP else DetailMenuAction.DUMP)
+                }
             )
 
             DetailMenuDivider()
@@ -1950,12 +2053,63 @@ private fun DetailMenuDialog(
     )
 }
 
+/**
+ * kthreadd 的实时内核转储子菜单。
+ *
+ * 条目与 Windows 任务管理器一致：完整实时内核内存转储 / 内核堆栈内存转储 /
+ * 分隔线 / 更改内存转储设置。三项都要求进程可操作，不可操作时整块置灰。
+ */
+@Composable
+private fun DetailKernelDumpMenuDialog(
+    hostedInOverlay: Boolean,
+    onDismiss: () -> Unit,
+    onDump: (KernelDumpMode) -> Unit,
+    onChangeSettings: () -> Unit
+) {
+
+    val body: @Composable ColumnScope.() -> Unit = {
+
+        Column(Modifier.widthIn(min = 240.dp)) {
+
+            DetailMenuItem(
+                label = AppStrings.s(R.string.kernel_dump_full),
+                enabled = true,
+                onClick = { onDump(KernelDumpMode.FULL) }
+            )
+
+            DetailMenuItem(
+                label = AppStrings.s(R.string.kernel_dump_stack),
+                enabled = true,
+                onClick = { onDump(KernelDumpMode.STACK) }
+            )
+
+            DetailMenuDivider()
+
+            DetailMenuItem(
+                label = AppStrings.s(R.string.kernel_dump_change_settings),
+                enabled = true,
+                onClick = onChangeSettings
+            )
+        }
+    }
+
+    DetailSurfaceDialog(
+        hostedInOverlay = hostedInOverlay,
+        onDismissRequest = onDismiss,
+        title = null,
+        body = body,
+        footer = null
+    )
+}
+
 /** 菜单里的一行：整行可点，灰项不吃点击，副标题说明为什么不做。 */
 @Composable
 private fun DetailMenuItem(
     label: String,
     enabled: Boolean,
     subtitle: String? = null,
+    /** 右侧画一个箭头，表示这一项会展开子菜单。 */
+    arrow: Boolean = false,
     onClick: () -> Unit
 ) {
 
@@ -1966,17 +2120,35 @@ private fun DetailMenuItem(
             .padding(horizontal = 4.dp, vertical = 10.dp)
     ) {
 
-        Text(
-            text = label,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
 
-            style = MaterialTheme.typography.bodyMedium,
+            Text(
+                text = label,
 
-            color = if (enabled) {
-                MaterialTheme.colorScheme.onSurface
-            } else {
-                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                modifier = Modifier.weight(1f),
+
+                style = MaterialTheme.typography.bodyMedium,
+
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                }
+            )
+
+            if (arrow) {
+
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
             }
-        )
+        }
 
         if (subtitle != null) {
 

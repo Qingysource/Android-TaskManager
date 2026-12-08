@@ -4,7 +4,8 @@
  * ============================================================
  *
  * 口径（来自用户）：
- * - 列表：本机安装的全部应用，含系统应用（PackageManager.getInstalledApplications，
+ * - 列表：按「显示所有进程的历史记录」设置决定显示范围。开启时为本机安装的全部应用
+ *   （含系统应用）；关闭时只显示非系统应用（PackageManager.getInstalledApplications，
  *   AndroidManifest 已声明 QUERY_ALL_PACKAGES）；
  * - CPU 时间：同一软件包名下所有进程自本页开账以来的 CPU 增量之和
  *   （C 后端 /proc/<pid>/stat 的 utime+stime 累计值采增量，pid+startTicks 认进程，
@@ -153,7 +154,9 @@ private enum class AppHistoryColumn(
 
 /** 应用历史记录页面入口，由 MainActivity 的 PageContent() 调用。 */
 @Composable
-fun ApphistoryScreen() {
+fun ApphistoryScreen(
+    showAllProcessHistory: Boolean = SettingsDefaults.showAllProcessHistory
+) {
 
     val context = LocalContext.current
 
@@ -348,14 +351,21 @@ fun ApphistoryScreen() {
             .orEmpty()
             .trim()
 
-        val filteredRows = remember(snapshot?.rows, searchQuery) {
+        // 「显示所有进程的历史记录」关闭时，应用历史页只列非系统应用；
+        // 开启时保留 PackageManager 返回的完整清单（含系统应用）。
+        val visibleRows = remember(snapshot?.rows, showAllProcessHistory) {
 
             val rows = snapshot?.rows.orEmpty()
 
+            if (showAllProcessHistory) rows else rows.filter { !it.systemApp }
+        }
+
+        val filteredRows = remember(visibleRows, searchQuery) {
+
             if (searchQuery.isEmpty()) {
-                rows
+                visibleRows
             } else {
-                rows.filter { row ->
+                visibleRows.filter { row ->
                     SearchMatcher.matches(searchQuery, row.label, row.packageName)
                 }
             }
@@ -441,7 +451,7 @@ fun ApphistoryScreen() {
                 }
             }
 
-            snapshot.rows.isEmpty() -> {
+            visibleRows.isEmpty() -> {
 
                 Box(Modifier.fillMaxSize())
             }

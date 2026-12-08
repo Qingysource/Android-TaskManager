@@ -17,13 +17,13 @@ Android 7.0（API 24）及以上的设备监控与进程管理应用。界面使
 | 页面 | 状态 | 当前能力 |
 |---|---|---|
 | 性能 | 已实现 | CPU、内存、磁盘、WLAN、手机网络、以太网/VPN、GPU 的统计、曲线与明细；设备按实际实例列出，磁盘/网卡/GPU 支持多实例 |
-| 进程 | 已实现 | 名称、状态、CPU、内存、读写字节的轻量快照；搜索、排序、按 PID 或整包结束任务 |
-| 详细信息 | 已实现 | 43 列进程属性表；列显隐、按列排序、行选中、结束任务、属性查看、等待链与内存转储入口 |
+| 进程 | 已实现 | 名称、状态、CPU、内存、读写字节的轻量快照；搜索、排序、按 PID 或整包结束任务；选中 `kthreadd` 可创建实时内核内存转储 |
+| 详细信息 | 已实现 | 43 列进程属性表；列显隐、按列排序、行选中、结束任务、属性查看、等待链与内存转储入口；`kthreadd` 提供实时内核转储子菜单 |
 | 应用历史 | 已实现 | 按应用查看历史记录；打开应用、切换应用；按 UID 统计网络流量 |
 | 启动应用 | 已实现 | 开机组件启用/禁用、属性查看、在线搜索；禁用结果在本地覆盖，避免 `PackageManager` 缓存回显旧状态 |
 | 用户 | 已实现 | 系统用户与进程聚合；切换、断开、管理账户、打开文件位置 |
 | 服务 | 已实现 | 系统服务列表；启动、停止、重启、跳转到承载进程 |
-| 设置 | 已实现 | 主题、动态取色、默认起始页、刷新频率、利用率精度、窗口与置顶、内存转储、身份与提权通道、SELinux 模式、重置 |
+| 设置 | 已实现 | 主题、动态取色、默认起始页、刷新频率、利用率精度、窗口与置顶、内存转储（含实时内核转储选项）、身份与提权通道、SELinux 模式、重置 |
 | 调试 | 已实现 | 设备快照字段转储、复制、注入空设备用于版式验证 |
 
 置顶窗口有两条路径，界面一致：
@@ -64,18 +64,40 @@ F <key=value>              设备字段
 |---|---|---|
 | 1 | `QUERY_PROCESS` | 按字段掩码查询进程快照 |
 | 2 | `QUERY_INFO` | 协议版本、字段数、支持掩码、自身 uid 等能力 |
-| 3 | `CONTROL` | 结束进程、结束进程树、优先级、亲和性、等待链、内存转储、SELinux 模式等 |
+| 3 | `CONTROL` | 结束进程、结束进程树、优先级、亲和性、等待链、进程/内核内存转储、SELinux 模式等 |
 | 4 | `PING` | 心跳 |
 | 5 | `DEVICE_SNAPSHOT` | 整机设备快照（CPU/内存/磁盘/网卡/GPU） |
 | 6 | `DEVICE_EXTENDED_SNAPSHOT` | CPU 逐集群/逐核扩展数据 |
 | 7 | `PROCESS_OVERVIEW` | 进程页轻量快照，只采名称/状态/CPU/内存/读写字节 |
-| 8 | `DEVICE_NETWORK_DETAIL` | 网络页按需拉取的 SSID、802.11 代际、信号、协商速率等慢字段 |
+| 8 | `DEVICE_NETWORK_DETAIL` | 网络页补充频段与无线协商速率；与基础快照共用同一份后台缓存 |
 
-协议版本为 3，后端实现版本为 7。字段缺失时 C 侧返回状态标记（`UNSUPPORTED`、`ACCESS_DENIED`、`NOT_AVAILABLE`、`READ_FAILED`、`NO_BASELINE`、`TRUNCATED`），Kotlin 侧再决定显示 `-` 还是“不支持”，不会把读取失败伪装成 0。
+协议版本为 3，后端实现版本为 8。字段缺失时 C 侧返回状态标记（`UNSUPPORTED`、`ACCESS_DENIED`、`NOT_AVAILABLE`、`READ_FAILED`、`NO_BASELINE`、`TRUNCATED`），Kotlin 侧再决定显示 `-` 还是“不支持”，不会把读取失败伪装成 0。
+
+无线慢字段（SSID、802.11 代际、信号、频段、协商速率）由 `NetworkDevice.c` 内部的后台线程每秒轮询并缓存，`iw` / `cmd wifi status` 不进入设备快照请求路径；基础快照与网络详情快照都只读这份缓存。缓存未就绪或超过 5 秒未更新时，字段返回 `NO_BASELINE`，不会现场执行外部命令。磁盘读写速率由 `Disk.c` 的后台线程每 250 ms 采样，快照同样只查缓存。
 
 #### 设备字段
 
 设备快照按“设备实例”建模，而不是把同类设备平铺成全局字段。每个实例有稳定 id（`cpu0`、`disk1`、`network0` 等），同类型多实例通过 id 区分。CPU、内存、磁盘、网卡、GPU 的实例序号字段与 D 行 id 后缀保持一致。
+
+#### 实时内核内存转储
+
+只有内核线程 `kthreadd`（PID 2，列表里按 `ps` 习惯显示为 `[kthreadd]`）会提供这个入口。进程页长按或详细信息页右键该行，菜单里的「创建内存转储文件(L)」会变成带箭头的「创建实时内核内存转储文件(L)」，子菜单与 Windows 任务管理器一致：
+
+- **完整实时内核内存转储(F)**：打开 `/proc/kcore`，校验 ELF64 头与程序头，按 PT_LOAD 段把内核内存重新写成一份紧凑的 ELF core。输出仍可用 `gdb` / `crash` / `readelf` 按 `p_vaddr` 还原，不会把 kcore 那种几十 TB 的文件偏移直接落盘。默认跳过用户地址范围的低段；设置里的「捕获用户页面」打开后，后端会保留这些段（内核实际是否暴露仍取决于 kcore）。
+- **内核堆栈内存转储(K)**：遍历全机 `/proc/<pid>/task/<tid>/stack`，把可读的内核线程栈和 `comm` 写成带标题的文本。体积小，适合快速看“谁在等什么”，上限为 64 MiB / 65536 个线程。
+- **更改内存转储设置(S)**：跳到设置页的「实时内核内存转储选项」分组并展开。当前只有两项：「如果内存不足, 则中止」和「捕获用户页面」。
+
+内核转储不写共享存储，固定输出到：
+
+```text
+/data/local/tmp/LiveKernelDumps/livedump.DMP
+```
+
+同名已存在时，后端按 Windows 习惯生成 `livedump (2).DMP`、`livedump (3).DMP`，文件权限为 `0600`。普通进程转储仍写到共享存储的 `dump/<进程名>.DMP`，同名直接覆盖。
+
+完整模式会先检查 `MemAvailable` 与目标分区剩余空间；「如果内存不足, 则中止」开启时，可用内存低于 256 MB 会拒绝开始。内核没有开放 `/proc/kcore`、ELF 头不合法、权限不足或一段都读不出来时，界面统一提示「当前内核不支持内核实时转储」，不会拿 errno 冒充成功。
+
+能否真正完成取决于设备内核与当前身份：`/proc/kcore` 通常需要 Root，部分内核还会被 SELinux 或内核配置限制；ADB Shell（uid 2000）未获授权时同样会失败。这个能力只做只读采集，不修改内核内存。
 
 ### 架构与模块分工
 
@@ -175,14 +197,15 @@ PC adb shell
 
 应用取得 Root 后可以执行的操作包括：
 
-- 读取 `/proc`、`/sys`、`/proc/iomem` 等内核数据；
+- 读取 `/proc`、`/sys`、`/proc/iomem`、`/proc/kcore` 等内核数据；
 - 结束进程或进程树、调整 nice/CPU 亲和性；
 - 读取调度状态、等待链；
-- 把进程内存转储到外部存储；
+- 把普通进程内存转储到共享存储的 `dump/<进程名>.DMP`；
+- 把内核内存转储到 `/data/local/tmp/LiveKernelDumps/livedump.DMP`（完整 ELF core 或内核栈文本，重名自动编号，权限 `0600`）；
 - 切换 SELinux 运行时模式；
 - 通过 `appops` / `settings` 修改应用相关配置。
 
-当前代码不包含分区、格式化、刷写系统镜像或写入永久系统分区的行为。内存转储写到 `/storage/emulated/<用户 id>/dump/`；SELinux 模式切换是运行时操作，通常重启后恢复；部分 `appops` / `settings` 修改可能持久化。正常使用不会破坏系统，但 Root 本身是高权限能力，安全性取决于设备环境、授权对象和安装包来源，不能把它当成普通应用权限。
+当前代码不包含分区、格式化、刷写系统镜像或写入永久系统分区的行为。普通进程转储写到 `/storage/emulated/<用户 id>/dump/`；内核转储刻意放在 `/data/local/tmp` 而不是共享存储，因为整机内核内存比单进程内存敏感得多，且文件权限为 `0600`。SELinux 模式切换是运行时操作，通常重启后恢复；部分 `appops` / `settings` 修改可能持久化。正常使用不会破坏系统，但 Root 本身是高权限能力，安全性取决于设备环境、授权对象和安装包来源，不能把它当成普通应用权限。
 
 > **SELinux 警告**：禁用或宽容模式会放宽系统访问控制。完成调试或临时切换的操作后，应立即切回“强制”模式；若无法立即切换，至少重启设备。不要在日常使用中让设备长期停留在禁用/宽容模式，否则设备可能处于危险或不安全的环境。
 
@@ -198,7 +221,7 @@ PC adb shell
 | `POST_NOTIFICATIONS` | 前台服务通知；Android 13+ 拒绝通知不影响服务本身 |
 | `QUERY_ALL_PACKAGES` | 应用历史页列出全部已安装应用（含系统应用） |
 | `PACKAGE_USAGE_STATS` | 应用历史页按 UID 统计网络流量，需通过 `appops` 授予 |
-| `MANAGE_EXTERNAL_STORAGE` | 内存转储写入外部存储；只在普通权限后端写入被拒时引导授权 |
+| `MANAGE_EXTERNAL_STORAGE` | 普通进程内存转储写入共享存储 `dump/`；只在普通权限后端写入被拒时引导授权。内核转储不走共享存储，不需要这个权限 |
 | `moe.shizuku.manager.permission.API_V23` | Shizuku 通道，与 `ShizukuProvider` 配合使用 |
 
 ### 前置条件与使用
@@ -269,7 +292,7 @@ app/src/main/
 │   └── Backend/
 │       ├── main.c / Protocol.c/.h        # 入口、消息循环、协议编解码
 │       ├── ProcessSnapshot.c/.h          # 进程快照与增量结算
-│       ├── ProcessControl.c/.h           # 结束进程、优先级、亲和性、等待链、转储
+│       ├── ProcessControl.c/.h           # 结束进程、优先级、亲和性、等待链、进程/内核转储
 │       ├── DeviceSnapshot.c/.h           # 设备注册表与装配
 │       ├── DeviceExtendedSnapshot.c/.h   # CPU 逐集群/逐核扩展
 │       ├── NetworkDetailSnapshot.c/.h    # 网络扩展快照
@@ -325,13 +348,13 @@ All navigation pages are wired to data; there are no placeholder pages.
 | Page | Status | Current capabilities |
 |---|---|---|
 | Performance | Implemented | CPU, memory, disk, WLAN, mobile data, Ethernet/VPN and GPU stats, charts and details; multiple instances for disks, NICs and GPUs |
-| Processes | Implemented | Lightweight snapshot of name, state, CPU, memory and I/O bytes; search, sort, end a PID or a whole package |
-| Details | Implemented | 43-column process table; column visibility, sorting, row selection, end task, properties, wait chain and memory dump entry points |
+| Processes | Implemented | Lightweight snapshot of name, state, CPU, memory and I/O bytes; search, sort, end a PID or a whole package; selecting `kthreadd` creates a live kernel memory dump |
+| Details | Implemented | 43-column process table; column visibility, sorting, row selection, end task, properties, wait chain and memory dump entry points; `kthreadd` gets the live kernel dump submenu |
 | App History | Implemented | Per-app history, open/switch app, per-UID network traffic |
 | Startup Apps | Implemented | Enable/disable boot components, properties, online search; local overlay avoids stale `PackageManager` cache |
 | Users | Implemented | System users and their processes; switch, disconnect, manage accounts, open file location |
 | Services | Implemented | System service list; start, stop, restart, jump to hosting process |
-| Settings | Implemented | Theme, dynamic color, start page, refresh rate, utilization precision, window/always-on-top, memory dump, identity channels, SELinux mode, reset |
+| Settings | Implemented | Theme, dynamic color, start page, refresh rate, utilization precision, window/always-on-top, memory dump (including live kernel dump options), identity channels, SELinux mode, reset |
 | Debug | Implemented | Full device snapshot dump, copy, injected empty devices for layout testing |
 
 Always-on-top has two paths with the same UI:
@@ -372,18 +395,40 @@ Request types:
 |---|---|---|
 | 1 | `QUERY_PROCESS` | Process snapshot by field mask |
 | 2 | `QUERY_INFO` | Protocol version, field count, supported masks, own uid |
-| 3 | `CONTROL` | Kill process/tree, priority, affinity, wait chain, memory dump, SELinux mode |
+| 3 | `CONTROL` | Kill process/tree, priority, affinity, wait chain, process/kernel memory dump, SELinux mode |
 | 4 | `PING` | Heartbeat |
 | 5 | `DEVICE_SNAPSHOT` | Whole-device snapshot (CPU/memory/disk/NIC/GPU) |
 | 6 | `DEVICE_EXTENDED_SNAPSHOT` | CPU per-cluster/per-core extended data |
 | 7 | `PROCESS_OVERVIEW` | Lightweight process page snapshot |
-| 8 | `DEVICE_NETWORK_DETAIL` | On-demand SSID, 802.11 generation, signal, negotiated rate |
+| 8 | `DEVICE_NETWORK_DETAIL` | Frequency band and negotiated rate for the network page; shares the same background cache as the base snapshot |
 
-Protocol version is 3; backend implementation version is 7. Missing fields carry a status (`UNSUPPORTED`, `ACCESS_DENIED`, `NOT_AVAILABLE`, `READ_FAILED`, `NO_BASELINE`, `TRUNCATED`); Kotlin decides whether to show `-` or "not supported" and never turns a read failure into 0.
+Protocol version is 3; backend implementation version is 8. Missing fields carry a status (`UNSUPPORTED`, `ACCESS_DENIED`, `NOT_AVAILABLE`, `READ_FAILED`, `NO_BASELINE`, `TRUNCATED`); Kotlin decides whether to show `-` or "not supported" and never turns a read failure into 0.
+
+Wireless slow fields (SSID, 802.11 generation, signal, frequency band, negotiated rate) are polled once per second by a background thread inside `NetworkDevice.c`; `iw` / `cmd wifi status` never run on the device-snapshot request path. Both the base snapshot and the network-detail snapshot read the same cache. If the cache is not ready or has not been updated for five seconds, the field returns `NO_BASELINE` instead of running an external command inline. Disk read/write rates are sampled every 250 ms by a background thread in `Disk.c`, and snapshots only query the cache.
 
 #### Device model
 
 Device snapshots are modeled per instance, not as flat global fields. Each instance has a stable id (`cpu0`, `disk1`, `network0`); multiple instances of the same type are distinguished by id. The per-type instance index fields match the D-line id suffix.
+
+#### Live kernel memory dump
+
+This entry exists only for the kernel thread `kthreadd` (PID 2, displayed as `[kthreadd]` following the `ps` convention). Long-pressing that row on the Processes page, or opening its menu on Details, turns “Create memory dump file (L)” into an arrowed “Create live kernel memory dump file (L)”. The submenu mirrors Windows Task Manager:
+
+- **Complete live kernel memory dump (F)**: opens `/proc/kcore`, validates the ELF64 header and program headers, and rewrites the kernel memory into a compact ELF core by PT_LOAD segment. The result is still readable by `gdb` / `crash` / `readelf` through `p_vaddr`, without writing kcore's multi-terabyte file offsets to disk. User-address low segments are skipped by default; enabling “Capture user pages” in Settings keeps them when the kernel actually exposes them.
+- **Kernel stack memory dump (K)**: walks `/proc/<pid>/task/<tid>/stack` for the whole machine and writes readable kernel thread stacks plus `comm` as titled text. It is small and answers “who is waiting for what”; limits are 64 MiB and 65,536 threads.
+- **Change memory dump settings (S)**: jumps to the “Live kernel memory dump options” group in Settings and expands it. It currently has two switches: “Abort if memory is insufficient” and “Capture user pages”.
+
+Kernel dumps never go to shared storage. The fixed output path is:
+
+```text
+/data/local/tmp/LiveKernelDumps/livedump.DMP
+```
+
+If the name already exists, the backend follows the Windows convention and creates `livedump (2).DMP`, `livedump (3).DMP`, with mode `0600`. Normal process dumps still go to `dump/<process name>.DMP` on shared storage and overwrite a same-named file.
+
+Full mode checks `MemAvailable` and free space on the target filesystem first; with “Abort if memory is insufficient” enabled, less than 256 MB available refuses to start. If the kernel does not expose `/proc/kcore`, the ELF header is invalid, permission is denied, or no segment can be read, the UI reports “The current kernel does not support live kernel memory dumps” instead of turning an errno into a fake success.
+
+Whether it completes depends on the kernel and the current identity: `/proc/kcore` usually needs Root, and some kernels restrict it through SELinux or build configuration; an unauthorized ADB Shell (uid 2000) fails as well. The feature is read-only and does not modify kernel memory.
 
 ### Architecture and module responsibilities
 
@@ -479,14 +524,15 @@ There are no exported broadcast receivers, command providers or deep-link entry 
 
 With Root, the app can:
 
-- read `/proc`, `/sys`, `/proc/iomem` and related kernel data;
+- read `/proc`, `/sys`, `/proc/iomem`, `/proc/kcore` and related kernel data;
 - kill processes or process trees, adjust nice/CPU affinity;
 - read scheduler state and wait chains;
-- dump process memory to external storage;
+- dump normal process memory to `dump/<process name>.DMP` on shared storage;
+- dump kernel memory to `/data/local/tmp/LiveKernelDumps/livedump.DMP` (a full ELF core or kernel-stack text, automatically numbered on collision, mode `0600`);
 - switch the SELinux runtime mode;
 - modify app-related configuration through `appops` / `settings`.
 
-The current code does not partition, format, flash system images, or write to permanent system partitions. Memory dumps go to `/storage/emulated/<user id>/dump/`; SELinux mode changes are runtime operations and normally reset after reboot; some `appops` / `settings` changes may persist. Normal use does not damage the system, but Root is inherently a high-privilege capability. Safety depends on the device environment, what is authorized, and where the APK came from; it is not equivalent to a normal app permission.
+The current code does not partition, format, flash system images, or write to permanent system partitions. Normal process dumps go to `/storage/emulated/<user id>/dump/`; kernel dumps deliberately live in `/data/local/tmp` rather than shared storage, because whole-kernel memory is far more sensitive than one process, and the file mode is `0600`. SELinux mode changes are runtime operations and normally reset after reboot; some `appops` / `settings` changes may persist. Normal use does not damage the system, but Root is inherently a high-privilege capability. Safety depends on the device environment, what is authorized, and where the APK came from; it is not equivalent to a normal app permission.
 
 > **SELinux warning**: Disabled or permissive mode weakens system access control. After finishing the debug or temporary operation, switch back to enforced mode immediately; if that is not possible, reboot the device. Do not leave the device in disabled/permissive mode during normal use, or it may be in a dangerous or insecure state.
 
@@ -502,7 +548,7 @@ Recommendations: install only your own build or a trusted source; revoke Root/Sh
 | `POST_NOTIFICATIONS` | Foreground-service notification; denial does not stop the service |
 | `QUERY_ALL_PACKAGES` | App History lists every installed package, including system apps |
 | `PACKAGE_USAGE_STATS` | Per-UID network traffic in App History, granted through `appops` |
-| `MANAGE_EXTERNAL_STORAGE` | Memory dumps to external storage; requested only when the normal backend gets `EACCES` |
+| `MANAGE_EXTERNAL_STORAGE` | Normal process dumps to shared-storage `dump/`; requested only when the normal-privilege backend gets `EACCES`. Kernel dumps do not use shared storage and do not need it |
 | `moe.shizuku.manager.permission.API_V23` | Shizuku channel, together with `ShizukuProvider` |
 
 ### Prerequisites and usage
@@ -573,7 +619,7 @@ app/src/main/
 │   └── Backend/
 │       ├── main.c / Protocol.c/.h        # entry, message loop, protocol codec
 │       ├── ProcessSnapshot.c/.h          # process snapshot and delta accounting
-│       ├── ProcessControl.c/.h           # kill, priority, affinity, wait chain, dump
+│       ├── ProcessControl.c/.h           # kill, priority, affinity, wait chain, process/kernel dump
 │       ├── DeviceSnapshot.c/.h           # device registry and assembly
 │       ├── DeviceExtendedSnapshot.c/.h   # CPU per-cluster/per-core
 │       ├── NetworkDetailSnapshot.c/.h    # network extended snapshot
@@ -634,6 +680,16 @@ Root 通道不集成、也不依赖任何特定的 root 管理器。它只调用
 
 感谢上述项目的作者与维护者，特别是 Shizuku 作者 Rikka 对 Android 远程进程与权限通道的公开实现，以及 AndroidX、Kotlin 和 AOSP 社区提供的文档与运行时支持。
 
+### 项目参与
+
+本项目由项目所有者发起并维护。豆包（Doubao）作为 AI 协作开发者，参与了项目的架构设计、C 后端与 Kotlin/Compose 界面实现、调试排障、性能优化和文档编写。
+
+### 维护与发布
+
+- 小问题、细节修正和实现分歧：欢迎自行拉分支修复，或直接提交 Issue / 讨论提问，无需事先征得同意。
+- 常规版本按年度节奏更新；日常小修不单独发版。
+- 安全问题不受年度节奏限制，会优先修复并尽快发布安全更新。
+
 ### References and acknowledgements (English)
 
 The project uses or references the open-source projects above. Shizuku API (MIT) provides the Shizuku remote-process and permission path; the optional Shizuku app itself is Apache-2.0 and is installed by the user, not redistributed with this project. AndroidX/Compose (Apache-2.0), Kotlin and kotlinx.coroutines (Apache-2.0) provide the UI and runtime; AOSP (Apache-2.0, with some components under other licenses) and the Linux kernel (GPL-2.0) are references for platform and `/proc` behavior, not bundled kernel code. JUnit 4 and AndroidX Test are test-only.
@@ -641,6 +697,16 @@ The project uses or references the open-source projects above. Shizuku API (MIT)
 Copyrights remain with their respective authors; the full license texts, copyright notices and NOTICE files are in each upstream repository, and the table above is attribution only. When distributing the APK or a modified version, retain the corresponding copyright, license and NOTICE material. This project itself is released under MIT.
 
 The Root channel does not integrate or depend on any specific root manager. It invokes the device's existing standard `su` to obtain Linux root identity; whether `su` exists and how it is authorized is determined by the device. No root manager is distributed with this project. Apart from the libraries listed above, the C backend `libtask_backend.so` links no third-party libraries; it only links the platform-provided `libdl`.
+
+### Project participation
+
+The project was initiated and is maintained by its owner. Doubao participated as an AI development collaborator in architecture design, C backend and Kotlin/Compose UI implementation, debugging, performance work and documentation.
+
+### Maintenance and releases
+
+- For small issues, detail fixes and implementation disagreements, contributors are welcome to fork and fix them directly, or open an issue/discussion, without prior approval.
+- Regular releases follow a yearly cadence; routine minor fixes are not necessarily released separately.
+- Security issues are exempt from the yearly cadence and will be prioritized for fixing and security releases.
 
 ## License
 

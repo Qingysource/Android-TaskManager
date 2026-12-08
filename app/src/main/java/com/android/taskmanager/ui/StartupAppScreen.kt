@@ -427,9 +427,15 @@ fun StartupAppScreen() {
 
                 else -> {
 
+                    // 开机后已运行时长：固定放在表格上方、靠右。
+                    // 之前只有浮窗的操作栏会显示，主界面竖屏 / 横屏都没有；
+                    // 现在改由页面自己画一行，三种宿主都能看到。
+                    StartupUptimeRow(bootUptimeMs = table?.bootUptimeMs ?: 0L)
+
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .fillMaxWidth()
+                            .weight(1f)
                             .horizontalScroll(horizontalState)
                     ) {
 
@@ -531,6 +537,34 @@ fun StartupAppScreen() {
                 }
             )
         }
+    }
+}
+
+/**
+ * 表格上方的「开机后已运行」行：靠右、单行，不随表格横向滚动。
+ *
+ * 主界面竖屏 / 横屏和浮窗共用这一行；浮窗的通用操作栏不再重复显示。
+ */
+@Composable
+private fun StartupUptimeRow(bootUptimeMs: Long) {
+
+    if (bootUptimeMs <= 0L) return
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(28.dp)
+            .padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+
+        Text(
+            text = AppStrings.s(R.string.startup_uptime, formatBootUptime(bootUptimeMs)),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
     }
 }
 

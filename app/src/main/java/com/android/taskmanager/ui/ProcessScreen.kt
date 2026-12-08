@@ -28,7 +28,9 @@
 package com.android.taskmanager
 
 import android.content.ActivityNotFoundException
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 
@@ -583,12 +585,56 @@ private fun sortProcessesOfGroup(
 @Composable
 fun ProcessScreen(
     hostedInOverlay: Boolean = false,
-    onOpenDetails: (Int, Long, String?) -> Unit = { _, _, _ -> }
+    minimizeWhenInUse: Boolean = SettingsDefaults.minimizeWhenInUse,
+    onOpenDetails: (Int, Long, String?) -> Unit = { _, _, _ -> },
+    onOpenKernelDumpSettings: () -> Unit = {}
 ) {
 
     val context = LocalContext.current
 
     val appHistoryManager = remember(context) { PageManagers.appHistory(context) }
+
+    /**
+     * 进程页专用的“切换到”：
+     *
+     * - 应用历史页仍直接调 [AppHistoryManager.openApp]，不受本设置影响；
+     * - 这里先拉起目标应用，成功后再隐藏本应用窗口；
+     * - 普通界面把当前任务移到后台，悬浮窗 / 无障碍置顶窗则收起顶层窗口。
+     *
+     * 先启动再收窗：如果先收窗，UIService 可能已经不在“可见”状态，
+     * Android 的后台启动限制会让目标应用拉不起来。
+     */
+    fun switchToPackage(packageName: String?) {
+
+        if (packageName == null) return
+
+        val launched = appHistoryManager.openApp(packageName)
+
+        if (!launched || !minimizeWhenInUse) return
+
+        if (hostedInOverlay) {
+            UIService.instanceOrNull()?.hideOverlay()
+            return
+        }
+
+        // 切到本应用自己时，目标仍是同一个任务，moveTaskToBack 会把刚拉起的界面
+        // 一起藏掉；这种边界不做“最小化”。
+        if (packageName == context.packageName) return
+
+        val activity = context.findHostActivity()
+
+        if (activity != null) {
+            activity.moveTaskToBack(true)
+
+            // 普通界面也要顺手收掉可能同时存在的悬浮窗 / 无障碍置顶窗，
+            // 否则目标应用虽然起来了，窗口还会盖在它上面。
+            UIService.instanceOrNull()?.hideOverlay()
+        } else {
+            // 宿主不是 Activity 但仍未标 hostedInOverlay（例如某些窗口宿主），
+            // 按顶层窗口处理，保证悬浮窗不会继续盖在目标应用上。
+            UIService.instanceOrNull()?.hideOverlay()
+        }
+    }
 
     val scope = rememberCoroutineScope()
 
@@ -606,6 +652,9 @@ fun ProcessScreen(
     var packageMenuTarget by remember { mutableStateOf<PackageMenuTarget?>(null) }
 
     var processMenuTarget by remember { mutableStateOf<ProcessMenuTarget?>(null) }
+
+    // kthreadd 的子菜单：完整内核转储 / 内核栈转储 / 去设置页。
+    var kernelMenuTarget by remember { mutableStateOf<ProcessMenuTarget?>(null) }
 
     // 壳进程（app_process / 转译层）的“打开位置”二选一：壳文件本身，还是应用 APK。
     var locationTarget by remember { mutableStateOf<ProcessMenuTarget?>(null) }
@@ -1115,7 +1164,7 @@ fun ProcessScreen(
                 },
                 onSwitchTo = {
                     packageMenuTarget = null
-                    group.packageName?.let(appHistoryManager::openApp)
+                    switchToPackage(group.packageName)
                 },
                 onEndTask = {
                     packageMenuTarget = null
@@ -1143,10 +1192,12 @@ fun ProcessScreen(
                 switchEnabled = switchPackage != null,
                 endEnabled = !ProcessSelectionState.busy,
                 locationEnabled = locationEnabled,
+                // 内核线程的名称列带方括号（[kthreadd]），判据里剥掉再比
+                kernelDump = process.pid == 2 && isKernelThreadName(process.name),
                 onDismiss = { processMenuTarget = null },
                 onSwitchTo = {
                     processMenuTarget = null
-                    switchPackage?.let(appHistoryManager::openApp)
+                    switchToPackage(switchPackage)
                 },
                 onEndTask = {
                     processMenuTarget = null
@@ -1166,7 +1217,7 @@ fun ProcessScreen(
 
                         val result = withContext(Dispatchers.IO) {
                             UIService.instanceOrNull()
-                                ?.dumpDetailProcessMemory(process.pid, process.startTicks)
+                                ?.dumpDetailProcessMemory(process.pid, process.startTicks, process.name)
                         }
 
                         if (result == null) {
@@ -1180,6 +1231,10 @@ fun ProcessScreen(
                             dumpResult = result
                         }
                     }
+                },
+                onKernelDump = {
+                    processMenuTarget = null
+                    kernelMenuTarget = target
                 },
                 onGotoDetails = {
                     processMenuTarget = null
@@ -1199,6 +1254,39 @@ fun ProcessScreen(
                 onProperties = {
                     processMenuTarget = null
                     propertiesTarget = process
+                }
+            )
+        }
+
+        // kthreadd 的「创建实时内核内存转储文件」子菜单：
+        // 完整 / 内核栈 / 更改设置。只对 kthreadd 打开，其他进程仍是原来的单进程转储。
+        kernelMenuTarget?.let { target ->
+
+            ProcessKernelDumpMenuDialog(
+                onDismiss = { kernelMenuTarget = null },
+                onDump = { mode ->
+                    kernelMenuTarget = null
+                    scope.launch {
+
+                        val result = withContext(Dispatchers.IO) {
+                            UIService.instanceOrNull()?.dumpKernelMemory(mode)
+                        }
+
+                        if (result == null) {
+                            ProcessSelectionState.failure =
+                                AppStrings.s(R.string.details_service_not_ready)
+                        } else if (!result.ok) {
+                            ProcessSelectionState.failure = result.reason.ifBlank {
+                                AppStrings.s(R.string.details_operation_failed)
+                            }
+                        } else {
+                            dumpResult = result
+                        }
+                    }
+                },
+                onChangeSettings = {
+                    kernelMenuTarget = null
+                    onOpenKernelDumpSettings()
                 }
             )
         }
@@ -1287,27 +1375,14 @@ fun ProcessScreen(
             )
         }
 
-        // 内存转储成功：与详细信息页同一套结果文案。
+        // 内存转储成功：与详细信息页共用同一个提示（标题 / 正文 / 两个按钮都一致）。
         dumpResult?.let { result ->
 
-            AppAlertDialog(
-                onDismissRequest = { dumpResult = null },
-                title = { Text(AppStrings.s(R.string.details_dump_title)) },
-                text = {
-                    Text(
-                        AppStrings.s(
-                            R.string.details_dump_done,
-                            result.path,
-                            formatMemory(result.bytes),
-                            result.segments
-                        )
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = { dumpResult = null }) {
-                        Text(AppStrings.s(R.string.common_ok))
-                    }
-                }
+            DumpSuccessDialog(
+                hostedInOverlay = hostedInOverlay,
+                kernelMode = result.kernelMode,
+                path = result.path,
+                onDismiss = { dumpResult = null }
             )
         }
         }
@@ -2204,12 +2279,15 @@ private fun ProcessActionMenuDialog(
     switchEnabled: Boolean,
     endEnabled: Boolean,
     locationEnabled: Boolean,
+    /** kthreadd 才把「创建内存转储文件」换成带箭头的实时内核转储子菜单。 */
+    kernelDump: Boolean,
     onDismiss: () -> Unit,
     onSwitchTo: () -> Unit,
     onEndTask: () -> Unit,
     onResourceValues: () -> Unit,
     onFeedback: () -> Unit,
     onDump: () -> Unit,
+    onKernelDump: () -> Unit,
     onGotoDetails: () -> Unit,
     onOpenLocation: () -> Unit,
     onSearch: () -> Unit,
@@ -2263,8 +2341,15 @@ private fun ProcessActionMenuDialog(
             )
 
             ProcessMenuItem(
-                label = AppStrings.s(R.string.details_menu_dump),
-                onClick = onDump
+                label = AppStrings.s(
+                    if (kernelDump) {
+                        R.string.details_menu_kernel_dump
+                    } else {
+                        R.string.details_menu_dump
+                    }
+                ),
+                arrow = kernelDump,
+                onClick = if (kernelDump) onKernelDump else onDump
             )
 
             ProcessMenuDivider()
@@ -2290,6 +2375,40 @@ private fun ProcessActionMenuDialog(
                 onClick = onProperties
             )
         }
+    }
+}
+
+/**
+ * kthreadd 的实时内核转储子菜单。
+ *
+ * 条目顺序按参考图：完整实时内核内存转储 / 内核堆栈内存转储 / 更改内存转储设置，
+ * 前两项之间不画线，设置项前画一条分割线。
+ */
+@Composable
+private fun ProcessKernelDumpMenuDialog(
+    onDismiss: () -> Unit,
+    onDump: (KernelDumpMode) -> Unit,
+    onChangeSettings: () -> Unit
+) {
+
+    ProcessMenuSurface(onDismiss = onDismiss) {
+
+        ProcessMenuItem(
+            label = AppStrings.s(R.string.kernel_dump_full),
+            onClick = { onDump(KernelDumpMode.FULL) }
+        )
+
+        ProcessMenuItem(
+            label = AppStrings.s(R.string.kernel_dump_stack),
+            onClick = { onDump(KernelDumpMode.STACK) }
+        )
+
+        ProcessMenuDivider()
+
+        ProcessMenuItem(
+            label = AppStrings.s(R.string.kernel_dump_change_settings),
+            onClick = onChangeSettings
+        )
     }
 }
 
@@ -2691,6 +2810,13 @@ private fun openFilePath(context: Context, path: String) {
     } catch (_: Exception) {
         // 没有应用能接、或 provider 拒绝：静默不打开，不提示
     }
+}
+
+/** 从 Compose 的 ContextThemeWrapper 里找到承载页面的 Activity；浮窗宿主返回 null。 */
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }
 
 /** 打开外部链接；没有浏览器就什么都不做。 */

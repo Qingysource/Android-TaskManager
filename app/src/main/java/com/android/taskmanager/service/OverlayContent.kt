@@ -45,6 +45,10 @@ import androidx.compose.material3.TextButton
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,6 +126,14 @@ internal fun OverlayPageFrame(
         OVERLAY_PAGES
     } else {
         OVERLAY_PAGES.filterNot { it == SettingsCatalog.PAGE_DEBUG }
+    }
+
+    // kthreadd 的「更改内存转储设置」：浮窗里同样切到设置页并定位到内核转储分组。
+    var focusKernelDump by remember { mutableStateOf(false) }
+
+    val openKernelDumpSettings: () -> Unit = {
+        focusKernelDump = true
+        onPageSelected(SettingsCatalog.PAGE_SETTINGS)
     }
 
     LaunchedEffect(debugEntryAvailable, pageName) {
@@ -249,7 +261,10 @@ internal fun OverlayPageFrame(
                             pageName = pageName,
                             settingsProvider = settingsProvider,
                             onSettingChanged = onSettingChanged,
-                            onPageSelected = onPageSelected
+                            onPageSelected = onPageSelected,
+                            onOpenKernelDumpSettings = openKernelDumpSettings,
+                            focusKernelDump = focusKernelDump,
+                            onKernelDumpFocusConsumed = { focusKernelDump = false }
                         )
                     }
                 }
@@ -294,22 +309,31 @@ private fun OverlayPageBody(
     pageName: String,
     settingsProvider: () -> SettingsValues,
     onSettingChanged: (SettingKey, Any) -> Unit,
-    onPageSelected: (String) -> Unit
+    onPageSelected: (String) -> Unit,
+    onOpenKernelDumpSettings: () -> Unit,
+    focusKernelDump: Boolean,
+    onKernelDumpFocusConsumed: () -> Unit
 ) {
     when (pageName) {
         SettingsCatalog.PAGE_PERFORMANCE -> PerformanceScreen(hostedInOverlay = true)
 
-        SettingsCatalog.PAGE_APP_HISTORY -> ApphistoryScreen()
+        SettingsCatalog.PAGE_APP_HISTORY -> ApphistoryScreen(
+            showAllProcessHistory = settingsProvider().showAllProcessHistory
+        )
 
         SettingsCatalog.PAGE_STARTUP -> StartupAppScreen()
 
         SettingsCatalog.PAGE_USERS -> UsersScreen(
+            showFullAccountName = settingsProvider().showFullAccountName,
             onOpenDetails = { pid, startTicks, name ->
                 openDetailsFromOverlay(pid, startTicks, name, onPageSelected)
             }
         )
 
-        SettingsCatalog.PAGE_DETAILS -> DetailsScreen(hostedInOverlay = true)
+        SettingsCatalog.PAGE_DETAILS -> DetailsScreen(
+            hostedInOverlay = true,
+            onOpenKernelDumpSettings = onOpenKernelDumpSettings
+        )
 
         SettingsCatalog.PAGE_SERVICES -> ServicesScreen(
             onOpenDetails = { pid, startTicks, name ->
@@ -324,15 +348,19 @@ private fun OverlayPageBody(
         SettingsCatalog.PAGE_SETTINGS -> SettingsScreen(
             initialValues = settingsProvider(),
             onSettingChanged = onSettingChanged,
-            hostedInOverlay = true
+            hostedInOverlay = true,
+            focusKernelDump = focusKernelDump,
+            onFocusKernelDumpConsumed = onKernelDumpFocusConsumed
         )
 
         // 兜底：一律回进程页，绝不把悬浮窗画成空白
         else -> ProcessScreen(
             hostedInOverlay = true,
+            minimizeWhenInUse = settingsProvider().minimizeWhenInUse,
             onOpenDetails = { pid, startTicks, name ->
                 openDetailsFromOverlay(pid, startTicks, name, onPageSelected)
-            }
+            },
+            onOpenKernelDumpSettings = onOpenKernelDumpSettings
         )
     }
 }

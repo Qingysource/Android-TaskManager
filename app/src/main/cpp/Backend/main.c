@@ -571,6 +571,60 @@ static bool handle_control(TmBackend *backend, unsigned long long seq, int type,
             return true;
         }
 
+        case TM_CTL_KERNEL_DUMP: {
+
+            int mode = (argument != NULL) ? atoi(argument) : 0;
+            int flags = (argument3 != NULL) ? atoi(argument3) : 0;
+
+            if ((mode != 1 && mode != 2) ||
+                argument2 == NULL || argument2[0] == '\0') {
+
+                reply_package_header(seq, type, 0ULL, TM_STATUS_BAD_ARGUMENT, 0);
+                print_info_line("error", "kernel dump needs mode (1/2) and output path");
+
+                return true;
+            }
+
+            long long bytes = 0;
+            int segments = 0;
+            int saved_errno = 0;
+            int unsupported = 0;
+            char actual_path[512] = "";
+
+            bool ok = pc_kernel_dump(mode, argument2, flags, &bytes, &segments,
+                                     &saved_errno, &unsupported,
+                                     actual_path, sizeof(actual_path));
+
+            if (!ok) {
+
+                int status = unsupported ? TM_STATUS_UNSUPPORTED : TM_STATUS_INTERNAL;
+
+                reply_package_header(seq, type, 0ULL, status, 8);
+                printf("I code=%d\n", code);
+                printf("I action=kernel_dump\n");
+                printf("I mode=%d\n", mode);
+                printf("I bytes=%lld\n", bytes);
+                printf("I segments=%d\n", segments);
+                printf("I unsupported=%d\n", unsupported);
+                printf("I executed=0\n");
+                printf("I errno=%d\n", saved_errno);
+
+                return true;
+            }
+
+            reply_package_header(seq, type, 0ULL, TM_STATUS_OK, 8);
+            printf("I code=%d\n", code);
+            printf("I action=kernel_dump\n");
+            printf("I mode=%d\n", mode);
+            printf("I bytes=%lld\n", bytes);
+            printf("I segments=%d\n", segments);
+            printf("I unsupported=0\n");
+            printf("I executed=1\n");
+            print_info_line("path", actual_path[0] != '\0' ? actual_path : argument2);
+
+            return true;
+        }
+
         case TM_CTL_SELINUX_MODE: {
 
             const char *requested_text = (argument == NULL || argument[0] == '\0')
@@ -867,6 +921,13 @@ int main(int argc, char *argv[])
     // 快照请求只查表。放在 READY 之前起，第一屏就有一拍可用；
     // 起不来（极少见）会自动退回"请求现算"，功能不丢。
     disk_sampler_start();
+
+    // 无线慢字段（SSID / 连接类型 / 信号 / 频段 / 协商速率）的后台轮询线程。
+    // 这里等第一轮完成再发 READY，避免第一屏网络字段全是空；最多等 600 ms，
+    // 等不到也照常启动，之后快照读缓存、不再现场跑 iw。
+    network_sampler_start();
+
+    network_sampler_wait_ready(TM_NET_SLOW_WARMUP_MS);
 
     // 页大小与时钟节拍：整个进程只取一次，采集时每进程都省一次 sysconf
     long page_size = sysconf(_SC_PAGESIZE);

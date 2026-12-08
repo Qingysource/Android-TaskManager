@@ -73,6 +73,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -117,6 +119,7 @@ import androidx.compose.material3.TextButton
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -216,8 +219,6 @@ data class SettingsValues(
 
     // —— 高级：实时内核内存转储 ——
     val abortOnInsufficientMemory: Boolean,
-    val captureHypervisorPages: Boolean,
-    val captureNonEssentialPages: Boolean,
     val captureUserPages: Boolean,
 
     // —— 运行时记录（不在设置页展示、用户改不了）——
@@ -268,8 +269,6 @@ val SettingsDefaults = SettingsValues(
     backgroundStats = true,
 
     abortOnInsufficientMemory = true,
-    captureHypervisorPages = false,
-    captureNonEssentialPages = false,
     captureUserPages = false,
 
     // 没有"回到原处"的待办：一切按默认起始页来
@@ -310,8 +309,6 @@ enum class SettingKey(val storageKey: String) {
     BACKGROUND_STATS("background_stats"),
 
     ABORT_ON_INSUFFICIENT_MEMORY("abort_on_insufficient_memory"),
-    CAPTURE_HYPERVISOR_PAGES("capture_hypervisor_pages"),
-    CAPTURE_NON_ESSENTIAL_PAGES("capture_non_essential_pages"),
     CAPTURE_USER_PAGES("capture_user_pages"),
 
     /**
@@ -399,8 +396,6 @@ object SettingsApi : ISettingsApi {
             SettingKey.BACKGROUND_STATS -> d.backgroundStats
 
             SettingKey.ABORT_ON_INSUFFICIENT_MEMORY -> d.abortOnInsufficientMemory
-            SettingKey.CAPTURE_HYPERVISOR_PAGES -> d.captureHypervisorPages
-            SettingKey.CAPTURE_NON_ESSENTIAL_PAGES -> d.captureNonEssentialPages
             SettingKey.CAPTURE_USER_PAGES -> d.captureUserPages
 
             SettingKey.LAST_PAGE -> d.lastPage
@@ -431,8 +426,6 @@ object SettingsApi : ISettingsApi {
         SettingKey.BACKGROUND_STATS.storageKey to values.backgroundStats,
 
         SettingKey.ABORT_ON_INSUFFICIENT_MEMORY.storageKey to values.abortOnInsufficientMemory,
-        SettingKey.CAPTURE_HYPERVISOR_PAGES.storageKey to values.captureHypervisorPages,
-        SettingKey.CAPTURE_NON_ESSENTIAL_PAGES.storageKey to values.captureNonEssentialPages,
         SettingKey.CAPTURE_USER_PAGES.storageKey to values.captureUserPages,
 
         SettingKey.LAST_PAGE.storageKey to values.lastPage
@@ -481,14 +474,6 @@ object SettingsApi : ISettingsApi {
                 SettingKey.ABORT_ON_INSUFFICIENT_MEMORY,
                 d.abortOnInsufficientMemory
             ),
-            captureHypervisorPages = readBoolean(
-                SettingKey.CAPTURE_HYPERVISOR_PAGES,
-                d.captureHypervisorPages
-            ),
-            captureNonEssentialPages = readBoolean(
-                SettingKey.CAPTURE_NON_ESSENTIAL_PAGES,
-                d.captureNonEssentialPages
-            ),
             captureUserPages = readBoolean(
                 SettingKey.CAPTURE_USER_PAGES,
                 d.captureUserPages
@@ -535,7 +520,10 @@ fun SettingsScreen(
     hostedInOverlay: Boolean = false,
     credentialApi: () -> IUserCredentialApi? = { UIService.instanceOrNull() },
     autoGrantApi: () -> IPermissionAutoGrantApi? = { UIService.instanceOrNull() },
-    selinuxApi: () -> ISelinuxControlApi? = { UIService.instanceOrNull() }
+    selinuxApi: () -> ISelinuxControlApi? = { UIService.instanceOrNull() },
+    /** 为 true 时滚动到「实时内核内存转储」分组并展开（来自 kthreadd 菜单）。 */
+    focusKernelDump: Boolean = false,
+    onFocusKernelDumpConsumed: () -> Unit = {}
 ) {
 
     // =====================================================
@@ -640,14 +628,6 @@ fun SettingsScreen(
 
     var abortOnInsufficientMemory by remember(layoutEpoch, initialValues) {
         mutableStateOf(initialValues.abortOnInsufficientMemory)
-    }
-
-    var captureHypervisorPages by remember(layoutEpoch, initialValues) {
-        mutableStateOf(initialValues.captureHypervisorPages)
-    }
-
-    var captureNonEssentialPages by remember(layoutEpoch, initialValues) {
-        mutableStateOf(initialValues.captureNonEssentialPages)
     }
 
     var captureUserPages by remember(layoutEpoch, initialValues) {
@@ -1130,8 +1110,6 @@ fun SettingsScreen(
         backgroundStats = backgroundStats,
 
         abortOnInsufficientMemory = abortOnInsufficientMemory,
-        captureHypervisorPages = captureHypervisorPages,
-        captureNonEssentialPages = captureNonEssentialPages,
         captureUserPages = captureUserPages,
 
         // last_page 是"回原位"的运行时便条，不归设置页管、也不在这里展示：
@@ -1519,10 +1497,8 @@ fun SettingsScreen(
 
         showFullAccountName = value
 
-        // 落盘 + 更新服务内快照；当前没有运行时消费端
+        // 落盘 + 更新服务内快照；用户页读取 showFullAccountName 决定显示「用户名（用户 N）」还是「用户 N」
         onSettingChanged(SettingKey.SHOW_FULL_ACCOUNT_NAME, value)
-
-        // TODO(尚未接入): 用户页还没读取该值，目前只持久化
     }
 
     fun updateShowAllProcessHistory(value: Boolean) {
@@ -1530,10 +1506,8 @@ fun SettingsScreen(
 
         showAllProcessHistory = value
 
-        // 落盘 + 更新服务内快照；当前没有运行时消费端
+        // 落盘 + 更新服务内快照；应用历史页读取 showAllProcessHistory 决定是否过滤系统应用
         onSettingChanged(SettingKey.SHOW_ALL_PROCESS_HISTORY, value)
-
-        // TODO(尚未接入): 应用历史页还没读取该值，目前只持久化
     }
 
     fun updateConfirmEfficiencyMode(value: Boolean) {
@@ -1571,36 +1545,8 @@ fun SettingsScreen(
         // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.ABORT_ON_INSUFFICIENT_MEMORY, value)
 
-        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
+        // TODO(尚未接入): 这两项是整机 / 分页转储策略，目前还没有消费端；
         // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
-    }
-
-    fun updateCaptureNonEssentialPages(value: Boolean) {
-        if (captureNonEssentialPages == value) return
-
-        captureNonEssentialPages = value
-
-        // 落盘 + 更新服务内快照；当前没有运行时消费端
-        onSettingChanged(SettingKey.CAPTURE_NON_ESSENTIAL_PAGES, value)
-
-        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
-        // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
-    }
-
-    fun updateCaptureHypervisorPages(value: Boolean) {
-        if (captureHypervisorPages == value) return
-
-        captureHypervisorPages = value
-
-        // 落盘 + 更新服务内快照；当前没有运行时消费端
-        onSettingChanged(SettingKey.CAPTURE_HYPERVISOR_PAGES, value)
-
-        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
-        // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
-        // 关闭父选项时，通过子选项自己的更新入口清除子选项
-        if (!value) {
-            updateCaptureNonEssentialPages(false)
-        }
     }
 
     fun updateCaptureUserPages(value: Boolean) {
@@ -1611,7 +1557,7 @@ fun SettingsScreen(
         // 落盘 + 更新服务内快照；当前没有运行时消费端
         onSettingChanged(SettingKey.CAPTURE_USER_PAGES, value)
 
-        // TODO(尚未接入): 这四项是整机 / 分页转储策略，目前还没有消费端；
+        // TODO(尚未接入): 这两项是整机 / 分页转储策略，目前还没有消费端；
         // 现有能力只有详情页对单个进程按需转储，二者不是同一套逻辑
     }
 
@@ -1638,8 +1584,6 @@ fun SettingsScreen(
         updateBackgroundStats(SettingsDefaults.backgroundStats)
 
         updateAbortOnInsufficientMemory(SettingsDefaults.abortOnInsufficientMemory)
-        updateCaptureHypervisorPages(SettingsDefaults.captureHypervisorPages)
-        updateCaptureNonEssentialPages(SettingsDefaults.captureNonEssentialPages)
         updateCaptureUserPages(SettingsDefaults.captureUserPages)
     }
 
@@ -1647,10 +1591,31 @@ fun SettingsScreen(
     // 页面布局
     // =====================================================
 
+    // 从 kthreadd 菜单跳进来时：展开「实时内核内存转储」分组并滚到它。
+    // 展开会改布局高度，所以先等两帧让卡片重新量好，再 bringIntoView。
+    val settingsScrollState = rememberScrollState()
+
+    val kernelDumpRequester = remember { BringIntoViewRequester() }
+
+    LaunchedEffect(focusKernelDump) {
+
+        if (focusKernelDump) {
+
+            dumpOptionsExpanded = true
+
+            withFrameNanos { }
+            withFrameNanos { }
+
+            kernelDumpRequester.bringIntoView()
+
+            onFocusKernelDumpConsumed()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(settingsScrollState)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
@@ -1818,28 +1783,14 @@ fun SettingsScreen(
                 title = AppStrings.s(R.string.setting_kernel_dump),
                 description = AppStrings.s(R.string.setting_kernel_dump_desc),
                 expanded = dumpOptionsExpanded,
-                onExpandedChange = { dumpOptionsExpanded = it }
+                onExpandedChange = { dumpOptionsExpanded = it },
+                modifier = Modifier.bringIntoViewRequester(kernelDumpRequester)
             ) {
                 SettingsCheckbox(
                     title = AppStrings.s(R.string.setting_dump_abort_lowmem),
                     description = AppStrings.s(R.string.setting_dump_abort_lowmem_desc),
                     checked = abortOnInsufficientMemory,
                     onCheckedChange = ::updateAbortOnInsufficientMemory
-                )
-
-                SettingsCheckbox(
-                    title = AppStrings.s(R.string.setting_dump_hypervisor),
-                    description = AppStrings.s(R.string.setting_dump_hypervisor_desc),
-                    checked = captureHypervisorPages,
-                    onCheckedChange = ::updateCaptureHypervisorPages
-                )
-
-                SettingsCheckbox(
-                    title = AppStrings.s(R.string.setting_dump_nonessential),
-                    description = AppStrings.s(R.string.setting_dump_nonessential_desc),
-                    checked = captureNonEssentialPages,
-                    enabled = captureHypervisorPages,
-                    onCheckedChange = ::updateCaptureNonEssentialPages
                 )
 
                 SettingsCheckbox(
@@ -2668,6 +2619,7 @@ private fun SettingsExpandableGroup(
     description: String,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     val arrowRotation by animateFloatAsState(
@@ -2680,7 +2632,7 @@ private fun SettingsExpandableGroup(
     )
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer

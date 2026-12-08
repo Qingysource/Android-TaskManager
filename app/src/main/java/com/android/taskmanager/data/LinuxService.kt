@@ -458,8 +458,11 @@ object LinuxControlCode {
     /** SELinux 模式：arg = get / enforcing / permissive / disabled。 */
     const val SELINUX_MODE = 11
 
+    /** 实时内核转储：arg = mode（1 完整 / 2 内核栈）, 输出路径, flags（bit0 低内存中止 / bit1 捕获用户页面）。 */
+    const val KERNEL_DUMP = 12
+
     /** 合法范围。 */
-    val VALID: IntRange = KILL_PROCESS..SELINUX_MODE
+    val VALID: IntRange = KILL_PROCESS..KERNEL_DUMP
 
     fun nameOf(code: Int): String = when (code) {
         KILL_PROCESS -> "KILL_PROCESS"
@@ -473,6 +476,7 @@ object LinuxControlCode {
         WAIT_CHAIN -> "WAIT_CHAIN"
         MEM_DUMP -> "MEM_DUMP"
         SELINUX_MODE -> "SELINUX_MODE"
+        KERNEL_DUMP -> "KERNEL_DUMP"
         else -> "UNKNOWN($code)"
     }
 }
@@ -836,6 +840,17 @@ object LinuxProtocol {
             "${LinuxControlCode.MEM_DUMP} $pid $startTicks $path"
 
     /**
+     * 组一个"实时内核转储"控制请求：
+     * `REQ <seq> 3 0x0 12 <mode> <path> <flags>`。
+     *
+     * mode = 1 完整 / 2 内核栈；flags 的 bit0 = 低内存时中止，bit1 = 捕获用户页面。
+     * 路径里不能有空格（协议按空格切字段），由 UIService 传共享存储下的绝对路径。
+     */
+    fun buildKernelDump(seq: Long, mode: Int, path: String, flags: Int): String =
+        "$REQ_PREFIX $seq ${LinuxRequestType.CONTROL} 0x0 " +
+            "${LinuxControlCode.KERNEL_DUMP} $mode $path $flags"
+
+    /**
      * 解析应答头：`PKG <seq> <isFromSvc> <typeCode> <maskHex> <status> <count>`。
      *
      * 严格策略（F-01 / F-07）：任何一项不合法都返回 null，整行当"不是协议行"，
@@ -1183,6 +1198,12 @@ class LinuxService : Service(), ILinuxServiceApi {
          * 会明显超过普通请求的 4 秒，单独给一个更宽的上限。
          */
         const val MEMORY_DUMP_TIMEOUT_MS = 30_000L
+
+        /**
+         * 实时内核转储的等待上限：完整模式要按 /proc/kcore 的程序头逐段读内核内存，
+         * 几个 GB 的写入可能持续几分钟；内核栈模式要遍历整机线程，也给同样上限。
+         */
+        const val KERNEL_DUMP_TIMEOUT_MS = 300_000L
 
         /** 启动参数：true = 允许本服务用提权通道（Shizuku / root）拉起后端。 */
         const val EXTRA_PRIVILEGED_MODE = "linux_service_privileged_mode"
@@ -2374,6 +2395,35 @@ class LinuxService : Service(), ILinuxServiceApi {
         return exchange(
             seq,
             LinuxProtocol.buildMemoryDump(seq, pid, startTicks, path),
+            LinuxRequestType.CONTROL,
+            0L,
+            timeoutMs
+        )
+    }
+
+    /**
+     * 创建实时内核转储。
+     *
+     * @param mode  1 = 完整内核内存（/proc/kcore），2 = 内核栈
+     * @param path  输出文件绝对路径（不能含空格）
+     * @param flags bit0 = 低内存时中止，bit1 = 捕获用户页面
+     */
+    fun kernelDump(
+        mode: Int,
+        path: String,
+        flags: Int,
+        timeoutMs: Long = KERNEL_DUMP_TIMEOUT_MS
+    ): LinuxPacket? {
+
+        if (mode !in 1..2 || path.isBlank()) return null
+
+        if (!isProcessAlive(backend)) return null
+
+        val seq = nextSeqOf()
+
+        return exchange(
+            seq,
+            LinuxProtocol.buildKernelDump(seq, mode, path, flags),
             LinuxRequestType.CONTROL,
             0L,
             timeoutMs

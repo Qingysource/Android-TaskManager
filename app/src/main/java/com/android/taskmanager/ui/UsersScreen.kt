@@ -370,6 +370,7 @@ private data class UsersResourceModes(
  */
 @Composable
 fun UsersScreen(
+    showFullAccountName: Boolean = SettingsDefaults.showFullAccountName,
     onOpenDetails: (pid: Int, startTicks: Long, name: String?) -> Unit = { _, _, _ -> }
 ) {
 
@@ -743,6 +744,7 @@ fun UsersScreen(
 
                         UsersUserRow(
                             user = user,
+                            showFullAccountName = showFullAccountName,
                             expanded = isExpanded,
                             selected = selectedRowKey == "user-${user.userId}",
                             columns = columns,
@@ -979,7 +981,7 @@ fun UsersScreen(
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
                         UIService.instanceOrNull()
-                            ?.dumpDetailProcessMemory(process.pid, process.startTicks)
+                            ?.dumpDetailProcessMemory(process.pid, process.startTicks, process.name)
                     }
 
                     if (result == null) {
@@ -1579,6 +1581,7 @@ private fun UsersHeaderValueSummary(
 @Composable
 private fun UsersUserRow(
     user: AndroidUserSummary,
+    showFullAccountName: Boolean,
     expanded: Boolean,
     selected: Boolean,
     columns: List<UsersColumn>,
@@ -1621,13 +1624,21 @@ private fun UsersUserRow(
 
     val userWidth = widths[UsersColumn.USER] ?: UsersColumn.USER.defaultWidthDp
 
-    // 主标题：账户名（用户 N）。读不到账户名时 label 本身就是「用户 N」，不再重复追加。
-    val fallbackName = AppStrings.s(R.string.users_android_title, user.userId)
+    // 主标题：设置「显示完整用户名」开启时显示「用户名(用户 N)」；
+    // 关闭时只显示用户 ID（如「用户N」），不再拼账户名。
+    // 读不到账户名时 label 本身就是「用户 N」，不再重复追加。
+    val idName = AppStrings.s(R.string.users_android_title, user.userId)
 
-    val displayName = if (user.userId < 0 || user.label == fallbackName) {
-        user.label
-    } else {
-        AppStrings.s(R.string.users_user_name, user.label, user.userId)
+    val displayName = when {
+
+        // uid 为 -1 的「未知用户」没有真实用户 ID，保留标签，不拼「用户 -1」。
+        user.userId < 0 -> user.label
+
+        !showFullAccountName -> idName
+
+        user.label.isBlank() || user.label == idName -> idName
+
+        else -> AppStrings.s(R.string.users_user_name, user.label, user.userId)
     }
 
     Row(

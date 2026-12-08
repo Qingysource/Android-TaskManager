@@ -36,19 +36,24 @@ class AppHistoryManager(private val appContext: Context) {
         _selectedPackage.value?.let(::openApp)
     }
 
-    /** 与长按行「切换到(T)」同一个实现：直接拉起该包的活动页。 */
-    fun openApp(packageName: String) {
+    /**
+     * 与长按行「切换到(T)」同一个实现：直接拉起该包的活动页。
+     *
+     * @return 是否成功发出启动请求；进程页据此决定要不要执行「使用时最小化」，
+     *         避免目标应用没拉起来却先把本应用藏了。
+     */
+    fun openApp(packageName: String): Boolean {
 
         val launchIntent = runCatching {
             appContext.packageManager.getLaunchIntentForPackage(packageName)
         }.getOrNull() ?: runCatching {
             appContext.packageManager.getLeanbackLaunchIntentForPackage(packageName)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
 
         launchIntent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
         )
 
-        runCatching { appContext.startActivity(launchIntent) }
+        return runCatching { appContext.startActivity(launchIntent) }.isSuccess
     }
 }

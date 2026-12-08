@@ -560,10 +560,6 @@ object SettingsStore {
             result = result.copy(lastPage = SettingsDefaults.lastPage)
         }
 
-        if (!result.captureHypervisorPages && result.captureNonEssentialPages) {
-            result = result.copy(captureNonEssentialPages = false)
-        }
-
         return result
     }
 
@@ -682,10 +678,6 @@ object SettingsStore {
             SettingKey.BACKGROUND_STATS -> values.copy(backgroundStats = asBoolean(values.backgroundStats))
 
             SettingKey.ABORT_ON_INSUFFICIENT_MEMORY -> values.copy(abortOnInsufficientMemory = asBoolean(values.abortOnInsufficientMemory))
-
-            SettingKey.CAPTURE_HYPERVISOR_PAGES -> values.copy(captureHypervisorPages = asBoolean(values.captureHypervisorPages))
-
-            SettingKey.CAPTURE_NON_ESSENTIAL_PAGES -> values.copy(captureNonEssentialPages = asBoolean(values.captureNonEssentialPages))
 
             SettingKey.CAPTURE_USER_PAGES -> values.copy(captureUserPages = asBoolean(values.captureUserPages))
         }
