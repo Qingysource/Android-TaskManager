@@ -69,3 +69,9 @@ target_link_options(task_backend PRIVATE -Wl,--gc-sections)
 
 # 显卡那一节用 dlopen 查 Vulkan 版本，Android 上 dlopen 在 libdl 里。
 target_link_libraries(task_backend dl)
+
+# -------------------------------------------------------------------------
+# ADB Shell 控制面服务端已经迁到 Java（app/src/adbShellServer/java），
+# 由 d8 打成 assets/adb_shell_server.dex，再由 app_process 启动。
+# 这里不再构建 adb_shell_server；task_backend 保持完全独立，未做任何改动。
+# -------------------------------------------------------------------------

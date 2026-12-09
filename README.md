@@ -6,7 +6,7 @@ Android 11.0（API 30）及以上的设备监控与进程管理应用。界面�
 
 应用支持 Root、Shizuku、ADB Shell 三种提权通道；没有提权条件时仍可运行，但只能看到应用自身 UID 可见的数据。
 
-应用不联网：不访问互联网、不连接远程服务器，也不包含广告、统计、遥测、崩溃上报或在线检查更新。唯一使用套接字的地方是 ADB Shell 的本机回环通道（`127.0.0.1`），数据不会离开设备。
+应用不联网：不访问互联网、不连接远程服务器，也不包含广告、统计、遥测、崩溃上报或在线检查更新。唯一使用套接字的地方是 ADB Shell 的本机抽象 Unix socket（`@com.android.taskmanager.adb_shell`），数据不会离开设备。
 
 ## About
 
@@ -16,23 +16,9 @@ It brings a familiar desktop-style task management experience to Android, implem
 
 This project is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
 
-Windows and Windows Task Manager are trademarks of Microsoft Corporation.
-
-## Trademarks and Disclaimer
-
-Android TaskManager is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
-
-Windows and Microsoft are trademarks of Microsoft Corporation.
-
-References to Windows Task Manager are made solely to describe general functionality and design inspiration. All product names and trademarks belong to their respective owners.
+Windows is a product and trademark of Microsoft Corporation. Windows Task Manager is an application included in Microsoft's Windows product, not the product this project directly discusses or provides.
 
 ## 简体中文版
-
-### 商标与声明
-
-本软件参考 Windows TaskManager（Windows 任务管理器）的设计理念与交互方式，但它是独立开发的开源项目，不是微软的软件，也不代表微软，与 Microsoft Corporation 没有隶属、背书或赞助关系。
-
-Windows 是微软的产品商标，Windows TaskManager 是 Microsoft Corporation 的商标。文中提及 Windows TaskManager 仅用于说明功能与设计参考；所有产品名称和商标归各自权利人所有。
 
 ### 功能状态
 
@@ -158,6 +144,7 @@ flowchart TB
 - **data 层**：`LinuxService` 持有 ELF 进程与协议解析；`AndroidService` 负责包归属、使用统计、用户与系统服务等 Android 侧数据。
 - **service 层**：Shizuku、Root、ADB Shell 三条凭据通道，设置持久化，浮窗与无障碍窗口，通知桥接。
 - **cpp/Backend**：按设备类型拆分采集模块。`ProcessSnapshot` 负责进程与增量结算，`ProcessControl` 负责控制动作，`DeviceSnapshot` 负责设备注册与装配，`NetworkDetailSnapshot` 负责网络扩展快照。
+- **app/src/main/java/com/android/taskmanager/service/AdbShellServer.java**：ADB Shell 控制面，编进 App 自己的 `classes.dex`，由 `adb shell` 通过 `app_process` 加载 `base.apk` 拉起，负责 Binder 交付、HMAC 握手、UID 校验和子进程代理；不链接 `Backend`。
 
 ### 通信与安全边界
 
@@ -166,13 +153,13 @@ flowchart TB
 #### 网络行为
 
 - 应用不访问互联网，不连接任何远程服务器，不包含广告、统计、遥测、崩溃上报、远程配置或在线检查更新。
-- 除用户主动启动的 ADB Shell 回环通道外，应用不发起任何网络请求。该通道只连接 `127.0.0.1:38901`，数据不离开设备。
+- 应用不发起任何网络请求。ADB Shell 通道由 `adb shell` 拉起的 Java 服务端通过 Binder 把控制接口交给应用，只在本机 Binder 内转发，不使用 TCP、Unix socket 或固定端口，数据不离开设备。
 - 进程、设备、设置等数据全部在本地采集和处理；应用不会上传、同步或分享这些数据。
-- Manifest 中的 `INTERNET` 权限仅用于上述回环套接字。严格来说，应用不是“零套接字”；但它没有任何外网通信。
+- Manifest 不申请 `INTERNET` 权限。应用不使用网络套接字，也没有网络能力或外网通信。
 
 #### Kotlin 与 C 后端
 
-- `LinuxService` 启动 ELF 后，只通过进程的 `stdin` / `stdout` 收发文本行；没有 TCP、UDP、Unix 域套接字，也没有 Binder/AIDL 接口。
+- `LinuxService` 启动 ELF 后，只通过进程的 `stdin` / `stdout` 收发文本行；这条数据面没有 TCP、UDP、Unix 域套接字，也没有 Binder/AIDL 接口。
 - `LinuxService` 在 Manifest 中 `exported=false`。其他应用不能绑定它，也不能向它发送请求；管道只存在于本应用与它的子进程之间。
 - ELF 位于应用私有 `nativeLibraryDir`。其他应用无法读取或执行它；即使复制出去，也只会在对方自己的 UID 下运行，不会继承本应用的 Root/Shizuku 身份。
 
@@ -182,24 +169,28 @@ ADB Shell 是一条由用户主动通过 `adb` 拉起的本地通道：
 
 ```text
 PC adb shell
-  └─ app_process com.android.taskmanager.service.AdbShellServer <token> <appUid>
-       └─ 监听 127.0.0.1:38901
-应用进程 ──回环 TCP──> AdbShellServer ──启动子进程──> 目标命令
+  └─ app_process <base.apk> com.android.taskmanager.service.AdbShellServer <token>
+       ├─ 以 uid 2000 / 0 启动 Java 服务端
+       ├─ am start <packageName>/.MainActivity
+       └─ getContentProviderExternal(<packageName>.adb_shell) → IContentProvider.call("sendBinder")
+应用进程 ──AdbShellProvider──> 保存 Binder ──IBinder.transact──> Java 服务端 ──ProcessBuilder──> 目标命令
 ```
 
-它是本项目中唯一的高权限网络监听点，因此做了以下限制：
+启动命令只负责把服务端拉起来；服务端拿到应用 Provider 后，用 HMAC 双向证明把 Binder 交给应用，之后命令全部走 Binder transaction。服务端是 App 自己 `classes.dex` 里的类，`app_process` 直接加载 `base.apk`，不再依赖独立 `server.dex`、native ELF、LocalSocket 或固定端口。覆盖安装不会替换已经在跑的服务端进程，更新服务端逻辑后需要先在设置页停止旧服务端，再执行新命令（新命令会指向新的 `base.apk` 路径）。
 
-1. **只绑定回环地址**：`127.0.0.1:38901`，不监听局域网或公网；`INTERNET` 权限只用于这条回环连接。
-2. **先校验对端 UID**：服务端从 `/proc/net/tcp` 或 `/proc/net/tcp6` 查连接对应的 socket owner，只接受本应用 UID。普通应用、低权限 shell、其他软件包即使知道端口和 token，也会在读取 token 前被拒绝；这条边界要求安装包不是 debuggable，debug 包的限制见下文残余风险。
-3. **HMAC-SHA256 双向握手**：服务端先发随机 nonce 和自己的 HMAC，客户端验证服务端确实持有 token 后才回自己的 HMAC。这样固定端口被其他应用抢先监听时，对方拿不到 token；它没有 token，也算不出服务端证明。
-4. **token 不是唯一门槛**：token 为 192 位随机值，保存在应用私有 `SharedPreferences`；启动命令中会带 token，shell 进程可从 argv 读到，但 UID 不符仍然连不上。token 只作为第二道因子。
-5. **认证超时与连接上限**：未认证连接 3 秒内必须完成握手；同时最多处理 16 条连接，超出直接关闭，避免本地端口被无成本刷满。
+它是本项目中唯一的高权限本地 IPC 入口，因此做了以下限制：
+
+1. **不经过网络**：只使用 Binder 和 ContentProvider，不监听 TCP/UDP，不需要 `INTERNET` 权限，也不会被局域网或公网访问。
+2. **Provider 受权限保护**：`AdbShellProvider` 导出但要求 `android.permission.INTERACT_ACROSS_USERS_FULL`；普通应用没有该权限，只有 shell/root 这类系统身份能调用。
+3. **服务端校验调用方 UID**：服务端先从 `CLASSPATH` 指向的 APK 清单解析包名，再用 `PackageManager` 查应用 UID；Binder 的 `onTransact` 检查 `Binder.getCallingUid()` 是否等于该 UID，不等就回 `STATUS_AUTH_FAILED`；即使 Binder 被别的进程拿到也无法使用。
+4. **HMAC-SHA256 双向握手**：服务端先发随机 nonce 和自己的 HMAC，Provider 验证服务端持有 token 后才回自己的 HMAC，并把 Binder 交给应用。Provider 被其他身份调用时，没有 token 也算不出证明。
+5. **token 不是唯一门槛**：token 为 192 位随机值，保存在应用私有 `SharedPreferences`；启动命令中会带 token，shell 进程可从 argv 读到，但 UID 不符仍然会被 Binder 拒绝。
 
 需要明确的残余风险：
 
-- 端口在回环上，其他应用可以尝试连接或抢占监听端口。抢占会造成“ADB Shell 不可用”的可用性问题，但不会拿到 token，也不能借本应用提权。
+- `AdbShellProvider` 是导出组件；虽然要求 `INTERACT_ACROSS_USERS_FULL`，但失去该权限或系统被改机后，暴露面会变大。HMAC 和 UID 校验是第二道边界。
 - 如果应用自身 UID 已被攻破，或设备本身已被 Root/植入，以上边界不再成立；这时应视为整机失守。
-- 启动命令包含 token 和应用 UID。不要把命令、截图或日志发到公开渠道；不用时在设置页停止服务端。
+- 启动命令只包含 token。不要把命令、截图或日志发到公开渠道；不用时在设置页停止服务端。
 - `backup_rules.xml`（Android 11 及以下）和 `data_extraction_rules.xml`（Android 12+）已把 `shared_prefs/adb_shell_bridge.xml` 排除在云备份之外；发布构建仍建议关闭 `allowBackup` 或继续保持该排除项，避免凭据随备份带出。
 - **debug 构建不构成安全边界**：`debug` 变体 `android:debuggable=true`，本地 adb shell 可用 `run-as com.android.taskmanager` 切到本应用 UID（已实测 uid=10431），从而满足服务端的 UID 校验，并可读取应用私有目录里的 token。debug APK 仅用于开发，不能作为发布包分发；发布必须使用 `debuggable=false` 的 release 构建，并限制 adb 访问。
 
@@ -239,7 +230,6 @@ PC adb shell
 
 | 权限 | 用途 |
 |---|---|
-| `INTERNET` | 仅用于 `127.0.0.1` 的 ADB Shell 回环连接，不访问外网 |
 | `SYSTEM_ALERT_WINDOW` | 普通悬浮窗置顶 |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | `UIService` 常驻前台（targetSdk 34+ 要求声明类型） |
 | `POST_NOTIFICATIONS` | 前台服务通知；Android 13+ 拒绝通知不影响服务本身 |
@@ -248,13 +238,15 @@ PC adb shell
 | `MANAGE_EXTERNAL_STORAGE` | 普通进程内存转储写入共享存储 `dump/`；只在普通权限后端写入被拒时引导授权。内核转储不走共享存储，不需要这个权限 |
 | `moe.shizuku.manager.permission.API_V23` | Shizuku 通道，与 `ShizukuProvider` 配合使用 |
 
+应用不申请 `INTERNET`；ADB Shell 使用本地抽象 Unix socket，不需要网络权限。
+
 ### 前置条件与使用
 
 1. Android 7.0（API 24）及以上，`arm64-v8a` 或 `x86_64`。
 2. 需要全量数据时，至少满足以下一条：
    - **Root**：设备已 Root，并允许本应用提权；应用通过 `su -c id` 探测，后端以 uid 0 运行；
    - **Shizuku**：安装 Shizuku，启动服务并在应用设置页授权；后端以 uid 2000 或 Shizuku 的 root 身份运行；
-   - **ADB Shell**：在设置页打开「ADB Shell → 查看操作」，把命令复制到电脑执行。服务端由 `adb shell app_process` 拉起，身份为 uid 2000；如果 adb 本身是 root，则为 uid 0。
+   - **ADB Shell**：在设置页打开「ADB Shell → 查看操作」，把启动服务端的命令复制到电脑执行。服务端是 App 自己 `classes.dex` 里的 Java 类，由 `adb shell` 通过 `app_process` 加载 `base.apk` 拉起，身份为 uid 2000；如果 adb 本身是 root，则为 uid 0。服务端通过 Binder 把控制接口交给应用并自己打开应用。
 3. 三条都没有时，应用仍可运行，但只能读取应用自身 UID 可见的数据，多数字段显示 `-` 或“不支持”。
 4. 打开应用后，在设置页确认身份状态，再进入性能、进程或详细信息页。
 
@@ -365,7 +357,7 @@ app/src/main/
 | 构建 | AGP 9.5.1，compileSdk / targetSdk 37，minSdk 24 |
 | ABI | `arm64-v8a` + `x86_64` |
 | 后端 | CMake 3.22，`-Os -g0 -Wl,--gc-sections`，零第三方依赖 |
-| 提权 | Root（`su -c id` 探测，带超时）、Shizuku 13.1.5、ADB Shell 回环通道 |
+| 提权 | Root（`su -c id` 探测，带超时）、Shizuku 13.1.5、ADB Shell 本地 socket 通道 |
 | 发布 | R8 全量优化开启；签名通过可选的 `keystore.properties` 配置；不要设置 `packageScope`，它会启用实验性的 gradual shrinking |
 
 ### 后续工作
@@ -383,7 +375,7 @@ Android 7.0 (API 24) and above device monitor and process manager. The UI is Jet
 
 The app supports three privilege channels: Root, Shizuku and ADB Shell. Without any of them it still runs, but only sees data visible to its own UID.
 
-It does not use the internet: no remote servers, ads, analytics, telemetry, crash reporting or online update checks. The only socket is the ADB Shell loopback channel on `127.0.0.1`; data stays on the device.
+It does not use the internet: no remote servers, ads, analytics, telemetry, crash reporting or online update checks. The ADB Shell service communicates only over local Binder after `adb shell` starts it; data stays on the device.
 
 ### Feature status
 
@@ -507,19 +499,20 @@ flowchart TB
 - **data layer**: `LinuxService` owns the ELF process and protocol; `AndroidService` handles package attribution, usage stats, users and system services.
 - **service layer**: Shizuku/Root/ADB Shell credential channels, settings persistence, overlay/accessibility window, notification bridge.
 - **cpp/Backend**: collection modules by device type. `ProcessSnapshot` handles process snapshots and delta accounting, `ProcessControl` handles control actions, `DeviceSnapshot` handles device registration/assembly, `NetworkDetailSnapshot` handles the network extended snapshot.
+- **app/src/main/java/com/android/taskmanager/service/AdbShellServer.java**: ADB Shell control plane compiled into the app's own `classes.dex`, started by `adb shell` through `app_process` loading `base.apk`; handles Binder delivery, HMAC handshake, UID checks and child-process proxying. It does not link against `Backend`.
 
 ### Communication and security boundaries
 
 #### Network behavior
 
 - The app does not access the internet, connect to any remote server, or include ads, analytics, telemetry, crash reporting, remote configuration or online update checks.
-- Apart from the user-started ADB Shell loopback channel, the app makes no network requests. That channel connects only to `127.0.0.1:38901`; data does not leave the device.
+- The app makes no network requests. The ADB Shell channel runs over local Binder; the Java service started by `adb shell` hands its Binder to the app through a ContentProvider, with no TCP, Unix socket or fixed port, and traffic never leaves the device.
 - Process, device and settings data are collected and processed locally; the app does not upload, sync or share them.
-- The `INTERNET` permission in the manifest is used only for that loopback socket. Strictly speaking, the app is not socket-free, but it has no external network communication.
+- The manifest does not request the `INTERNET` permission. The app still uses a socket, but it has no network capability and no external communication.
 
 #### Kotlin and the C backend
 
-- `LinuxService` starts the ELF and communicates only through the process `stdin` / `stdout`; there is no TCP, UDP, Unix domain socket, Binder or AIDL interface.
+- `LinuxService` starts the ELF and communicates only through the process `stdin` / `stdout`; this data plane has no TCP, UDP, Unix domain socket, Binder or AIDL interface.
 - `LinuxService` is `exported=false`. Other apps cannot bind it or send requests; the pipes exist only between this app and its child process.
 - The ELF lives in the app-private `nativeLibraryDir`. Other apps cannot read or execute it; even if copied, it runs under their own UID and does not inherit this app's Root/Shizuku identity.
 
@@ -529,24 +522,28 @@ ADB Shell is a local channel explicitly started by the user through `adb`:
 
 ```text
 PC adb shell
-  └─ app_process com.android.taskmanager.service.AdbShellServer <token> <appUid>
-       └─ listens on 127.0.0.1:38901
-App process ──loopback TCP──> AdbShellServer ──spawns child──> target command
+  └─ app_process <base.apk> com.android.taskmanager.service.AdbShellServer <token>
+       ├─ starts the Java service as uid 2000 / 0
+       ├─ am start <packageName>/.MainActivity
+       └─ getContentProviderExternal(<packageName>.adb_shell) → IContentProvider.call("sendBinder")
+App process ──AdbShellProvider──> stores Binder ──IBinder.transact──> Java service ──ProcessBuilder──> target command
 ```
 
-It is the only privileged network listener in the project and is constrained as follows:
+The start command only brings up the service. The service then proves possession of the token with HMAC in both directions and hands its Binder to the app; after that every operation is a Binder transaction. The service is a class in the app's own `classes.dex`; `app_process` loads `base.apk` directly, with no separate `server.dex`, native ELF, LocalSocket or fixed port. Reinstalling the app does not replace an already-running server process; after changing server logic, stop the old server in Settings before running the new command, whose `base.apk` path will point at the new install.
 
-1. **Loopback only**: `127.0.0.1:38901`; it never listens on LAN or the public network. The `INTERNET` permission is used only for this loopback connection.
-2. **Peer UID check first**: the server reads `/proc/net/tcp` or `/proc/net/tcp6` to find the socket owner and accepts only this app's UID. A normal app, a low-privilege shell, or another package is rejected before any token is read, even if it knows the port and token. This boundary requires a non-debuggable package; see the debug-build caveat below.
-3. **HMAC-SHA256 mutual handshake**: the server sends a random nonce and its HMAC first; the client verifies that the server actually holds the token, then returns its own HMAC. If another app squats on the fixed port, it cannot obtain the token because it cannot compute the server proof.
-4. **Token is not the only gate**: the token is a 192-bit random value stored in app-private `SharedPreferences`. The start command contains it, so a shell process can read it from argv, but the UID check still rejects that shell. The token is a second factor, not the sole boundary.
-5. **Auth timeout and connection cap**: an unauthenticated connection must finish the handshake within 3 seconds; at most 16 connections are handled at once, and excess connections are closed.
+It is the only privileged local IPC entry in the project and is constrained as follows:
+
+1. **No network path**: only Binder and a ContentProvider are used; nothing listens on TCP/UDP and no `INTERNET` permission is needed. It cannot be reached from the LAN or the public network.
+2. **Permission-protected provider**: `AdbShellProvider` is exported but requires `android.permission.INTERACT_ACROSS_USERS_FULL`; ordinary apps lack it, so only shell/root system identities can call it.
+3. **Caller UID check**: the service resolves the package name from the manifest of the APK named by `CLASSPATH`, then looks up the app UID through `PackageManager`; `onTransact` compares `Binder.getCallingUid()` with that UID and returns `STATUS_AUTH_FAILED` on mismatch. A Binder leaked to another process is therefore unusable.
+4. **HMAC-SHA256 handshake**: the service sends a random nonce and its HMAC; the provider verifies the server holds the token before returning its own HMAC and attaching the Binder.
+5. **Token is not the only gate**: the 192-bit token lives in app-private `SharedPreferences`. It is visible in the start command's argv, but a mismatched UID is still rejected by the Binder.
 
 Residual risks:
 
-- Other apps can attempt to connect to or squat on the loopback port. Squatting causes an availability problem ("ADB Shell unavailable"), but does not reveal the token and cannot be used to escalate through this app.
+- `AdbShellProvider` is an exported component. Although it requires `INTERACT_ACROSS_USERS_FULL`, losing that permission or running on a modified system widens the exposure. HMAC and the UID check are the second boundary.
 - If the app's own UID is compromised, or the device is already rooted/tampered with, these boundaries no longer hold; treat the device as compromised.
-- The start command contains the token and app UID. Do not publish commands, screenshots or logs; stop the server from Settings when not needed.
+- The start command contains only the token. Do not publish commands, screenshots or logs; stop the server from Settings when not needed.
 - `backup_rules.xml` (Android 11 and below) and `data_extraction_rules.xml` (Android 12+) now exclude `shared_prefs/adb_shell_bridge.xml` from cloud backup. Release builds should still disable `allowBackup` or keep that exclusion so the credential cannot leave through backup.
 - **Debug builds are not a security boundary**: the `debug` variant is `android:debuggable=true`, and a local adb shell can use `run-as com.android.taskmanager` to switch to the app UID (measured uid=10431), satisfying the server's UID check and reading the app-private token. Debug APKs are for development only and must not be distributed; releases must be non-debuggable and adb access should be restricted.
 
@@ -586,7 +583,6 @@ Recommendations: install only your own build or a trusted source; revoke Root/Sh
 
 | Permission | Purpose |
 |---|---|
-| `INTERNET` | Loopback connection to the ADB Shell server at `127.0.0.1` only; no external network access |
 | `SYSTEM_ALERT_WINDOW` | Normal overlay window |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | `UIService` foreground hub (type required on targetSdk 34+) |
 | `POST_NOTIFICATIONS` | Foreground-service notification; denial does not stop the service |
@@ -595,13 +591,15 @@ Recommendations: install only your own build or a trusted source; revoke Root/Sh
 | `MANAGE_EXTERNAL_STORAGE` | Normal process dumps to shared-storage `dump/`; requested only when the normal-privilege backend gets `EACCES`. Kernel dumps do not use shared storage and do not need it |
 | `moe.shizuku.manager.permission.API_V23` | Shizuku channel, together with `ShizukuProvider` |
 
+The app does not request `INTERNET`; ADB Shell uses local Binder and needs no network permission.
+
 ### Prerequisites and usage
 
 1. Android 7.0 (API 24) or newer, `arm64-v8a` or `x86_64`.
 2. For the full dataset, at least one of:
    - **Root**: device rooted and the app allowed to elevate; the app probes `su -c id` and runs the backend as uid 0;
    - **Shizuku**: install Shizuku, start its service, then grant permission in Settings; the backend runs as uid 2000 or Shizuku's root identity;
-   - **ADB Shell**: open Settings → ADB Shell → View operations, copy the command and run it on a computer. The server is started by `adb shell app_process` as uid 2000, or uid 0 if adb itself is root.
+   - **ADB Shell**: open Settings → ADB Shell → View steps, copy the service start command and run it on a computer. The server is a Java class in the app's own `classes.dex`, started by `adb shell` through `app_process` loading `base.apk` as uid 2000, or uid 0 if adb itself is root. The service hands its Binder to the app and opens the app itself.
 3. Without any channel the app still runs, but only sees data visible to its own UID; most fields show `-` or "not supported".
 4. Open the app, confirm the identity state in Settings, then use Performance, Processes or Details.
 
@@ -712,7 +710,7 @@ app/src/main/
 | Build | AGP 9.5.1, compileSdk / targetSdk 37, minSdk 24 |
 | ABIs | `arm64-v8a` + `x86_64` |
 | Backend | CMake 3.22, `-Os -g0 -Wl,--gc-sections`, no third-party dependencies |
-| Privilege | Root (`su -c id` probe with timeout), Shizuku 13.1.5, ADB Shell loopback channel |
+| Privilege | Root (`su -c id` probe with timeout), Shizuku 13.1.5, ADB Shell local socket channel |
 | Release | R8 full optimization; optional signing via `keystore.properties`. Do not set `packageScope`, which enables experimental gradual shrinking |
 
 ### Roadmap
@@ -775,3 +773,15 @@ The project was initiated and is maintained by its owner. Doubao participated as
 ## License
 
 MIT License — see [LICENSE](LICENSE).
+
+---
+
+## 商标与声明 / Trademarks and Disclaimer
+
+本软件参考 Windows 任务管理器（Windows Task Manager）的设计理念与交互方式，但它是独立开发的开源项目，不是微软的软件，也不代表微软，与 Microsoft Corporation 没有隶属、背书或赞助关系。
+
+Windows 是 Microsoft Corporation 的产品，也是其商标；Windows 任务管理器是 Microsoft 的 Windows 产品中的应用组件，不是本项目直接讨论或提供的产品。文中提及 Windows Task Manager 仅用于说明功能与设计参考；所有产品名称和商标归各自权利人所有。
+
+This software is inspired by the design philosophy and interaction of Windows Task Manager, but it is an independent open-source project. It is not a Microsoft product, does not represent Microsoft, and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation.
+
+Windows is a product and trademark of Microsoft Corporation. Windows Task Manager is an application included in Microsoft's Windows product, not the product this project directly discusses or provides. References to Windows Task Manager are made solely to describe general functionality and design inspiration. All product names and trademarks belong to their respective owners.

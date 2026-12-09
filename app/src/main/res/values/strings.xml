@@ -614,12 +614,12 @@
     <string name="setting_adb_shell_stop_action">Stop</string>
     <string name="setting_adb_shell_view_ops">View steps</string>
     <string name="setting_adb_shell_guide_title">Start the ADB Shell service through ADB</string>
-    <string name="setting_adb_shell_guide_intro">This app includes a service that you start through ADB. It does not depend on Shizuku or a root manager. A normal adb shell runs the service as uid 2000; after adb root it runs as uid 0. The main app still runs with its own permissions, and privileged operations are forwarded to this service.</string>
+    <string name="setting_adb_shell_guide_intro">This app includes a service that you start through ADB. It does not depend on Shizuku or a root manager. A normal adb shell runs the service as uid 2000; after adb root it runs as uid 0. The main app still runs with its own permissions, and privileged operations are forwarded to this service. The start command only launches the service; after the service hands its Binder channel to the app, it opens the app itself.</string>
     <string name="setting_adb_shell_guide_step1">1. On your computer, confirm the device is connected: adb devices</string>
-    <string name="setting_adb_shell_guide_step2">2. Enter adb shell and run the command below (copy the whole line):</string>
-    <string name="setting_adb_shell_guide_step3">3. After the command finishes, this app opens automatically: the ADB Shell row changes to Authorized, and ADB(Shell) can be selected as the user identity.</string>
+    <string name="setting_adb_shell_guide_step2">2. Run the command below on your computer (copy the whole line):</string>
+    <string name="setting_adb_shell_guide_step3">3. Once the service starts, it brings this app to the foreground itself; no separate am start is needed. The ADB Shell row changes to Authorized, and ADB(Shell) can be selected as the user identity.</string>
     <string name="setting_adb_shell_guide_root_note">For root privileges, run adb root on the computer first, then start the service with the same command; still select ADB(Shell) as the user identity.</string>
-    <string name="setting_adb_shell_guide_note">The service stays alive until the device reboots or you stop it. If the port is reported as occupied, run the stop command first, then start it again.</string>
+    <string name="setting_adb_shell_guide_note">The service stays alive until the device reboots or you stop it. If an instance is already running, run the stop command first, then start it again.</string>
     <string name="setting_adb_shell_stop_label">Stop the service:</string>
     <string name="setting_adb_shell_copy">Copy command</string>
     <string name="setting_adb_shell_copied">Copied</string>

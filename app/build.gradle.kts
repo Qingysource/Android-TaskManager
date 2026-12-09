@@ -35,6 +35,14 @@ android {
         versionCode = 1
         versionName = "1.0"
 
+        /*
+         * AdbShellServer 在 App 的 classes.dex 里，由 app_process 直接加载 base.apk。
+         * 这个类必须留在主 dex：项目开启 native multidex 后会拆出 classes2.dex…
+         * 而 app_process 的 PathClassLoader 只可靠地读主 classes.dex。
+         */
+        multiDexEnabled = true
+        multiDexKeepFile = file("main-dex-list.txt")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -190,8 +198,6 @@ dependencies {
 }
 
 /*
- * 关于 ELF 的打包顺序 —— 改 C 代码时必读。
- *
  * 本项目的 ELF 由 CMake 直接输出到 src/main/jniLibs/<abi>/（见 cpp/CMakeLists.txt），
  * 而 AGP 的 merge*JniLibFolders 把 jniLibs 当"静态输入"，它在一次构建的早期就按
  * **上一次构建结束时**的内容做了快照。于是本次 CMake 刚写进 jniLibs 的新 ELF，

@@ -1,0 +1,5 @@
+com/android/taskmanager/service/AdbShellServer.class
+com/android/taskmanager/service/AdbShellServer$AdbShellBinder.class
+com/android/taskmanager/service/AdbShellServer$Child.class
+com/android/taskmanager/service/AdbShellServer$StreamBuffer.class
+com/android/taskmanager/service/AdbShellProtocol.class

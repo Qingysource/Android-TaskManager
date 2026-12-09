@@ -615,12 +615,12 @@
     <string name="setting_adb_shell_stop_action">停止</string>
     <string name="setting_adb_shell_view_ops">查看操作</string>
     <string name="setting_adb_shell_guide_title">通过 ADB 启动 ADB Shell 服务</string>
-    <string name="setting_adb_shell_guide_intro">本应用自带一个由 ADB 拉起的服务端，不依赖 Shizuku 或 Root 管理器。普通 adb shell 下服务端以 uid 2000 运行；执行 adb root 后以 uid 0 运行。主应用仍然以自身权限运行，需要提权的操作会转发给这个服务端。</string>
+    <string name="setting_adb_shell_guide_intro">本应用自带一个由 ADB 拉起的服务端，不依赖 Shizuku 或 Root 管理器。普通 adb shell 下服务端以 uid 2000 运行；执行 adb root 后以 uid 0 运行。主应用仍然以自身权限运行，需要提权的操作会转发给这个服务端。启动命令只负责拉起服务端；服务端通过 Binder 把通道交给应用后，会自己打开应用。</string>
     <string name="setting_adb_shell_guide_step1">1. 在电脑终端确认设备已连接：adb devices</string>
-    <string name="setting_adb_shell_guide_step2">2. 进入 adb shell，执行下面的命令（整段复制）：</string>
-    <string name="setting_adb_shell_guide_step3">3. 命令执行完会自动打开本应用：ADB Shell 一栏会变成「已授权」，用户身份里即可选择「ADB(Shell)」。</string>
+    <string name="setting_adb_shell_guide_step2">2. 在电脑终端执行下面的命令（整段复制）：</string>
+    <string name="setting_adb_shell_guide_step3">3. 服务端启动成功后会自己把本应用带到前台，不需要再执行 am start。ADB Shell 一栏会变成「已授权」，用户身份里即可选择「ADB(Shell)」。</string>
     <string name="setting_adb_shell_guide_root_note">需要 root 权限时，先在电脑上执行 adb root，再用同样的命令启动服务端；用户身份仍然选「ADB(Shell)」。</string>
-    <string name="setting_adb_shell_guide_note">服务端会常驻到设备重启或手动停止。若提示端口被占用，先执行停止命令，再重新启动。</string>
+    <string name="setting_adb_shell_guide_note">服务端会常驻到设备重启或手动停止。若提示已有实例在运行，先执行停止命令，再重新启动。</string>
     <string name="setting_adb_shell_stop_label">停止服务端：</string>
     <string name="setting_adb_shell_copy">复制命令</string>
     <string name="setting_adb_shell_copied">已复制</string>

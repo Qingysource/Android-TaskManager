@@ -2443,7 +2443,10 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
             this,
             0,
             Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                // NEW_TASK 负责把已有任务整体带到前台；SINGLE_TOP 避免又叠一个 MainActivity。
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                // 只有通知入口要求“回到离开页”；界面重建时由 MainActivity 从本地存档恢复。
+                .putExtra(MainActivity.EXTRA_RESUME_LAST_PAGE, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -3091,8 +3094,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     private fun refreshActivePage() {
 
-        // 先确认当前页可见：后台 / 未显示时一概不碰
-        if (!isUiRefreshAllowed()) return
+        // 界面不可见时，只有「性能页后台统计」这一条通道还能走：
+        // 它自己有「已暂停 / 后台统计」两道门禁，不能再被这里的可见性判断提前挡掉。
+        // 其它页的内容仍然一概不碰，避免后台白刷。
+        if (!isUiRefreshAllowed()) {
+
+            refreshPerformanceStatsIfEnabled()
+            return
+        }
 
         // 进程页有自己的一条轻量通道：它不参与详细信息页的 43 列需求并集，
         // 固定六列的 typeCode=7 快照只在这里采。
@@ -3617,7 +3626,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 用户从 Shizuku 里启动完服务回来时，Sticky 的 OnBinderReceivedListener 会立刻刷新它。
         val shizuku = runCatching { ShizukuManager.status.value }.getOrNull()
 
-        // ADB Shell 是本地回环探测：同样不能在主线程等，交给后台线程按 2s TTL 刷新；
+        // ADB Shell 是 Binder 探测：同样不能在主线程等，交给后台线程按 2s TTL 刷新；
         // 这里只读缓存，用户跑完命令回来看下一页就会变成已授权。
         runCatching { AdbShellManager.refreshStatusAsync() }
 
@@ -6806,7 +6815,7 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      * 走用户从 adb 拉起的本应用服务端（uid 2000 / 0）。
      *
      * 这条通道和 Shizuku 的 shell 是两套东西：它不需要 Shizuku 在跑，
-     * 只看 AdbShellManager 能不能连上本机端口。连不上就返回 false，
+     * 只看 AdbShellManager 的 Binder 是否已经交付并能通过 OP_PING。连不上就返回 false，
      * 由设置页回退到系统权限页，而不是假装成功。
      */
     private fun runAdbShellPrivilegedCommand(

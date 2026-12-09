@@ -2,33 +2,37 @@ package com.android.taskmanager.service
 
 import android.content.Context
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.os.RemoteException
 import android.os.SystemClock
-import com.android.taskmanager.service.AdbShellServer.OP_DESTROY
-import com.android.taskmanager.service.AdbShellServer.OP_EXIT_VALUE
-import com.android.taskmanager.service.AdbShellServer.OP_OPEN
-import com.android.taskmanager.service.AdbShellServer.OP_PING
-import com.android.taskmanager.service.AdbShellServer.OP_READ
-import com.android.taskmanager.service.AdbShellServer.OP_STOP
-import com.android.taskmanager.service.AdbShellServer.OP_WAIT
-import com.android.taskmanager.service.AdbShellServer.OP_WRITE
-import com.android.taskmanager.service.AdbShellServer.PORT
-import com.android.taskmanager.service.AdbShellServer.STATUS_AUTH_FAILED
-import com.android.taskmanager.service.AdbShellServer.STATUS_CHALLENGE
-import com.android.taskmanager.service.AdbShellServer.STATUS_EOF
-import com.android.taskmanager.service.AdbShellServer.STATUS_ERROR
-import com.android.taskmanager.service.AdbShellServer.STATUS_OK
-import com.android.taskmanager.service.AdbShellServer.STATUS_TIMEOUT
+import android.util.Log
+import com.android.taskmanager.service.AdbShellProtocol.BINDER_AUTHORITY_SUFFIX
+import com.android.taskmanager.service.AdbShellProtocol.KEY_CLIENT_PROOF
+import com.android.taskmanager.service.AdbShellProtocol.KEY_DEVICE
+import com.android.taskmanager.service.AdbShellProtocol.KEY_OK
+import com.android.taskmanager.service.AdbShellProtocol.KEY_SERVER_PROOF
+import com.android.taskmanager.service.AdbShellProtocol.KEY_SERVER_UID
+import com.android.taskmanager.service.AdbShellProtocol.MAX_WRITE_BYTES
+import com.android.taskmanager.service.AdbShellProtocol.OP_DESTROY
+import com.android.taskmanager.service.AdbShellProtocol.OP_EXIT_VALUE
+import com.android.taskmanager.service.AdbShellProtocol.OP_OPEN
+import com.android.taskmanager.service.AdbShellProtocol.OP_PING
+import com.android.taskmanager.service.AdbShellProtocol.OP_READ
+import com.android.taskmanager.service.AdbShellProtocol.OP_STOP
+import com.android.taskmanager.service.AdbShellProtocol.OP_WAIT
+import com.android.taskmanager.service.AdbShellProtocol.OP_WRITE
+import com.android.taskmanager.service.AdbShellProtocol.STATUS_AUTH_FAILED
+import com.android.taskmanager.service.AdbShellProtocol.STATUS_EOF
+import com.android.taskmanager.service.AdbShellProtocol.STATUS_ERROR
+import com.android.taskmanager.service.AdbShellProtocol.STATUS_OK
+import com.android.taskmanager.service.AdbShellProtocol.STATUS_TIMEOUT
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.io.DataInputStream
-import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -54,28 +58,28 @@ data class AdbShellStatus(
 /**
  * ADB Shell 通道客户端。
  *
- * 它只做两件事：
- * - 检查"用户是否已经通过 adb 把本应用自己的服务端拉起来"；
- * - 把需要提权的进程交给那个服务端启动，并代理 stdin / stdout / stderr。
+ * 服务端不再是一个监听端口的 native ELF，而是 App 自己 `classes.dex` 里的 Java 类，
+ * 由 adb shell 通过 app_process 加载 `base.apk` 拉起。服务端把自己的 Binder 通过本应用的
+ * AdbShellProvider 送进来，之后所有命令都走 Binder transaction：
  *
- * 服务端见 [AdbShellServer]。主应用本身仍然是普通应用 UID；只有服务端和它启动的
- * 子进程是 uid 2000 / 0。这与 Shizuku 的"远程进程"语义一致，但不再依赖任何外部管理器。
+ * - 没有 TCP / Unix socket，没有固定端口；
+ * - 调用方 UID 由 `Binder.getCallingUid()` 在服务端侧校验；
+ * - 服务端到 App 的 Binder 交付仍然保留 token + HMAC 双向握手。
  */
 object AdbShellManager {
 
+    private const val TAG = "AdbShellManager"
+
     private const val PREFS = "adb_shell_bridge"
     private const val KEY_TOKEN = "token"
-
-    private const val CONNECT_TIMEOUT_MS = 1_500
-    private const val HANDSHAKE_TIMEOUT_MS = 3_000
-    private const val RESPONSE_TIMEOUT_MS = 3_000
-    private const val STATUS_TTL_MS = 2_000L
 
     private const val NONCE_BYTES = 16
     private const val HMAC_BYTES = 32
     private const val HMAC_ALGORITHM = "HmacSHA256"
     private val SERVER_DOMAIN = "TM-ADB-SERVER".toByteArray(StandardCharsets.UTF_8)
     private val CLIENT_DOMAIN = "TM-ADB-CLIENT".toByteArray(StandardCharsets.UTF_8)
+
+    private const val STATUS_TTL_MS = 2_000L
 
     private val lock = Any()
 
@@ -84,6 +88,18 @@ object AdbShellManager {
 
     @Volatile
     private var initialized: Boolean = false
+
+    @Volatile
+    private var binder: IBinder? = null
+
+    @Volatile
+    private var deathRecipient: IBinder.DeathRecipient? = null
+
+    @Volatile
+    private var serverUid: Int = -1
+
+    @Volatile
+    private var serverDevice: String = ""
 
     @Volatile
     private var lastStatusAt: Long = 0L
@@ -119,13 +135,13 @@ object AdbShellManager {
         }
     }
 
-    /** 当前缓存状态，不发起网络请求。 */
+    /** 当前缓存状态，不发起 Binder 调用。 */
     fun cachedStatus(): AdbShellStatus = _status.value
 
     /**
      * 同步探测一次；只应在后台线程调用。
      *
-     * @param force false 时复用 [STATUS_TTL_MS] 内的结果，避免设置页 400ms 轮询打爆本地端口。
+     * @param force false 时复用 [STATUS_TTL_MS] 内的结果，避免设置页 400ms 轮询打爆 Binder。
      */
     fun refreshStatus(force: Boolean = true): AdbShellStatus {
 
@@ -156,7 +172,6 @@ object AdbShellManager {
         Thread {
 
             val result = try {
-                // 设置页 400ms 轮询一次：这里必须尊重 TTL，否则会持续 ping 本地端口
                 refreshStatus(force = false)
             } catch (e: Throwable) {
                 AdbShellStatus()
@@ -183,387 +198,404 @@ object AdbShellManager {
 
         if (command.isEmpty()) return null
 
-        return try {
+        val target = binder ?: return null
 
-            openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
-                val input = DataInputStream(socket.getInputStream())
-                val output = DataOutputStream(socket.getOutputStream())
+        try {
 
-                output.writeInt(OP_OPEN)
-                output.writeInt(command.size)
+            data.writeInt(command.size)
+            command.forEach { data.writeString(it) }
+            data.writeString("")
 
-                command.forEach { output.writeUTF(it) }
+            if (!target.transact(OP_OPEN, data, reply, 0)) return null
 
-                output.writeUTF("")
-                output.flush()
+            if (reply.readInt() != STATUS_OK) return null
 
-                val status = input.readInt()
+            val handle = reply.readInt()
 
-                if (status != STATUS_OK) return null
-
-                val handle = input.readInt()
-
-                RemoteShellProcess(this, handle)
-            }
+            return RemoteShellProcess(this, handle)
 
         } catch (e: Throwable) {
-            null
+            Log.w(TAG, "newShellProcess failed: $e")
+            return null
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
     }
 
     /** 停止用户手动拉起的服务端。 */
     fun stopCommand(): String =
-        "adb shell pkill -f '${AdbShellServer::class.java.name}'"
+        "adb shell pkill -f 'com.android.taskmanager.service.AdbShellServer'"
 
     /**
      * 应用内直接请求服务端退出。
      *
-     * 服务端会在回包之后收掉子进程并关闭监听端口；这里成功后立刻把缓存状态清零，
+     * 服务端会在回包之后收掉子进程并退出；这里成功后立刻把 Binder 引用清掉，
      * 设置页下一次轮询就会从“停止”变回“查看操作”。
      *
-     * @return true = 服务端确认收到停止请求；false = 连不上 / 服务端拒绝
+     * @return true = 服务端确认收到停止请求；false = 没有 Binder / 服务端拒绝
      */
     fun stopServer(): Boolean {
 
+        val target = binder ?: return false
+
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+
         val acknowledged = try {
 
-            openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
-
-                val input = DataInputStream(socket.getInputStream())
-                val output = DataOutputStream(socket.getOutputStream())
-
-                output.writeInt(OP_STOP)
-                output.flush()
-
-                input.readInt() == STATUS_OK
+            if (!target.transact(OP_STOP, data, reply, 0)) {
+                false
+            } else {
+                reply.readInt() == STATUS_OK
             }
 
         } catch (e: Throwable) {
             false
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
 
-        // 服务端可能已经收掉监听端口并退出，客户端晚一步没读到应答。
-        // 这时再 ping 一次：确认真的连不上，就按“已停止”处理，而不是弹操作指引让用户重复操作。
-        var stillRunning = if (acknowledged) {
-            false
-        } else {
-            runCatching { refreshStatus(force = true).available }.getOrDefault(true)
+        if (acknowledged) {
+            detachBinder()
         }
 
-        // 覆盖安装不会替换已经在跑的服务端进程；旧进程不认识 OP_STOP 时，上面的请求会失败。
-        // 这里再借它本来就支持的 OP_OPEN 通道，让服务端自己拉起一个子 shell 杀掉父进程，
-        // 这样用户点“停止”时不会因为服务端是旧版本而被弹回手动命令弹窗。
-        if (!acknowledged && stillRunning) {
-
-            forceStopLegacyServer()
-
-            for (attempt in 0 until 6) {
-
-                Thread.sleep(250L)
-
-                stillRunning = runCatching { refreshStatus(force = true).available }
-                    .getOrDefault(true)
-
-                if (!stillRunning) break
-            }
-        }
-
-        if (!stillRunning) {
-            _status.value = AdbShellStatus()
-            lastStatusAt = SystemClock.elapsedRealtime()
-        }
-
-        return !stillRunning
-    }
-
-    /**
-     * 兼容旧版服务端：旧进程没有 OP_STOP，但一定有 OP_OPEN。
-     *
-     * 让服务端启动 `/system/bin/sh -c "kill -9 $PPID"`；这个 shell 的父进程就是服务端，
-     * 因此即使服务端是 uid 0、主应用无权直接 kill，也能由它自己的子进程结束它。
-     *
-     * 服务端可能在回包前就被杀掉，所以读应答失败不算异常；最终是否停止以随后的 ping 为准。
-     */
-    private fun forceStopLegacyServer(): Boolean {
-
-        return try {
-
-            openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
-
-                val input = DataInputStream(socket.getInputStream())
-                val output = DataOutputStream(socket.getOutputStream())
-
-                output.writeInt(OP_OPEN)
-                output.writeInt(3)
-                output.writeUTF("/system/bin/sh")
-                output.writeUTF("-c")
-                output.writeUTF("kill -9 \$PPID")
-                output.writeUTF("")
-                output.flush()
-
-                runCatching { input.readInt() }
-
-                true
-            }
-
-        } catch (e: Throwable) {
-            false
-        }
+        return acknowledged
     }
 
     /**
      * 生成给用户复制的启动命令。
      *
-     * 先切到 adb shell，再赋值 CLASSPATH，避免 `$(pm path ...)` 被电脑侧 shell 抢先展开。
-     * `nohup` + `&` 让服务端在 adb 会话退出后继续活着；如果设备没有 nohup，
-     * 去掉 nohup 只留 `&` 也能启动，但更容易被会话退出带走。
+     * 服务端类在 App 自己的 classes.dex 里，所以 CLASSPATH 直接指向 base.apk；
+     * 路径在设备上用 `pm path` 现查，命令里只保留 token，包名和 UID 都由服务端
+     * 从 CLASSPATH 指向的 APK 自己解析。
+     *
+     * `nohup` + `&` 让服务端在 adb 会话退出后继续活着。服务端拿到 Binder 后
+     * 会通过本应用的 AdbShellProvider 把 Binder 送回来；App 不需要主动连接端口。
      */
     fun startCommand(context: Context): String {
 
         initialize(context)
 
         val currentToken = token
-
-        val appUid = android.os.Process.myUid()
-
-        val className = AdbShellServer::class.java.name
+        val packageName = context.packageName
 
         return buildString {
-
-            appendLine("adb shell")
-            appendLine(
-                "CLASSPATH=\$(pm path ${context.packageName} | head -n1 | sed 's/^package://') " +
-                    "nohup app_process /system/bin $className $currentToken $appUid >/dev/null 2>&1 &"
-            )
-            // 服务端起好后再把主界面带到前台，用户执行完命令就能直接在手机上看到应用。
-            appendLine(
-                "am start -n ${context.packageName}/.MainActivity >/dev/null 2>&1"
-            )
-            append("exit")
+            append("adb shell '")
+            append("CLASSPATH=\$(pm path $packageName|grep base.apk|cut -d: -f2) ")
+            append("nohup app_process /system/bin ")
+            append("com.android.taskmanager.service.AdbShellServer $currentToken ")
+            append(">/dev/null 2>&1 &'")
         }
     }
+
+    // ========================================================
+    // Provider -> Manager 的 Binder 交付
+    // ========================================================
+
+    /**
+     * AdbShellProvider 验证服务端 HMAC 后调用。
+     *
+     * 这里只负责保存 Binder、挂死亡回调；真正的 UID 校验在服务端侧
+     * 的 `Binder.getCallingUid()` 里完成。
+     */
+    internal fun attachBinder(target: IBinder, uid: Int, device: String) {
+
+        synchronized(lock) {
+
+            detachBinderLocked()
+
+            val recipient = IBinder.DeathRecipient {
+
+                synchronized(lock) {
+                    if (binder === target) {
+                        binder = null
+                        deathRecipient = null
+                        serverUid = -1
+                        serverDevice = ""
+                    }
+                }
+
+                _status.value = AdbShellStatus()
+            }
+
+            this.binder = target
+            this.deathRecipient = recipient
+            this.serverUid = uid
+            this.serverDevice = device
+
+            try {
+                target.linkToDeath(recipient, 0)
+            } catch (e: RemoteException) {
+                this.binder = null
+                this.deathRecipient = null
+                this.serverUid = -1
+                this.serverDevice = ""
+            }
+        }
+
+        _status.value = AdbShellStatus(
+            available = binder != null,
+            uid = serverUid,
+            root = serverUid == 0,
+            device = serverDevice
+        )
+        lastStatusAt = SystemClock.elapsedRealtime()
+
+        Log.i(TAG, "binder attached uid=$serverUid device=$serverDevice")
+    }
+
+    internal fun detachBinder() {
+
+        synchronized(lock) {
+            detachBinderLocked()
+        }
+
+        _status.value = AdbShellStatus()
+    }
+
+    private fun detachBinderLocked() {
+
+        val current = binder
+        val recipient = deathRecipient
+
+        binder = null
+        deathRecipient = null
+        serverUid = -1
+        serverDevice = ""
+
+        if (current != null && recipient != null) {
+            runCatching { current.unlinkToDeath(recipient, 0) }
+        }
+    }
+
+    internal fun verifyServerProof(nonce: ByteArray, proof: ByteArray): Boolean {
+
+        val current = tokenOrNull() ?: return false
+
+        return MessageDigest.isEqual(
+            proof,
+            hmac(current, SERVER_DOMAIN, nonce)
+        )
+    }
+
+    internal fun clientProof(nonce: ByteArray): ByteArray? {
+
+        val current = tokenOrNull() ?: return null
+
+        return hmac(current, CLIENT_DOMAIN, nonce)
+    }
+
+    // ========================================================
+    // Binder 操作
+    // ========================================================
 
     /** 内部：读一段数据；null 表示 EOF。 */
     internal fun read(handle: Int, stream: Int, maxBytes: Int): ByteArray? {
 
-        return openSocket(0).use { socket ->
+        val target = binder ?: throw IOException("ADB Shell 服务端未连接")
 
-            val input = DataInputStream(socket.getInputStream())
-            val output = DataOutputStream(socket.getOutputStream())
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
-            output.writeInt(OP_READ)
-            output.writeInt(handle)
-            output.writeInt(stream)
-            output.writeInt(maxBytes)
-            output.flush()
+        try {
 
-            when (val status = input.readInt()) {
+            data.writeInt(handle)
+            data.writeInt(stream)
+            data.writeInt(maxBytes)
 
-                STATUS_EOF -> null
+            if (!target.transact(OP_READ, data, reply, 0)) {
+                throw IOException("ADB Shell read 失败：Binder transaction 被拒绝")
+            }
 
-                STATUS_OK -> {
-                    val length = input.readInt()
+            when (val status = reply.readInt()) {
 
-                    if (length <= 0) {
-                        ByteArray(0)
-                    } else {
-                        ByteArray(length).also { input.readFully(it) }
-                    }
-                }
+                STATUS_EOF -> return null
 
-                STATUS_ERROR -> throw IOException(readError(input))
+                STATUS_OK -> return reply.createByteArray() ?: ByteArray(0)
+
+                STATUS_ERROR -> throw IOException(readError(reply))
 
                 else -> throw IOException("ADB Shell read 失败：status=$status")
             }
+
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
     }
 
     /** 内部：写一段 stdin；失败抛 IOException。 */
     internal fun write(handle: Int, bytes: ByteArray) {
 
-        openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
+        val target = binder ?: throw IOException("ADB Shell 服务端未连接")
 
-            val input = DataInputStream(socket.getInputStream())
-            val output = DataOutputStream(socket.getOutputStream())
+        if (bytes.size > MAX_WRITE_BYTES) {
+            throw IOException("ADB Shell write 单次超过 $MAX_WRITE_BYTES 字节")
+        }
 
-            output.writeInt(OP_WRITE)
-            output.writeInt(handle)
-            output.writeInt(bytes.size)
-            output.write(bytes)
-            output.flush()
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
-            val status = input.readInt()
+        try {
 
-            if (status != STATUS_OK) throw IOException(readError(input))
+            data.writeInt(handle)
+            data.writeByteArray(bytes)
+
+            if (!target.transact(OP_WRITE, data, reply, 0)) {
+                throw IOException("ADB Shell write 失败：Binder transaction 被拒绝")
+            }
+
+            if (reply.readInt() != STATUS_OK) {
+                throw IOException(readError(reply))
+            }
+
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
     }
 
     /** 内部：等待进程退出；timeoutMs <= 0 表示无限等待。null = 超时。 */
     internal fun waitFor(handle: Int, timeoutMs: Long): Int? {
 
-        openSocket(0).use { socket ->
+        val target = binder ?: throw IOException("ADB Shell 服务端未连接")
 
-            val input = DataInputStream(socket.getInputStream())
-            val output = DataOutputStream(socket.getOutputStream())
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
-            output.writeInt(OP_WAIT)
-            output.writeInt(handle)
-            output.writeLong(timeoutMs)
-            output.flush()
+        try {
 
-            return when (val status = input.readInt()) {
+            data.writeInt(handle)
+            data.writeLong(timeoutMs)
 
-                STATUS_OK -> input.readInt()
+            if (!target.transact(OP_WAIT, data, reply, 0)) {
+                throw IOException("ADB Shell wait 失败：Binder transaction 被拒绝")
+            }
+
+            return when (val status = reply.readInt()) {
+
+                STATUS_OK -> reply.readInt()
 
                 STATUS_TIMEOUT -> null
 
-                STATUS_ERROR -> throw IOException(readError(input))
+                STATUS_ERROR -> throw IOException(readError(reply))
 
                 else -> throw IOException("ADB Shell wait 失败：status=$status")
             }
+
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
     }
 
     /** 内部：非阻塞读取退出码；进程还在跑时抛 IllegalThreadStateException。 */
     internal fun exitValue(handle: Int): Int {
 
-        openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
+        val target = binder ?: throw IllegalThreadStateException("ADB Shell 服务端未连接")
 
-            val input = DataInputStream(socket.getInputStream())
-            val output = DataOutputStream(socket.getOutputStream())
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
-            output.writeInt(OP_EXIT_VALUE)
-            output.writeInt(handle)
-            output.flush()
+        try {
 
-            val status = input.readInt()
+            data.writeInt(handle)
+
+            if (!target.transact(OP_EXIT_VALUE, data, reply, 0)) {
+                throw IllegalThreadStateException("ADB Shell exitValue 失败")
+            }
+
+            val status = reply.readInt()
 
             if (status != STATUS_OK) {
                 throw IllegalThreadStateException("process hasn't exited")
             }
 
-            return input.readInt()
+            return reply.readInt()
+
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
     }
 
     /** 内部：销毁远程子进程。 */
     internal fun destroy(handle: Int) {
 
-        runCatching {
+        val target = binder ?: return
 
-            openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
-                val output = DataOutputStream(socket.getOutputStream())
-
-                output.writeInt(OP_DESTROY)
-                output.writeInt(handle)
-                output.flush()
-
-                DataInputStream(socket.getInputStream()).readInt()
-            }
+        try {
+            data.writeInt(handle)
+            target.transact(OP_DESTROY, data, reply, 0)
+        } catch (e: Throwable) {
+            // 服务端已经退出时不需要再报错。
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
     }
-
-    // ========================================================
-    // 底层协议
-    // ========================================================
 
     private fun ping(): AdbShellStatus {
 
-        return try {
+        val target = binder ?: return AdbShellStatus()
 
-            openSocket(RESPONSE_TIMEOUT_MS).use { socket ->
-
-                val input = DataInputStream(socket.getInputStream())
-                val output = DataOutputStream(socket.getOutputStream())
-
-                output.writeInt(OP_PING)
-                output.flush()
-
-                val status = input.readInt()
-
-                if (status == STATUS_AUTH_FAILED) return AdbShellStatus()
-                if (status != STATUS_OK) return AdbShellStatus()
-
-                val uid = input.readInt()
-                val root = input.readBoolean()
-                val device = input.readUTF()
-
-                AdbShellStatus(
-                    available = true,
-                    uid = uid,
-                    root = root,
-                    device = device
-                )
-            }
-
-        } catch (e: Throwable) {
-            AdbShellStatus()
-        }
-    }
-
-    /**
-     * 连接并完成双向握手，返回已经认证的 socket。
-     *
-     * 服务端先发 nonce + HMAC；客户端验证通过后才回自己的 HMAC。这样固定端口被别的
-     * 应用抢先监听时，对方拿不到 token（它没有 token，算不出服务端证明）。
-     */
-    private fun openSocket(readTimeoutMs: Int): Socket {
-
-        val currentToken = tokenOrNull()
-            ?: throw IOException("ADB Shell token 未初始化")
-
-        val socket = Socket()
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
 
         try {
 
-            socket.tcpNoDelay = true
-            socket.connect(
-                InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT),
-                CONNECT_TIMEOUT_MS
-            )
-
-            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
-
-            val input = DataInputStream(socket.getInputStream())
-            val output = DataOutputStream(socket.getOutputStream())
-
-            val status = input.readInt()
-
-            if (status != STATUS_CHALLENGE) {
-                throw IOException("ADB Shell 握手失败：status=$status")
+            if (!target.transact(OP_PING, data, reply, 0)) {
+                return AdbShellStatus()
             }
 
-            val nonce = ByteArray(NONCE_BYTES)
-            input.readFully(nonce)
+            when (val status = reply.readInt()) {
 
-            val serverProof = ByteArray(HMAC_BYTES)
-            input.readFully(serverProof)
+                STATUS_OK -> {
 
-            val expectedServerProof = hmac(currentToken, SERVER_DOMAIN, nonce)
+                    val uid = reply.readInt()
+                    val root = reply.readInt() != 0
+                    val device = reply.readString() ?: ""
 
-            if (!MessageDigest.isEqual(serverProof, expectedServerProof)) {
-                throw IOException("ADB Shell 服务端身份校验失败")
+                    return AdbShellStatus(
+                        available = true,
+                        uid = uid,
+                        root = root,
+                        device = device
+                    )
+                }
+
+                STATUS_AUTH_FAILED -> {
+                    detachBinder()
+                    return AdbShellStatus()
+                }
+
+                else -> return AdbShellStatus()
             }
-
-            output.write(hmac(currentToken, CLIENT_DOMAIN, nonce))
-            output.flush()
-
-            if (input.readInt() != STATUS_OK) {
-                throw IOException("ADB Shell 客户端认证失败")
-            }
-
-            socket.soTimeout = readTimeoutMs
-
-            return socket
 
         } catch (e: Throwable) {
-
-            runCatching { socket.close() }
-
-            throw e
+            return AdbShellStatus()
+        } finally {
+            reply.recycle()
+            data.recycle()
         }
+    }
+
+    private fun readError(reply: Parcel): String =
+        runCatching { reply.readString() }.getOrNull() ?: "unknown error"
+
+    private fun tokenOrNull(): String? {
+
+        val current = token
+
+        return current.takeIf { it.isNotBlank() }
     }
 
     private fun hmac(token: String, domain: ByteArray, nonce: ByteArray): ByteArray {
@@ -578,16 +610,6 @@ object AdbShellManager {
 
         return mac.doFinal()
     }
-
-    private fun tokenOrNull(): String? {
-
-        val current = token
-
-        return current.takeIf { it.isNotBlank() }
-    }
-
-    private fun readError(input: DataInputStream): String =
-        runCatching { input.readUTF() }.getOrDefault("unknown error")
 
     private fun generateToken(): String {
 
@@ -619,8 +641,25 @@ private class RemoteShellProcess(
         }
 
         override fun write(b: ByteArray, off: Int, len: Int) {
-            val data = if (off == 0 && len == b.size) b else b.copyOfRange(off, off + len)
-            client.write(handle, data)
+
+            var offset = off
+            var remaining = len
+
+            while (remaining > 0) {
+
+                val size = minOf(remaining, MAX_WRITE_BYTES)
+
+                val data = if (offset == 0 && size == b.size) {
+                    b
+                } else {
+                    b.copyOfRange(offset, offset + size)
+                }
+
+                client.write(handle, data)
+
+                offset += size
+                remaining -= size
+            }
         }
 
         override fun flush() = Unit
@@ -716,4 +755,88 @@ private class RemoteInputStream(
     override fun available(): Int = 0
 
     override fun close() = Unit
+}
+
+/**
+ * App 侧接收服务端 Binder 的 ContentProvider。
+ *
+ * 服务端以 shell/root 身份运行，它没有 App 的 Context，也没有办法主动找到
+ * App 的 Binder；所以沿用 Shizuku 的做法：服务端先 am start 拉起 App，
+ * 再通过 getContentProviderExternal / ContentResolver 调用本 Provider，
+ * 把 `BINDER` 放进 Bundle 送进来。
+ */
+class AdbShellProvider : android.content.ContentProvider() {
+
+    override fun onCreate(): Boolean {
+        context?.let { AdbShellManager.initialize(it) }
+        return true
+    }
+
+    override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
+
+        if (method != AdbShellProtocol.BINDER_METHOD_SEND) return null
+
+        val ctx = context ?: return errorBundle("context unavailable")
+
+        AdbShellManager.initialize(ctx)
+
+        val binder = extras?.getBinder(AdbShellProtocol.KEY_BINDER)
+            ?: return errorBundle("missing binder")
+
+        val nonce = extras.getByteArray(AdbShellProtocol.KEY_NONCE)
+            ?: return errorBundle("missing nonce")
+
+        val serverProof = extras.getByteArray(AdbShellProtocol.KEY_SERVER_PROOF)
+            ?: return errorBundle("missing server proof")
+
+        if (!AdbShellManager.verifyServerProof(nonce, serverProof)) {
+            return errorBundle("server proof mismatch")
+        }
+
+        val clientProof = AdbShellManager.clientProof(nonce)
+            ?: return errorBundle("token unavailable")
+
+        AdbShellManager.attachBinder(
+            binder,
+            extras.getInt(AdbShellProtocol.KEY_SERVER_UID, -1),
+            extras.getString(AdbShellProtocol.KEY_DEVICE, "") ?: ""
+        )
+
+        return android.os.Bundle().apply {
+            putBoolean(KEY_OK, true)
+            putByteArray(KEY_CLIENT_PROOF, clientProof)
+        }
+    }
+
+    private fun errorBundle(message: String): android.os.Bundle =
+        android.os.Bundle().apply {
+            putBoolean(KEY_OK, false)
+            putString(AdbShellProtocol.KEY_ERROR, message)
+        }
+
+    override fun query(
+        uri: android.net.Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?
+    ): android.database.Cursor? = null
+
+    override fun getType(uri: android.net.Uri): String? = null
+
+    override fun insert(uri: android.net.Uri, values: android.content.ContentValues?): android.net.Uri? =
+        throw UnsupportedOperationException("AdbShellProvider is Binder-only")
+
+    override fun delete(
+        uri: android.net.Uri,
+        selection: String?,
+        selectionArgs: Array<out String>?
+    ): Int = throw UnsupportedOperationException("AdbShellProvider is Binder-only")
+
+    override fun update(
+        uri: android.net.Uri,
+        values: android.content.ContentValues?,
+        selection: String?,
+        selectionArgs: Array<out String>?
+    ): Int = throw UnsupportedOperationException("AdbShellProvider is Binder-only")
 }

@@ -700,10 +700,14 @@ fun SettingsScreen(
         mutableStateOf(false)
     }
 
-    // 进入页面时主动取一次快照：把真实授权状态从服务拉到界面。
-    // 之后服务侧任何一次 credentialSnapshot() 也会推同样的状态，所以按钮能自己变。
+    // 进入页面时先取一次快照，之后每 2 秒续一次：ADB Shell 服务端是在页面外由 adb 拉起的，
+    // 只取一次会让按钮一直停在“查看操作”；停止服务端后同理，不续取就退不回“查看操作”。
+    // 续取本身只读缓存 + 合并探测，不会给主线程增加跨进程等待。
     LaunchedEffect(Unit) {
-        credentialApiRef?.credentialSnapshot()
+        while (true) {
+            credentialApiRef?.credentialSnapshot()
+            delay(2000)
+        }
     }
 
     /**

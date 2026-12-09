@@ -25,6 +25,7 @@ package com.android.taskmanager
 import com.android.taskmanager.AppStrings
 import com.android.taskmanager.R
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -307,6 +308,17 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_SETTINGS = "open_settings"
 
         /**
+         * 常驻通知点击时带上这一项：让界面回到用户离开的那一页。
+         *
+         * 只在通知这条入口使用；启动器图标仍然按“默认起始页”走，
+         * 不能让一次通知点击把用户设置的启动页永久改掉。
+         */
+        const val EXTRA_RESUME_LAST_PAGE = "resume_last_page"
+
+        private const val UI_STATE_PREFS = "ui_state"
+        private const val KEY_LAST_ACTIVE_PAGE = "last_active_page"
+
+        /**
          * 当前 Activity 的弱引用。
          *
          * 应用只有一个 Activity；「结束自身」需要先把界面任务移出最近任务列表，
@@ -339,6 +351,16 @@ class MainActivity : ComponentActivity() {
      * 由 MainPage 通过 onPageChanged 持续上报。
      */
     private var currentPageName: String = SettingsCatalog.PAGE_PROCESSES
+
+    /**
+     * 普通界面的“离开页”存档，只用于通知点击回原位。
+     *
+     * 和 [SettingKey.LAST_PAGE] 分开：后者服务于“开/关置于顶层”的一次性回原位，
+     * 启动时会被消费清空；如果把普通切页也写进去，会把浮窗的落点搞脏。
+     */
+    private val uiStatePrefs by lazy {
+        getSharedPreferences(UI_STATE_PREFS, Context.MODE_PRIVATE)
+    }
 
     /**
      * 前台状态上报：定时刷新驱动页面内容要求"主界面在前台 或 浮窗可见"。
@@ -544,9 +566,20 @@ class MainActivity : ComponentActivity() {
         // 这是一次性导航要求，不写盘、不改变默认起始页。
         val openSettingsRequested = intent?.getBooleanExtra(EXTRA_OPEN_SETTINGS, false) ?: false
 
+        // 常驻通知点击：只在这条入口恢复“离开页”，启动器启动仍按默认起始页。
+        // 界面被系统回收后重建时，Compose 的页面状态已经不在了，所以必须从存档里取。
+        val resumeLastPageRequested =
+            intent?.getBooleanExtra(EXTRA_RESUME_LAST_PAGE, false) ?: false
+        val lastActivePage = if (resumeLastPageRequested) {
+            uiStatePrefs.getString(KEY_LAST_ACTIVE_PAGE, null).orEmpty()
+        } else {
+            ""
+        }
+
         val requestedPageName = when {
             openSettingsRequested -> SettingsCatalog.PAGE_SETTINGS
             pendingPage.isNotBlank() -> pendingPage
+            resumeLastPageRequested && lastActivePage.isNotBlank() -> lastActivePage
             else -> startup.startPage
         }
 
@@ -557,7 +590,8 @@ class MainActivity : ComponentActivity() {
 
         val startPage = resolveStartPage(
             name = requestedPageName,
-            allowAuxiliaryPages = pendingPage.isNotBlank() || openSettingsRequested,
+            allowAuxiliaryPages = pendingPage.isNotBlank() || openSettingsRequested ||
+                resumeLastPageRequested,
             debugEntryAvailable = debugEntryAvailable
         )
 
@@ -710,6 +744,12 @@ class MainActivity : ComponentActivity() {
 
                             // 静态字段先在本地记下，服务没起来也不会丢（服务会来"拉"）
                             currentPage = page
+
+                            // 普通界面的离开页存档：通知点击重建 Activity 时用它回到原位。
+                            // 与 LAST_PAGE 分开，不参与浮窗的一次性回原位逻辑。
+                            uiStatePrefs.edit()
+                                .putString(KEY_LAST_ACTIVE_PAGE, page)
+                                .apply()
 
                             // 刷新调度只服务前台页：切页要立刻告诉服务，否则它会继续替上一页拉数据
                             UIService.instanceOrNull()?.setActivePage(page)

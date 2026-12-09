@@ -894,7 +894,9 @@ interface IUserCredentialApi {
      * 生成“ADB Shell 查看操作”弹窗里要展示的启动命令。
      *
      * 命令由本应用生成，包含一次性的握手 token；用户把整段粘到 adb shell 里执行即可。
-     * 页面不自己拼命令，避免 UI 与协议细节（token / 类名 / 端口）脱节。
+     * 命令只拉起 Java 服务端；服务端通过 Binder 把控制通道交给应用后，会自己打开应用，
+     * 不再单独执行 am start。
+     * 页面不自己拼命令，避免 UI 与协议细节（token / 类名 / socket 名）脱节。
      */
     fun adbShellStartCommand(): String
 
@@ -904,7 +906,7 @@ interface IUserCredentialApi {
     /**
      * 应用内停止 ADB Shell 服务端。
      *
-     * 通过本地回环协议通知服务端退出；成功后设置页的按钮会从“停止”变回“查看操作”，
+     * 通过 Binder 的 OP_STOP 通知服务端退出；成功后设置页的按钮会从“停止”变回“查看操作”，
      * 如果当前身份正是 ADB(Shell)，UIService 会把身份退回普通权限并重建上游。
      */
     fun stopAdbShellServer(onResult: (Boolean) -> Unit)
@@ -1050,7 +1052,7 @@ object SettingsCatalog {
     /** 普通权限：只用应用自身权限，不需要任何提权（恒可用）。 */
     const val CREDENTIAL_NORMAL: String = "normal"
 
-    /** ADB Shell 身份：需要用户通过 adb 拉起本应用自己的 AdbShellServer。 */
+    /** ADB Shell 身份：需要用户通过 adb 拉起本应用自己的 native 服务端。 */
     const val CREDENTIAL_ADB_SHELL: String = "adb_shell"
 
     /** Shizuku 身份：需要 Shizuku 已授权（服务以 adb / shell 身份运行）。 */

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    状态栏 / 通知小图标：应用图标里的 Android 机器人剪影。
+    状态栏 / 通知小图标：与自定义图标同源的“任务面板 + 双山脊”线稿。
 
-    通知小图标在 Android 上只取 alpha 通道并统一着色，所以这里必须是一张
-    纯白、透明底、没有多余背景的形状；直接拿 mipmap 的自适应图标会变成一整块色块。
+    通知小图标在 Android 上只取 alpha 通道并统一着色，所以这里必须是纯白、
+    透明底、没有背景的形状。24dp 下保留 1.5dp 描边，确保在状态栏缩放后仍能辨认；
+    当前应用图标为 72% 缩放，但通知图标需要独立排版，不能直接拿前景缩小。
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
@@ -11,17 +12,28 @@
     android:viewportWidth="24"
     android:viewportHeight="24">
 
-    <group
-        android:scaleX="0.30"
-        android:scaleY="0.30"
-        android:translateX="-4.5"
-        android:translateY="-3.0">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M3.265,4.65 L20.735,4.65 A2.015,2.015 0,0 1,22.75 6.665 L22.75,17.335 A2.015,2.015 0,0 1,20.735 19.35 L3.265,19.35 A2.015,2.015 0,0 1,1.25 17.335 L1.25,6.665 A2.015,2.015 0,0 1,3.265 4.65 Z" />
 
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:fillType="nonZero"
-            android:pathData="M65.3,45.828l3.8,-6.6c0.2,-0.4 0.1,-0.9 -0.3,-1.1c-0.4,-0.2 -0.9,-0.1 -1.1,0.3l-3.9,6.7c-6.3,-2.8 -13.4,-2.8 -19.7,0l-3.9,-6.7c-0.2,-0.4 -0.7,-0.5 -1.1,-0.3C38.8,38.328 38.7,38.828 38.9,39.228l3.8,6.6C36.2,49.428 31.7,56.028 31,63.928h46C76.3,56.028 71.8,49.428 65.3,45.828zM43.4,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2c-0.3,-0.7 -0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C45.3,56.528 44.5,57.328 43.4,57.328L43.4,57.328zM64.6,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2s-0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C66.5,56.528 65.6,57.328 64.6,57.328L64.6,57.328z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M1.58,9.08 L5.11,6.44 L8.98,10.72 L10.99,8.99 L12.6,9.3 L15.7,9.58 L18.55,7.04 L22.42,9.41" />
 
-    </group>
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M1.58,14.26 L4.94,11.92 L7.63,14.26 L10.99,14.26 L13.68,15.76 L18.22,11.42 L22.42,14.76" />
 
 </vector>
