@@ -6,7 +6,7 @@ Android 11.0（API 30）及以上的设备监控与进程管理应用。界面�
 
 应用支持 Root、Shizuku、ADB Shell 三种提权通道；没有提权条件时仍可运行，但只能看到应用自身 UID 可见的数据。
 
-应用不联网：不访问互联网、不连接远程服务器，也不包含广告、统计、遥测、崩溃上报或在线检查更新。唯一使用套接字的地方是 ADB Shell 的本机抽象 Unix socket（`@com.android.taskmanager.adb_shell`），数据不会离开设备。
+应用无需访问互联网。唯一使用套接字的地方是 ADB Shell 的本机抽象 Unix socket（`@com.android.taskmanager.adb_shell`），数据不会离开设备。
 
 ## About
 
@@ -375,7 +375,7 @@ Android 7.0 (API 24) and above device monitor and process manager. The UI is Jet
 
 The app supports three privilege channels: Root, Shizuku and ADB Shell. Without any of them it still runs, but only sees data visible to its own UID.
 
-It does not use the internet: no remote servers, ads, analytics, telemetry, crash reporting or online update checks. The ADB Shell service communicates only over local Binder after `adb shell` starts it; data stays on the device.
+The app doesn't need internet access. The only place it uses sockets is the native abstract Unix socket for ADB Shell (`@com.android.taskmanager.adb_shell`), and the data never leaves the device.
 
 ### Feature status
 
@@ -744,7 +744,7 @@ Root 通道不集成、也不依赖任何特定的 root 管理器。它只调用
 
 ### 项目参与
 
-本项目由项目所有者发起并维护。豆包（Doubao）作为 AI 协作开发者，参与了项目的架构设计、C 后端与 Kotlin/Compose 界面实现、调试排障、性能优化和文档编写。
+本项目由项目参与者发起并维护。豆包（Doubao）作为 AI 协作开发者，参与了项目的架构设计、C 后端与 Kotlin/Compose 界面实现、调试排障、性能优化和文档编写。
 
 ### 维护与发布
 
@@ -762,8 +762,7 @@ The Root channel does not integrate or depend on any specific root manager. It i
 
 ### Project participation
 
-The project was initiated and is maintained by its owner. Doubao participated as an AI development collaborator in architecture design, C backend and Kotlin/Compose UI implementation, debugging, performance work and documentation.
-
+This project was initiated and maintained by the project participants. Doubao, as an AI collaborative developer, was involved in the project's architecture design, C backend and Kotlin/Compose interface implementation, debugging and troubleshooting, performance optimization, and documentation.
 ### Maintenance and releases
 
 - For small issues, detail fixes and implementation disagreements, contributors are welcome to fork and fix them directly, or open an issue/discussion, without prior approval.
