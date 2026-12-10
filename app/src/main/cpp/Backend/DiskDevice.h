@@ -1,9 +1,9 @@
 /* ============================================================
- * Disk.h — 磁盘设备
+ * DiskDevice.h — 磁盘设备
  * ============================================================ */
 
-#ifndef TM_DISK_H
-#define TM_DISK_H
+#ifndef TM_DISK_DEVICE_H
+#define TM_DISK_DEVICE_H
 
 #include "Header.h"
 
@@ -52,4 +52,4 @@ void trim_disk_text(char *text);
 int build_disk_devices(TmOutDevice *out, int capacity,
                               const TmDeviceRef *devices, int count);
 
-#endif /* TM_DISK_H */
+#endif /* TM_DISK_DEVICE_H */

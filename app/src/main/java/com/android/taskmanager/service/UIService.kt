@@ -206,6 +206,12 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         /** 通知「置于顶层(A)」按钮：复用设置页的置顶能力，直接建立顶层窗口。 */
         const val ACTION_ENABLE_OVERLAY = "com.android.taskmanager.action.NOTIFICATION_ENABLE_OVERLAY"
 
+        /** 开机 / 后台拉起：只维持数据中枢，不创建任何界面（由 BootReceiver 发出）。 */
+        const val ACTION_BACKGROUND_START = "com.android.taskmanager.action.BACKGROUND_START"
+
+        /** 用户正常打开主界面：解除"后台启动不自动建窗"状态。 */
+        const val ACTION_FOREGROUND_START = "com.android.taskmanager.action.FOREGROUND_START"
+
         /** [OVERLAY-v1] 浮窗日志标签：adb logcat -s TMOverlay 即可只看浮窗相关。 */
         private const val TAG = "TMOverlay"
 
@@ -325,6 +331,16 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     /** 设置的加载来源，见 SettingsStore.Source；给调试页与 channelHealth() 用。 */
     @Volatile
     private var settingsSource: String = SettingsStore.Source.UNKNOWN.name
+
+    /**
+     * 本次服务是不是"后台拉起"（开机广播 / 系统粘性重启）。
+     *
+     * 后台拉起时只做数据中枢，不自动补建无障碍置顶窗口；用户真正打开主界面时，
+     * MainActivity 会带 [ACTION_FOREGROUND_START]（浮窗模式带 [ACTION_SHOW_OVERLAY]），
+     * 这里再解除。
+     */
+    @Volatile
+    private var backgroundOnlyStart = true
 
     /** 上游两个数据服务是否已由本服务拉起。 */
     @Volatile
@@ -514,8 +530,29 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
         // 进程被杀后重建时前台身份不会自动恢复，漏了这一步通知就没了、也更容易再被回收。
         ensureForeground()
 
+        val action = intent?.action
+
+        // 没有 action 的启动只可能来自系统粘性重启，或者开机广播；两者都没有界面，
+        // 因此按"后台启动"处理。用户真正打开界面时，MainActivity 会显式带 action。
+        backgroundOnlyStart = action == null || action == ACTION_BACKGROUND_START
+
+        // 自启动开关关闭时，后台拉起（含系统粘性重启）直接退出；
+        // 只有 MainActivity 带 ACTION_FOREGROUND_START / ACTION_SHOW_OVERLAY 才继续运行。
+        if (backgroundOnlyStart && !settingsSnapshot.autoStart) {
+            Log.i(TAG, "后台启动但「开机自启动」已关闭：退出服务，等待用户手动打开界面")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         // [OVERLAY-v1] 浮窗模式：MainActivity 只发一个带 action 的启动请求，界面交给这里画
-        when (intent?.action) {
+        when (action) {
+
+            // 开机自启动：只拉起数据中枢，不建浮窗、不拉 MainActivity。
+            // 权限恢复 / 上游服务启动已经在 onCreate 里走，这里不用再做一遍。
+            ACTION_BACKGROUND_START -> Log.i(TAG, "后台启动：仅维持数据中枢，不创建界面")
+
+            // 用户正常打开主界面：只清掉后台启动状态，界面由 MainActivity 自己画。
+            ACTION_FOREGROUND_START -> Log.i(TAG, "前台启动：解除后台启动状态")
 
             ACTION_SHOW_OVERLAY -> showOverlay(
                 intent.getStringExtra(EXTRA_OVERLAY_PAGE) ?: settingsSnapshot.defaultStartPage
@@ -4946,6 +4983,14 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
      */
     internal fun onAccessibilityWindowReady() {
         val values = settingsSnapshot
+
+        // 开机 / 系统粘性重启拉起的服务只做采集，不自动补建置顶窗口。
+        // 用户真正打开主界面后 backgroundOnlyStart 会被 ACTION_FOREGROUND_START 清掉，
+        // 之后无障碍服务再连上才按设置补窗。
+        if (backgroundOnlyStart) {
+            Log.i(TAG, "后台启动模式：跳过无障碍置顶窗口自动补建")
+            return
+        }
 
         if (!values.windowAlwaysOnTop || !values.a11yTopWindow) return
 

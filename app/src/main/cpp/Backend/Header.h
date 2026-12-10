@@ -96,7 +96,8 @@
  *     请求 `REQ <seq> 8 0x0`，无附加参数。应答为 D/F 行，每个接口一台
  *     NETWORK 设备，带 ssid / link_type / freq_mhz / signal_percent /
  *     wifi_function / link_speed_mbps / active。无线字段由 NetworkDevice.c
- *     内部的后台线程轮询 iw / `cmd wifi status` 后缓存，typeCode=5 与
+ *     内部的后台线程轮询内置 nl80211（iw.c，无外部命令依赖），只有内核
+ *     拒绝时才回退 `cmd wifi status` / `/proc/net/wireless`；typeCode=5 与
  *     typeCode=8 都只读这份缓存，不在请求路径上等外部命令；typeCode=8
  *     额外补 freq_mhz / link_speed_mbps。
  *
@@ -268,7 +269,7 @@
  * ELF —— 改了 C 代码却仍看到旧行为时，先看这个数字，避免把"APK 没打进新 ELF"
  * 误判成采集逻辑没改对。
  */
-#define TM_BACKEND_VERSION 8
+#define TM_BACKEND_VERSION 9
 
 #define TM_REQ_QUERY_PROCESS 1
 
@@ -306,9 +307,8 @@
 /**
  * 网络扩展快照：给网络页 / 网络详细信息页补频段与无线协商速率。
  *
- * SSID、802.11 代际、信号、频段、协商速率都要跑
- * `iw dev <if> link` / `iw dev <if> info` / `cmd wifi status`。这些慢字段
- * 现在由 NetworkDevice.c 的后台线程统一轮询并缓存，typeCode=5 与 8 都只读缓存；
+ * SSID、802.11 代际、信号、频段、协商速率由内置 nl80211（iw.c）
+ * 后台线程统一轮询并缓存，不再起 `iw` 子进程；typeCode=5 与 8 都只读缓存；
  * 单开 typeCode=8 是为了把 freq_mhz / link_speed_mbps 留给详情页，
  * 不再让每帧基础快照多背两列。请求 `REQ <seq> 8 0x0`，应答全是 D/F 行。
  */
@@ -1059,7 +1059,7 @@ typedef struct {
 
 #include "MemoryDevice.h"
 
-#include "Disk.h"
+#include "DiskDevice.h"
 
 #include "GPUDevice.h"
 

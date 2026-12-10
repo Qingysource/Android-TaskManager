@@ -927,6 +927,10 @@ int main(int argc, char *argv[])
     // 等不到也照常启动，之后快照读缓存、不再现场跑 iw。
     network_sampler_start();
 
+    // 信号强度独立高频缓存：250 ms 一拍，只刷 signal_percent；
+    // 和上面的慢字段线程分开，避免 SSID / 连接类型的 iw 轮询拖慢信号格。
+    network_signal_sampler_start();
+
     network_sampler_wait_ready(TM_NET_SLOW_WARMUP_MS);
 
     // 页大小与时钟节拍：整个进程只取一次，采集时每进程都省一次 sysconf

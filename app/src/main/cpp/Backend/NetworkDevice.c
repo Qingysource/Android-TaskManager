@@ -4,6 +4,8 @@
 
 #include "Header.h"
 
+#include "iw.h"
+
 
 /**
  * 枚举候选上限：先按这个容量收全，再排序、再截到 TM_OUT_NETWORK_MAX。
@@ -21,11 +23,20 @@
 /** 无线慢字段缓存上限。只放 WLAN 接口，24 个足够覆盖真机全部 Wi-Fi 角色。 */
 #define TM_NET_SLOW_MAX 24
 
-/** 后台轮询周期：iw 单次约 0.1–0.2 秒，1 秒一拍不会把线程压满。 */
+/** 后台轮询周期：内置 nl80211 查询通常 < 1 毫秒，1 秒一拍只用于慢字段。 */
 #define TM_NET_SLOW_TICK_MS 1000
 
 /** 缓存新鲜期：超过这个时间没更新，快照就不再用旧值，按“本轮没拿到”处理。 */
 #define TM_NET_SLOW_STALE_MS 5000
+
+/** 独立信号缓存上限；与慢字段缓存同样只放 WLAN 接口。 */
+#define TM_NET_SIGNAL_MAX 24
+
+/** 信号强度单独轮询周期：比慢字段快一档，让信号格跟得上环境变化。 */
+#define TM_NET_SIGNAL_TICK_MS 250
+
+/** 信号缓存新鲜期：最多容忍几拍没采到，避免偶发查询失败就闪成“无信号”。 */
+#define TM_NET_SIGNAL_STALE_MS 2000
 
 static TmNetSample g_net_prev[TM_NET_SAMPLE_MAX];
 
@@ -1315,7 +1326,7 @@ static void net_clean_ssid(char *ssid)
  * `/system/bin/sh: iw: inaccessible or not found`），但 `cmd wifi status`
  * 会输出 SSID / Frequency / RSSI 和 `Wi-Fi standard: 4`。
  * 它描述的是当前 STA 连接，只对 wlan0 使用，避免把 STA 的 SSID / 代际
- * 错误盖到 wlan2 热点或 p2p0 上；热点仍走 iw / hostapd 配置那条路。
+ * 错误盖到 wlan2 热点或 p2p0 上；热点仍走内置 nl80211 / hostapd 配置那条路。
  *
  * 这是 Android 专用兜底，标准 Linux 没有 cmd 时直接失败，不影响原路径。
  */
@@ -1428,223 +1439,67 @@ static bool net_read_android_wifi_status(const char *iface, TmNetLink *out)
 
 
 /**
- * 从一行速率文本里认出 802.11 代际。
+ * 无线链路查询：改走 iw.c 的内置 nl80211，不再 popen 外部 iw。
  *
- * `tx bitrate: 866.7 MBit/s 80MHz HE MCS9` -> 802.11ax
- * `... VHT MCS9` -> 802.11ac，`... HT` / `MCS` -> 802.11n，
- * `... OFDM/ERP` -> 802.11g。
- * EHT 必须排在 HE 前面，否则 "EHT" 里也含 "HE" 会被误判。
+ * 与 `iw dev <if> link` 的字段口径保持一致：
+ *   SSID / freq / signal / tx 或 rx bitrate / 802.11 代际。
+ *
+ * @return true = 内核明确拒绝（EPERM / EACCES），上层可以走
+ *         `cmd wifi status` 或 /proc/net/wireless 兜底；
+ *         false = 查询成功，或者只是没连上 / 没这项数据。
  */
-static void net_standard_from_rate_text(const char *text, char *out, int capacity)
-{
-    if (text == NULL || out == NULL || capacity <= 1) {
-        return;
-    }
-
-    if (strstr(text, "EHT") != NULL) {
-
-        snprintf(out, (size_t) capacity, "802.11be");
-
-    } else if (strstr(text, "HE") != NULL) {
-
-        snprintf(out, (size_t) capacity, "802.11ax");
-
-    } else if (strstr(text, "VHT") != NULL) {
-
-        snprintf(out, (size_t) capacity, "802.11ac");
-
-    } else if (strstr(text, "HT") != NULL) {
-
-        snprintf(out, (size_t) capacity, "802.11n");
-
-    } else if (strstr(text, "MCS") != NULL) {
-
-        // 2.4 GHz 的 HT 链路在 iw 里可能只写 `MCS 7`，不写 HT 前缀；
-        // 仍属于 802.11n，不能错当成 802.11g。
-        snprintf(out, (size_t) capacity, "802.11n");
-
-    } else if (strstr(text, "OFDM") != NULL || strstr(text, "ERP") != NULL) {
-
-        snprintf(out, (size_t) capacity, "802.11g");
-
-    } else if (strstr(text, "DSSS") != NULL || strstr(text, "CCK") != NULL) {
-
-        snprintf(out, (size_t) capacity, "802.11b");
-    }
-}
-
-
-static bool net_text_denied(const char *text)
-{
-    return strstr(text, "Permission denied") != NULL
-        || strstr(text, "Operation not permitted") != NULL
-        || strstr(text, "inaccessible or not found") != NULL
-        || strstr(text, "not found") != NULL;
-}
-
-
 static bool net_read_iw_link(const char *iface, TmNetLink *out)
 {
     memset(out, 0, sizeof(*out));
 
-    char command[128];
+    IwLinkInfo info;
 
-    // 保留 stderr：普通应用 / shell 身份常常连 iw 都执行不了，
-    // 这不是“没有 SSID”，而是“有这项数据、当前身份拿不到”。
-    snprintf(command, sizeof(command), "iw dev %s link 2>&1", iface);
+    int result = iw_query_link(iface, &info);
 
-    FILE *file = popen(command, "r");
-
-    if (file == NULL) {
-        return true;
+    if (result < 0) {
+        return result == -EPERM || result == -EACCES;
     }
 
-    char text[2048];
+    snprintf(out->ssid, sizeof(out->ssid), "%s", info.ssid);
 
-    int total = 0;
-
-    while (total < (int) sizeof(text) - 1) {
-
-        size_t got = fread(text + total, 1, (size_t) (sizeof(text) - 1 - total), file);
-
-        if (got == 0) {
-            break;
-        }
-
-        total += (int) got;
+    if (info.freq_mhz > 0) {
+        snprintf(out->freq_mhz, sizeof(out->freq_mhz), "%d", info.freq_mhz);
     }
 
-    text[total] = '\0';
+    snprintf(out->if_type, sizeof(out->if_type), "%s", info.if_type);
 
-    pclose(file);
-
-    bool denied = net_text_denied(text);
-
-    // 没连上时输出是 "Not connected."，三个字段自然都取不到
-    net_find_value(text, "SSID:", out->ssid, (int) sizeof(out->ssid));
-
-    net_find_value(text, "freq:", out->freq_mhz, (int) sizeof(out->freq_mhz));
-
-    char signal[64];
-
-    if (net_find_value(text, "signal:", signal, (int) sizeof(signal))) {
-
-        double dbm = 0.0;
-
-        if (sscanf(signal, "%lf", &dbm) == 1) {
-            out->has_signal = true;
-            out->signal_dbm = dbm;
-        }
+    if (info.has_signal) {
+        out->has_signal = true;
+        out->signal_dbm = (double) info.signal_dbm;
     }
 
-    /*
-     * 连接类型（802.11 代际）藏在这一行的调制名里：
-     *   tx bitrate: 866.7 MBit/s 80MHz HE MCS9    -> HE   = 802.11ax（Wi-Fi 6 / 6E）
-     *   tx bitrate: 433.3 MBit/s 80MHz VHT MCS9   -> VHT  = 802.11ac（Wi-Fi 5）
-     *   tx bitrate: 144.4 MBit/s MCS13 short GI   -> HT   = 802.11n（Wi-Fi 4）
-     *   tx bitrate: 54.0 MBit/s OFDM              -> OFDM = 802.11a/g
-     * 这是内核唯一会把"当前链路用的是哪一代"写出来的地方。
-     */
-    char tx[96];
+    if (info.has_link_speed && info.link_speed_mbps > 0.0) {
 
-    if (net_find_value(text, "tx bitrate:", tx, (int) sizeof(tx))) {
-        net_standard_from_rate_text(tx, out->link_standard,
-                                    (int) sizeof(out->link_standard));
+        out->has_link_speed = true;
+        out->link_speed_mbps = info.link_speed_mbps;
 
-        double mbps = 0.0;
+    } else if (info.has_rx_link_speed && info.rx_link_speed_mbps > 0.0) {
 
-        if (sscanf(tx, "%lf", &mbps) == 1 && mbps > 0.0) {
-            out->has_link_speed = true;
-            out->link_speed_mbps = mbps;
-        }
+        out->has_link_speed = true;
+        out->link_speed_mbps = info.rx_link_speed_mbps;
     }
 
-    // 少部分驱动 / iw 版本只给 rx bitrate，或 tx 行没有代际标记；
-    // 同一张链路的 rx 行同样能确认当前代际与协商速率。
-    char rx[96];
-
-    if (net_find_value(text, "rx bitrate:", rx, (int) sizeof(rx))) {
-
-        if (out->link_standard[0] == '\0') {
-            net_standard_from_rate_text(rx, out->link_standard,
-                                        (int) sizeof(out->link_standard));
-        }
-
-        if (!out->has_link_speed) {
-            double mbps = 0.0;
-
-            if (sscanf(rx, "%lf", &mbps) == 1 && mbps > 0.0) {
-                out->has_link_speed = true;
-                out->link_speed_mbps = mbps;
-            }
-        }
+    if (info.link_standard[0] != '\0') {
+        snprintf(out->link_standard, sizeof(out->link_standard), "%s",
+                 info.link_standard);
     }
 
-    return denied;
-}
-
-
-/**
- * `iw dev <if> info`：拿接口类型，以及 AP / 已连 STA 的 SSID。
- *
- * 热点接口的 `iw ... link` 会写 "Not connected"（它不是在别人网里当客户端），
- * 但 `info` 里仍有 `type AP` 和热点 SSID；只看 link 会把热点整条漏掉。
- * 这里只补 link 没给到的字段，不覆盖已经拿到的链路 SSID。
- */
-static bool net_read_iw_info(const char *iface, TmNetLink *out)
-{
-    char command[128];
-
-    snprintf(command, sizeof(command), "iw dev %s info 2>&1", iface);
-
-    FILE *file = popen(command, "r");
-
-    if (file == NULL) {
-        return true;
-    }
-
-    char text[2048];
-
-    int total = 0;
-
-    while (total < (int) sizeof(text) - 1) {
-
-        size_t got = fread(text + total, 1, (size_t) (sizeof(text) - 1 - total), file);
-
-        if (got == 0) {
-            break;
-        }
-
-        total += (int) got;
-    }
-
-    text[total] = '\0';
-
-    pclose(file);
-
-    bool denied = net_text_denied(text);
-
-    char value[64];
-
-    if (net_find_value(text, "type", value, (int) sizeof(value))) {
-        snprintf(out->if_type, sizeof(out->if_type), "%s", value);
-    }
-
-    if (out->ssid[0] == '\0'
-        && net_find_value(text, "ssid", value, (int) sizeof(value))) {
-        snprintf(out->ssid, sizeof(out->ssid), "%s", value);
-    }
-
-    return denied;
+    return info.denied;
 }
 
 
 /**
  * 从 `iw dev <if> station dump` 里找对端的速率行。
  *
- * 热点 / P2P GO 自己不是 STA，`iw ... link` 没有 tx bitrate；但只要有客户端
- * 连上来，station dump 会给出该客户端的 rx/tx bitrate，里面同样带 HE / VHT / HT。
- * 没有客户端时这段输出为空，连接类型就只能按“热点配置 / 不支持”处理。
+ * 已由 iw.c 的 GET_STATION dump 内建实现：热点 / P2P GO 自己不是 STA，
+ * `link` 没有 tx bitrate；但只要有客户端连上来，station dump 会给出该
+ * 客户端的 rx/tx bitrate，里面同样带 HE / VHT / HT。这里保留一个薄包装，
+ * 给 hostapd 配置读取失败的分支兜底，不再起外部 iw 进程。
  */
 static bool net_read_station_standard(const char *iface, char *out, int capacity)
 {
@@ -1654,73 +1509,7 @@ static bool net_read_station_standard(const char *iface, char *out, int capacity
 
     out[0] = '\0';
 
-    char command[128];
-
-    snprintf(command, sizeof(command), "iw dev %s station dump 2>/dev/null", iface);
-
-    FILE *file = popen(command, "r");
-
-    if (file == NULL) {
-        return false;
-    }
-
-    char text[4096];
-
-    int total = 0;
-
-    while (total < (int) sizeof(text) - 1) {
-
-        size_t got = fread(text + total, 1, (size_t) (sizeof(text) - 1 - total), file);
-
-        if (got == 0) {
-            break;
-        }
-
-        total += (int) got;
-    }
-
-    text[total] = '\0';
-
-    pclose(file);
-
-    const char *cursor = text;
-
-    while (*cursor != '\0') {
-
-        const char *newline = strchr(cursor, '\n');
-
-        size_t length = (newline != NULL) ? (size_t) (newline - cursor) : strlen(cursor);
-
-        if (length > 0) {
-
-            char line[256];
-
-            if (length >= sizeof(line)) {
-                length = sizeof(line) - 1;
-            }
-
-            memcpy(line, cursor, length);
-
-            line[length] = '\0';
-
-            if (strstr(line, "bitrate:") != NULL) {
-
-                net_standard_from_rate_text(line, out, capacity);
-
-                if (out[0] != '\0') {
-                    return true;
-                }
-            }
-        }
-
-        if (newline == NULL) {
-            break;
-        }
-
-        cursor = newline + 1;
-    }
-
-    return false;
+    return iw_query_ap_client_standard(iface, out, capacity) == 0;
 }
 
 
@@ -1964,12 +1753,13 @@ static bool net_signal_percent(const char *iface, const TmNetLink *link, double 
 /* ============================================================
  * 无线慢字段的后台缓存
  *
- * iw / cmd wifi status 是外部进程，单次几十到几百毫秒。它们不能出现在
- * 设备快照（typeCode=5）和详情快照（typeCode=8）的请求路径上，否则
- * 每一帧都要等 popen。这里按 Disk.c 的模型做一份常驻缓存：
+ * 内置 nl80211 查询通常 < 1 毫秒；只有内核拒绝时才退 `cmd wifi status`，
+ * 那一步是外部进程、几十到几百毫秒。它们都不能出现在设备快照请求线程里。
+ * 设备快照（typeCode=5）和详情快照（typeCode=8）的请求路径上否则
+ * 每一帧都要等 popen。这里按 DiskDevice.c 的模型做一份常驻缓存：
  *   - 一个后台线程轮询所有 WLAN 接口；
  *   - 采集在锁外完成，提交/读取只持极短锁；
- *   - 快照只读缓存，读不到就按 NO_BASELINE 发，不再现场跑 iw。
+ *   - 快照只读缓存，读不到就按 NO_BASELINE 发，不再现场查询。
  * ============================================================ */
 
 typedef struct {
@@ -2036,8 +1826,8 @@ static void net_collect_wifi_slow(const char *iface, TmNetWifiCache *entry)
 
     bool iw_denied = net_read_iw_link(iface, &link);
 
-    // 热点接口的 link 输出是 "Not connected"，SSID / type 只在 info 里。
-    iw_denied = net_read_iw_info(iface, &link) || iw_denied;
+    // 内置 nl80211 的 GET_INTERFACE 已经带回 type / SSID，热点接口不需要
+    // 再额外跑一次 `iw info`；这里直接看 link 里的接口类型即可。
 
     if (link.if_type[0] == '\0' || strcmp(link.if_type, "managed") == 0) {
 
@@ -2054,10 +1844,12 @@ static void net_collect_wifi_slow(const char *iface, TmNetWifiCache *entry)
 
     net_wifi_function_of(iface, &link, wifi_function, (int) sizeof(wifi_function));
 
-    // 热点 / P2P GO 的 link 没有 tx bitrate；能读 station dump 就补一代。
-    if (link.link_standard[0] == '\0'
-        && (strcmp(wifi_function, "hotspot") == 0
-            || strcmp(wifi_function, "direct") == 0)) {
+    // 热点 / P2P GO 优先读 hostapd 的 ieee80211ax/ac 配置；配置不可读时
+    // net_read_ap_standard() 会退到内置 station dump 的客户端速率。
+    // 不能因为 link 里已经有客户端代际就跳过 hostapd：配置才是热点能力的
+    // 权威口径，客户端速率只说明当前协商结果。
+    if (strcmp(wifi_function, "hotspot") == 0
+        || strcmp(wifi_function, "direct") == 0) {
 
         net_read_ap_standard(iface, link.link_standard,
                              (int) sizeof(link.link_standard));
@@ -2169,6 +1961,305 @@ static bool net_slow_copy(const char *iface, TmNetLink *link,
 
     return found;
 }
+
+/* ============================================================
+ * 无线信号强度的独立缓存
+ *
+ * 信号强度受人体遮挡、距离、握持方式影响，变化比 SSID / 连接类型快得多；
+ * 内置 nl80211 已经把查询压到亚毫秒级，但仍然只在后台线程里跑，不能塞回
+ * 设备快照的请求路径。这里给它单独一条更高频的采样线程和一份独立缓存：
+ *   - 快照仍然只读缓存，不现场查询；
+ *   - SSID / link_type 等慢字段继续走原来的 1 秒慢缓存；
+ *   - 两套缓存互不阻塞，信号格可以比 SSID 先更新。
+ * ============================================================ */
+
+typedef struct {
+    char iface[TM_NET_IFACE_MAX];
+    bool has_signal;
+    double signal_percent;
+    bool iw_denied;
+    bool valid;
+    long long updated_ms;
+} TmNetSignalCache;
+
+static TmNetSignalCache g_net_signal[TM_NET_SIGNAL_MAX];
+
+static int g_net_signal_count = 0;
+
+static pthread_mutex_t g_net_signal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/** 信号采样线程是否已启动（只由启动函数读写，不进快照路径）。 */
+static bool g_net_signal_thread_on = false;
+
+/** 找已有的信号缓存槽（不新建）。调用方必须持锁。 */
+static TmNetSignalCache *net_signal_find_locked(const char *iface)
+{
+    if (iface == NULL || iface[0] == '\0') {
+        return NULL;
+    }
+
+    for (int i = 0; i < g_net_signal_count; i++) {
+
+        if (strcmp(g_net_signal[i].iface, iface) == 0) {
+            return &g_net_signal[i];
+        }
+    }
+
+    return NULL;
+}
+
+/** 把一条信号采集结果提交到独立缓存。 */
+static void net_signal_commit(const TmNetSignalCache *entry)
+{
+    if (entry == NULL || entry->iface[0] == '\0') {
+        return;
+    }
+
+    pthread_mutex_lock(&g_net_signal_lock);
+
+    TmNetSignalCache *slot = net_signal_find_locked(entry->iface);
+
+    if (slot == NULL && g_net_signal_count < TM_NET_SIGNAL_MAX) {
+
+        slot = &g_net_signal[g_net_signal_count++];
+
+        memset(slot, 0, sizeof(*slot));
+
+        snprintf(slot->iface, sizeof(slot->iface), "%s", entry->iface);
+    }
+
+    if (slot != NULL) {
+        *slot = *entry;
+    }
+
+    pthread_mutex_unlock(&g_net_signal_lock);
+}
+
+/**
+ * 从独立信号缓存取一份新鲜值。
+ *
+ * @return true = 拿到 2 秒内的缓存；false = 没采到 / 已过期。
+ *         失败时调用方应回退慢缓存，不能在这里现场跑 iw。
+ */
+static bool net_signal_copy(const char *iface, bool *has_signal,
+                            double *signal, bool *iw_denied)
+{
+    if (iface == NULL) {
+        return false;
+    }
+
+    bool found = false;
+
+    long long now = net_now_ms();
+
+    pthread_mutex_lock(&g_net_signal_lock);
+
+    const TmNetSignalCache *slot = net_signal_find_locked(iface);
+
+    if (slot != NULL && slot->valid && slot->updated_ms > 0 && now > 0
+        && (now - slot->updated_ms) <= TM_NET_SIGNAL_STALE_MS) {
+
+        if (has_signal != NULL) {
+            *has_signal = slot->has_signal;
+        }
+
+        if (signal != NULL) {
+            *signal = slot->signal_percent;
+        }
+
+        if (iw_denied != NULL) {
+            *iw_denied = slot->iw_denied;
+        }
+
+        found = true;
+    }
+
+    pthread_mutex_unlock(&g_net_signal_lock);
+
+    return found;
+}
+
+/**
+ * 只采一个接口的信号强度。
+ *
+ * 与慢字段采集共用 net_signal_percent 的口径；热点 / 直连自身没有 STA 链路
+ * 信号时仍按满格处理。wifi_function 来自慢缓存，拿不到就按未知处理。
+ */
+static void net_collect_wifi_signal(const char *iface, const char *wifi_function,
+                                    TmNetSignalCache *entry)
+{
+    if (iface == NULL || entry == NULL) {
+        return;
+    }
+
+    memset(entry, 0, sizeof(*entry));
+
+    snprintf(entry->iface, sizeof(entry->iface), "%s", iface);
+
+    TmNetLink link;
+
+    memset(&link, 0, sizeof(link));
+
+    bool iw_denied = net_read_iw_link(iface, &link);
+
+    double signal = 0.0;
+
+    bool has_signal = false;
+
+    if (link.has_signal) {
+
+        has_signal = net_signal_percent(iface, &link, &signal);
+
+    } else {
+
+        // 普通 STA 上 iw 常常因权限拿不到 signal；wlan0 再试一次 Android 的
+        // wifi status，它同样给 RSSI，但不依赖 iw 的 netlink 权限。
+        if (strcmp(iface, "wlan0") == 0) {
+
+            TmNetLink status_link;
+
+            memset(&status_link, 0, sizeof(status_link));
+
+            if (net_read_android_wifi_status(iface, &status_link)
+                && status_link.has_signal) {
+
+                link.has_signal = true;
+                link.signal_dbm = status_link.signal_dbm;
+
+                has_signal = net_signal_percent(iface, &link, &signal);
+            }
+        }
+
+        // 最后才退回 /proc/net/wireless；读不到就老实报无信号。
+        if (!has_signal) {
+            has_signal = net_signal_percent(iface, NULL, &signal);
+        }
+    }
+
+    if (wifi_function != NULL && strcmp(wifi_function, "hotspot") == 0) {
+
+        signal = 100.0;
+        has_signal = true;
+
+    } else if (wifi_function != NULL && strcmp(wifi_function, "direct") == 0
+               && !has_signal) {
+
+        signal = 100.0;
+        has_signal = true;
+    }
+
+    entry->has_signal = has_signal;
+    entry->signal_percent = signal;
+    entry->iw_denied = iw_denied;
+    entry->valid = true;
+
+    long long at_ms = net_now_ms();
+
+    entry->updated_ms = (at_ms > 0) ? at_ms : 0;
+}
+
+/** 信号采样线程：每 250 ms 重新枚举 WLAN 接口，只刷信号缓存。 */
+static void *net_signal_sample_thread(void *arg)
+{
+    (void) arg;
+
+    long long next_ms = net_now_ms();
+
+    while (true) {
+
+        TmDeviceRef refs[TM_NET_SCAN_MAX];
+
+        int count = enumerate_network_devices(refs, TM_NET_SCAN_MAX);
+
+        for (int i = 0; i < count; i++) {
+
+            const char *role = net_role_of(refs[i].path, refs[i].name);
+
+            if (strcmp(role, TM_NET_ROLE_WIFI) != 0) {
+                continue;
+            }
+
+            // wifi_function 只用于热点 / 直连的满格口径，从慢缓存顺手取一份；
+            // 取不到也不影响普通 STA 的信号采集。
+            TmNetLink slow_link;
+
+            memset(&slow_link, 0, sizeof(slow_link));
+
+            char wifi_function[24];
+
+            wifi_function[0] = '\0';
+
+            bool slow_has_signal = false;
+
+            double slow_signal = 0.0;
+
+            bool slow_denied = false;
+
+            net_slow_copy(refs[i].name, &slow_link,
+                          wifi_function, (int) sizeof(wifi_function),
+                          &slow_has_signal, &slow_signal, &slow_denied);
+
+            TmNetSignalCache entry;
+
+            net_collect_wifi_signal(refs[i].name, wifi_function, &entry);
+
+            net_signal_commit(&entry);
+        }
+
+        // 按开始时刻对齐 250 ms 周期：单接口 nl80211 往返通常 < 1 ms，
+        // 但仍可能存在内核慢路径 / 多接口串行；这里只补到下一拍，不把采集耗时叠加进去。
+        long long now = net_now_ms();
+
+        if (next_ms > 0 && now > 0) {
+
+            next_ms += TM_NET_SIGNAL_TICK_MS;
+
+            if (next_ms > now) {
+                usleep((useconds_t) (next_ms - now) * 1000);
+            } else {
+                // 本轮已经超时：不再补睡，下一轮从当前时刻重新对齐，避免越拖越远。
+                next_ms = now;
+            }
+        } else {
+            usleep(TM_NET_SIGNAL_TICK_MS * 1000);
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * 启动无线信号强度采样线程。由 main 在慢字段线程之后调用。
+ * 起不来时保持 thread_on=false，快照会回退慢缓存里的信号值。
+ */
+void network_signal_sampler_start(void)
+{
+    if (g_net_signal_thread_on) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_net_signal_lock);
+
+    g_net_signal_thread_on = true;
+
+    pthread_mutex_unlock(&g_net_signal_lock);
+
+    pthread_t thread;
+
+    if (pthread_create(&thread, NULL, net_signal_sample_thread, NULL) != 0) {
+
+        pthread_mutex_lock(&g_net_signal_lock);
+
+        g_net_signal_thread_on = false;
+
+        pthread_mutex_unlock(&g_net_signal_lock);
+
+        return;
+    }
+
+    pthread_detach(thread);
+}
+
 
 /** 后台线程：每轮重新枚举，WLAN 全部采一遍；热插拔靠每轮重扫自然跟上。 */
 static void *net_slow_sample_thread(void *arg)
@@ -2320,17 +2411,36 @@ static void net_emit_wifi_fields(TmOutDevice *device, const char *iface, bool de
                                 (int) sizeof(wifi_function),
                                 &has_signal, &signal, &iw_denied);
 
+    // 信号强度优先读独立高频缓存；它比慢字段新，且不会把 iw 拉回请求线程。
+    // 高频缓存暂时没值时，才用慢缓存里同一轮采到的信号兜底。
+    bool fast_signal = net_signal_copy(iface, &has_signal, &signal, &iw_denied);
+
     if (!cached) {
 
-        // 缓存还没起来 / 已过期：只发状态，不在请求线程里现场跑 iw。
+        // 慢字段缓存还没起来 / 已过期：SSID 与连接类型只发状态；
+        // 信号强度仍可独立工作，不跟慢字段一起被判死刑。
         device_put_value(device, "ssid",
                          query_value_none(TM_QUERY_NO_BASELINE));
 
         device_put_value(device, "link_type",
                          query_value_none(TM_QUERY_NO_BASELINE));
 
-        device_put_value(device, "signal_percent",
-                         query_value_none(TM_QUERY_NO_BASELINE));
+        if (fast_signal) {
+
+            if (has_signal) {
+                device_put_value(device, "signal_percent",
+                                 query_value_float(true, signal, 0,
+                                                   TM_QUERY_UNSUPPORTED));
+            } else {
+                device_put_value(device, "signal_percent",
+                                 query_value_none(iw_denied
+                                                  ? TM_QUERY_ACCESS_DENIED
+                                                  : TM_QUERY_NO_BASELINE));
+            }
+        } else {
+            device_put_value(device, "signal_percent",
+                             query_value_none(TM_QUERY_NO_BASELINE));
+        }
 
         return;
     }
@@ -2791,8 +2901,8 @@ static bool net_read_sysfs_text(const char *path, char *out, int capacity,
  * 读 `/sys/class/net/<if>/speed`（Mbps）。
  *
  * speed 文件在无线网卡上常常返回 -1 / EINVAL（驱动没有实现），
- * 这不是“没权限”，按 UNSUPPORTED 处理；无线如果有 `iw link` 的 tx bitrate，
- * 调用方会优先用那一份，不会落到这里。
+ * 这不是“没权限”，按 UNSUPPORTED 处理；无线如果有 nl80211 station 的
+ * tx/rx bitrate，调用方会优先用那一份，不会落到这里。
  */
 static bool net_read_speed_file(const char *path, double *out, const char **status)
 {
@@ -2849,7 +2959,7 @@ static bool net_read_speed_file(const char *path, double *out, const char **stat
  *   signal_percent 信号强度百分比（STA 没连上不发；热点 / 直连至少 100）
  *   freq_mhz       当前频段（没连上不发）
  *   receive_bytes_per_sec / send_bytes_per_sec  收发速率（首帧 NO_BASELINE）
- *   link_speed_mbps 协商速率（WLAN 取 iw bitrate，其它读 sysfs speed）
+ *   link_speed_mbps 协商速率（WLAN 取 nl80211 station bitrate，其它读 sysfs speed）
  *   oper_state     up / down / dormant / unknown（sysfs operstate）
  *   rx_bytes_total / tx_bytes_total      累计字节
  *   rx_bytes_interval / tx_bytes_interval 距上一帧的字节增量
@@ -3014,7 +3124,7 @@ int build_network_devices(TmOutDevice *out, int capacity,
 
         // 无线基础字段：SSID / 连接类型 / 信号强度重新放回 typeCode=5。
         // 这三项由 NetworkDevice.c 内部的后台线程轮询并缓存，快照只读缓存；
-        // 这里不再直接跑 iw / cmd wifi status，避免每一帧都等外部进程。
+        // 这里不再直接查 nl80211 / cmd wifi status，避免每一帧都等 I/O。
         // freq / 协商速率继续留在 typeCode=8。
         if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
             net_emit_wifi_fields(&out[i], devices[i].name, false);
@@ -3160,7 +3270,7 @@ int build_network_devices(TmOutDevice *out, int capacity,
  * 拼一帧网络扩展快照（typeCode=8）。
  *
  * 与 [build_network_devices] 的分工：
- * - 5 只采每帧都要用的实时字段，不再跑 iw；
+ * - 5 只采每帧都要用的实时字段，不再现场查无线；
  * - 8 只采网络页 / 网络详细信息页打开时才需要的慢字段。
  *
  * 字段与 5 的 D 行 id 保持一致（network0 / network1 …），客户端按 node 对齐；
@@ -3196,13 +3306,13 @@ int build_network_detail_devices(TmOutDevice *out, int capacity,
 
         if (strcmp(role, TM_NET_ROLE_WIFI) == 0) {
 
-            // type8 与 type5 共用同一份后台缓存：打开网络页时也不再现场跑 iw。
+            // type8 与 type5 共用同一份后台缓存：打开网络页时也不再现场查询。
             // freq_mhz / link_speed_mbps 只有详情快照才发。
             net_emit_wifi_fields(&out[i], devices[i].name, true);
 
         } else {
 
-            // 有线 / 手机网络 / 蓝牙 PAN / VPN 的协商速率来自 sysfs，不需要 iw。
+            // 有线 / 手机网络 / 蓝牙 PAN / VPN 的协商速率来自 sysfs，不需要 nl80211。
             double link_speed = -1.0;
             const char *link_speed_status = NULL;
 

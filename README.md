@@ -43,6 +43,8 @@ Windows is a product and trademark of Microsoft Corporation. Windows Task Manage
 
 `UIService` 是常驻前台服务。界面只是它的视图；服务不随 Activity 销毁，被系统回收后会重建，浮窗也由它维护。
 
+开机自启动由 `BootReceiver` 接收 `BOOT_COMPLETED`，直接以 `startForegroundService` 拉起 `UIService`，不启动 `MainActivity`。该功能默认关闭，可在设置页「后台统计」下方打开「开机自启动」；关闭时开机广播不会拉起服务，接收器记录日志后立即结束自身进程，避免进程被系统缓存占用。服务启动后从存档恢复上次身份、自动请求上次的 Shizuku / Root 权限，再拉起 `AndroidService` / `LinuxService` 开始采集。后台启动期间不会自动补建无障碍置顶窗口；用户真正打开界面后才恢复置顶行为。
+
 ### 原理
 
 #### 为什么后端不是 JNI 库
@@ -81,9 +83,11 @@ F <key=value>              设备字段
 | 7 | `PROCESS_OVERVIEW` | 进程页轻量快照，只采名称/状态/CPU/内存/读写字节 |
 | 8 | `DEVICE_NETWORK_DETAIL` | 网络页补充频段与无线协商速率；与基础快照共用同一份后台缓存 |
 
-协议版本为 3，后端实现版本为 8。字段缺失时 C 侧返回状态标记（`UNSUPPORTED`、`ACCESS_DENIED`、`NOT_AVAILABLE`、`READ_FAILED`、`NO_BASELINE`、`TRUNCATED`），Kotlin 侧再决定显示 `-` 还是“不支持”，不会把读取失败伪装成 0。
+协议版本为 3，后端实现版本为 9。字段缺失时 C 侧返回状态标记（`UNSUPPORTED`、`ACCESS_DENIED`、`NOT_AVAILABLE`、`READ_FAILED`、`NO_BASELINE`、`TRUNCATED`），Kotlin 侧再决定显示 `-` 还是“不支持”，不会把读取失败伪装成 0。
 
-无线慢字段（SSID、802.11 代际、信号、频段、协商速率）由 `NetworkDevice.c` 内部的后台线程每秒轮询并缓存，`iw` / `cmd wifi status` 不进入设备快照请求路径；基础快照与网络详情快照都只读这份缓存。缓存未就绪或超过 5 秒未更新时，字段返回 `NO_BASELINE`，不会现场执行外部命令。磁盘读写速率由 `Disk.c` 的后台线程每 250 ms 采样，快照同样只查缓存。
+无线慢字段（SSID、802.11 代际、信号、频段、协商速率）由 `NetworkDevice.c` 内部的后台线程轮询并缓存；基础快照与网络详情快照都只读这份缓存，外部命令不进入设备快照请求路径。缓存未就绪或超过 5 秒未更新时，字段返回 `NO_BASELINE`。磁盘读写速率由 `DiskDevice.c` 的后台线程每 250 ms 采样，快照同样只查缓存。
+
+无线查询现在走 `Backend/iw.c` 的内置 nl80211 实现，不再 `popen("iw ...")`：`NL80211_CMD_GET_INTERFACE` 取 SSID / 频点 / 接口类型，`NL80211_CMD_GET_STATION` 的 dump 取信号 dBm 与 tx/rx 协商速率；`NL80211_RATE_INFO` 的 `EHT / HE / VHT / HT` 属性直接映射到 802.11be / ax / ac / n，不再解析 iw 的英文文本。实现对照 AOSP `external/iw`（`https://android.googlesource.com/platform/external/iw/`）的 `link.c`、`station.c`、`interface.c` 和 `parse_bitrate()`，只移植只读查询；`scan`、`connect`、`disconnect`、mesh 和厂商私有命令没有搬。普通应用身份下内核仍可能对 `GET_STATION` 返回 `EPERM`，这时保留 `cmd wifi status` 与 `/proc/net/wireless` 两级兜底。信号强度由独立缓存每 250 ms 刷新一次，慢字段仍是 1 秒。
 
 #### 设备字段
 
@@ -200,6 +204,7 @@ PC adb shell
 |---|---|---|
 | `MainActivity` | true | 唯一 launcher 入口；只处理导航类 extras（起始页、强制普通窗口、打开设置），不执行提权命令 |
 | `UIService` | false | 仅本应用可启动/绑定 |
+| `BootReceiver` | true | 只监听系统 `BOOT_COMPLETED`（受系统保护）；仅在「开机自启动」开启时后台拉起 `UIService`，不启动界面 |
 | `AndroidService` | false | 仅本应用可绑定 |
 | `LinuxService` | false | 仅本应用可绑定 |
 | `A11yTopWindowService` | true | 受 `BIND_ACCESSIBILITY_SERVICE` 保护，只有系统能绑定；`canRetrieveWindowContent=false` |
@@ -233,6 +238,7 @@ PC adb shell
 | `SYSTEM_ALERT_WINDOW` | 普通悬浮窗置顶 |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | `UIService` 常驻前台（targetSdk 34+ 要求声明类型） |
 | `POST_NOTIFICATIONS` | 前台服务通知；Android 13+ 拒绝通知不影响服务本身 |
+| `RECEIVE_BOOT_COMPLETED` | 开机后后台拉起 `UIService`，不启动界面 |
 | `QUERY_ALL_PACKAGES` | 应用历史页列出全部已安装应用（含系统应用） |
 | `PACKAGE_USAGE_STATS` | 应用历史页按 UID 统计网络流量，需通过 `appops` 授予 |
 | `MANAGE_EXTERNAL_STORAGE` | 普通进程内存转储写入共享存储 `dump/`；只在普通权限后端写入被拒时引导授权。内核转储不走共享存储，不需要这个权限 |
@@ -333,7 +339,7 @@ app/src/main/
 │       ├── DeviceExtendedSnapshot.c/.h   # CPU 逐集群/逐核扩展
 │       ├── NetworkDetailSnapshot.c/.h    # 网络扩展快照
 │       ├── CPUDevice.c / CPUExtended.c / MemoryDevice.c
-│       ├── Disk.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
+│       ├── DiskDevice.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
 │       ├── SelinuxControl.c/.h
 │       └── Header.h
 ├── java/com/android/taskmanager/
@@ -400,6 +406,8 @@ Always-on-top has two paths with the same UI:
 
 `UIService` is a foreground data hub. The UI is a view of it; the service survives the activity, is recreated if killed, and owns the overlay.
 
+On boot, `BootReceiver` receives `BOOT_COMPLETED` and starts `UIService` with `startForegroundService`; it never starts `MainActivity`. This is off by default and can be enabled under “Boot autostart” below “Background statistics” in Settings; when off, the boot broadcast does not start the service and the receiver kills its own process after logging, so the process cannot linger in the background. Once started, the service restores the last identity, requests Shizuku / Root again, then starts `AndroidService` / `LinuxService` and begins sampling. It does not recreate the accessibility overlay while running headless; overlay behavior resumes after the user opens the UI.
+
 ### How it works
 
 #### Why the backend is not a JNI library
@@ -438,9 +446,11 @@ Request types:
 | 7 | `PROCESS_OVERVIEW` | Lightweight process page snapshot |
 | 8 | `DEVICE_NETWORK_DETAIL` | Frequency band and negotiated rate for the network page; shares the same background cache as the base snapshot |
 
-Protocol version is 3; backend implementation version is 8. Missing fields carry a status (`UNSUPPORTED`, `ACCESS_DENIED`, `NOT_AVAILABLE`, `READ_FAILED`, `NO_BASELINE`, `TRUNCATED`); Kotlin decides whether to show `-` or "not supported" and never turns a read failure into 0.
+Protocol version is 3; backend implementation version is 9. Missing fields carry a status (`UNSUPPORTED`, `ACCESS_DENIED`, `NOT_AVAILABLE`, `READ_FAILED`, `NO_BASELINE`, `TRUNCATED`); Kotlin decides whether to show `-` or "not supported" and never turns a read failure into 0.
 
-Wireless slow fields (SSID, 802.11 generation, signal, frequency band, negotiated rate) are polled once per second by a background thread inside `NetworkDevice.c`; `iw` / `cmd wifi status` never run on the device-snapshot request path. Both the base snapshot and the network-detail snapshot read the same cache. If the cache is not ready or has not been updated for five seconds, the field returns `NO_BASELINE` instead of running an external command inline. Disk read/write rates are sampled every 250 ms by a background thread in `Disk.c`, and snapshots only query the cache.
+Wireless slow fields (SSID, 802.11 generation, signal, frequency band, negotiated rate) are polled by a background thread inside `NetworkDevice.c`; both the base snapshot and the network-detail snapshot read the same cache, and external commands never run on the device-snapshot request path. If the cache is not ready or has not been updated for five seconds, the field returns `NO_BASELINE`. Disk read/write rates are sampled every 250 ms by a background thread in `DiskDevice.c`, and snapshots only query the cache.
+
+Wireless queries now use the in-process nl80211 implementation in `Backend/iw.c` instead of `popen("iw ...")`: `NL80211_CMD_GET_INTERFACE` supplies SSID / frequency / interface type, while a `NL80211_CMD_GET_STATION` dump supplies signal dBm and tx/rx negotiated rates. The `EHT / HE / VHT / HT` attributes under `NL80211_RATE_INFO` map directly to 802.11be / ax / ac / n, so no English iw output is parsed. The implementation follows the read-only paths in AOSP `external/iw` (`https://android.googlesource.com/platform/external/iw/`: `link.c`, `station.c`, `interface.c`, `parse_bitrate()`); `scan`, `connect`, `disconnect`, mesh and vendor-private commands are not ported. Under a normal app identity the kernel may still return `EPERM` for `GET_STATION`; in that case `cmd wifi status` and `/proc/net/wireless` remain as two fallbacks. Signal strength has its own 250 ms cache; slow fields still refresh once per second.
 
 #### Device model
 
@@ -553,6 +563,7 @@ Residual risks:
 |---|---|---|
 | `MainActivity` | true | Only launcher entry; handles navigation extras (start page, force-normal window, open settings), never executes privileged commands |
 | `UIService` | false | Only this app can start/bind |
+| `BootReceiver` | true | Only receives the system `BOOT_COMPLETED` broadcast; starts `UIService` headlessly only when “Boot autostart” is enabled |
 | `AndroidService` | false | Only this app can bind |
 | `LinuxService` | false | Only this app can bind |
 | `A11yTopWindowService` | true | Protected by `BIND_ACCESSIBILITY_SERVICE`; only the system can bind; `canRetrieveWindowContent=false` |
@@ -586,6 +597,7 @@ Recommendations: install only your own build or a trusted source; revoke Root/Sh
 | `SYSTEM_ALERT_WINDOW` | Normal overlay window |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | `UIService` foreground hub (type required on targetSdk 34+) |
 | `POST_NOTIFICATIONS` | Foreground-service notification; denial does not stop the service |
+| `RECEIVE_BOOT_COMPLETED` | Starts `UIService` headlessly after boot |
 | `QUERY_ALL_PACKAGES` | App History lists every installed package, including system apps |
 | `PACKAGE_USAGE_STATS` | Per-UID network traffic in App History, granted through `appops` |
 | `MANAGE_EXTERNAL_STORAGE` | Normal process dumps to shared-storage `dump/`; requested only when the normal-privilege backend gets `EACCES`. Kernel dumps do not use shared storage and do not need it |
@@ -686,7 +698,7 @@ app/src/main/
 │       ├── DeviceExtendedSnapshot.c/.h   # CPU per-cluster/per-core
 │       ├── NetworkDetailSnapshot.c/.h    # network extended snapshot
 │       ├── CPUDevice.c / CPUExtended.c / MemoryDevice.c
-│       ├── Disk.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
+│       ├── DiskDevice.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
 │       ├── SelinuxControl.c/.h
 │       └── Header.h
 ├── java/com/android/taskmanager/

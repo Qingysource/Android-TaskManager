@@ -19,8 +19,9 @@ file(MAKE_DIRECTORY "${BACKEND_OUTPUT_DIR}")
 #   ProcessControl.c   进程操作（等待链 / 转储 / KILL 等）
 #   DeviceSnapshot.c   设备快照装配（注册表 + 各类设备组装）
 #   DeviceExtendedSnapshot.c  设备扩展快照装配（typeCode=6，按集群 / 逐核）
-#   CPUDevice.c / MemoryDevice.c / Disk.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
+#   CPUDevice.c / MemoryDevice.c / DiskDevice.c / GPUDevice.c / NetworkDevice.c / SystemDevice.c
 #                      各具体设备模块
+#   iw.c           内置 nl80211 查询（替代外部 iw 命令）
 #   CPUExtended.c   CPU 扩展采集（集群分组与逐核频率 / 利用率）
 #
 # 文件名一律英文，中文只出现在注释里：这些路径要经过 CMake、AGP 与 Gradle
@@ -38,9 +39,10 @@ add_executable(
     Backend/CPUDevice.c
     Backend/CPUExtended.c
     Backend/MemoryDevice.c
-    Backend/Disk.c
+    Backend/DiskDevice.c
     Backend/GPUDevice.c
     Backend/NetworkDevice.c
+    Backend/iw.c
     Backend/SystemDevice.c
     Backend/SelinuxControl.c
 )

@@ -19,6 +19,13 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!--
+        开机自启动：只接收系统 BOOT_COMPLETED，随后由 BootReceiver 在后台拉起
+        UIService，不启动 MainActivity。UIService 会恢复上次身份并自动请求上次的
+        Shizuku / Root 权限，然后拉起上游数据服务开始采集。
+    -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!--
         内存转储默认由 root / shell 后端进程直接写到 /storage/emulated/<用户 id>/dump/，
         这条权限平时用不上；只有普通权限后端写不进去（EACCES）时，页面才跳一次
         「所有文件访问」授权页并重试，所以这里必须声明它（不声明则系统页里没有本应用开关）。
@@ -178,6 +185,24 @@
                 android:value="task_manager_data_hub" />
 
         </service>
+
+        <!--
+            开机自启动：只接收系统开机广播，在后台拉起 UIService。
+            不在这里启动 MainActivity；服务自己恢复上次身份、请求上次权限并开始采集。
+            exported=true 是系统广播接收器的常规写法；BOOT_COMPLETED 受系统保护，
+            普通应用无法伪造。
+        -->
+        <receiver
+            android:name="com.android.taskmanager.service.BootReceiver"
+            android:directBootAware="false"
+            android:enabled="true"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+
+        </receiver>
 
         <!-- Android 侧数据服务：包归属、使用统计、系统用户等服务入口 -->
         <service

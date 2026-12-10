@@ -217,6 +217,14 @@ data class SettingsValues(
      */
     val backgroundStats: Boolean,
 
+    /**
+     * 开机自启动：开机后是否允许系统在后台拉起 [UIService] 继续统计。
+     *
+     * 默认关闭，避免在用户没同意时长期占用后台；关闭后只有用户手动打开
+     * 主界面才会启动服务。部分 OEM 系统还需要在系统设置里单独允许自启动。
+     */
+    val autoStart: Boolean,
+
     // —— 高级：实时内核内存转储 ——
     val abortOnInsufficientMemory: Boolean,
     val captureUserPages: Boolean,
@@ -268,6 +276,9 @@ val SettingsDefaults = SettingsValues(
     // 默认继续在后台采样：图表要连续，关掉是用户主动省电的选择
     backgroundStats = true,
 
+    // 自启动默认关闭：开机后不主动占用后台，用户打开主界面才启动服务
+    autoStart = false,
+
     abortOnInsufficientMemory = true,
     captureUserPages = false,
 
@@ -307,6 +318,9 @@ enum class SettingKey(val storageKey: String) {
 
     /** 后台统计：不在前台时是否继续采样性能数据（默认 true）。 */
     BACKGROUND_STATS("background_stats"),
+
+    /** 开机自启动：开机后是否允许后台拉起服务（默认 false）。 */
+    AUTO_START("auto_start"),
 
     ABORT_ON_INSUFFICIENT_MEMORY("abort_on_insufficient_memory"),
     CAPTURE_USER_PAGES("capture_user_pages"),
@@ -394,6 +408,7 @@ object SettingsApi : ISettingsApi {
             SettingKey.SHOW_ALL_PROCESS_HISTORY -> d.showAllProcessHistory
             SettingKey.CONFIRM_EFFICIENCY_MODE -> d.confirmEfficiencyMode
             SettingKey.BACKGROUND_STATS -> d.backgroundStats
+            SettingKey.AUTO_START -> d.autoStart
 
             SettingKey.ABORT_ON_INSUFFICIENT_MEMORY -> d.abortOnInsufficientMemory
             SettingKey.CAPTURE_USER_PAGES -> d.captureUserPages
@@ -424,6 +439,7 @@ object SettingsApi : ISettingsApi {
         SettingKey.SHOW_ALL_PROCESS_HISTORY.storageKey to values.showAllProcessHistory,
         SettingKey.CONFIRM_EFFICIENCY_MODE.storageKey to values.confirmEfficiencyMode,
         SettingKey.BACKGROUND_STATS.storageKey to values.backgroundStats,
+        SettingKey.AUTO_START.storageKey to values.autoStart,
 
         SettingKey.ABORT_ON_INSUFFICIENT_MEMORY.storageKey to values.abortOnInsufficientMemory,
         SettingKey.CAPTURE_USER_PAGES.storageKey to values.captureUserPages,
@@ -469,6 +485,7 @@ object SettingsApi : ISettingsApi {
                 d.confirmEfficiencyMode
             ),
             backgroundStats = readBoolean(SettingKey.BACKGROUND_STATS, d.backgroundStats),
+            autoStart = readBoolean(SettingKey.AUTO_START, d.autoStart),
 
             abortOnInsufficientMemory = readBoolean(
                 SettingKey.ABORT_ON_INSUFFICIENT_MEMORY,
@@ -534,7 +551,7 @@ fun SettingsScreen(
     // 横竖屏重建时，把上一个方向记下的旧值恢复回来，于是出现
     // "磁盘里是开着的、屏幕上却是关着的，重启应用又正常"这种自相矛盾。
     //
-    // 所以下面这 13 个值都不再"记住"，而是用 remember(layoutEpoch, initialValues)
+    // 所以下面这 14 个值都不再"记住"，而是用 remember(layoutEpoch, initialValues)
     // 以"存储快照 + 当前布局"为键重新取一次：方向一变（换分支、换组合槽位）
     // 或者外部把设置改动了，都会重新以存储为准，界面不会再留着旧值。
     //
@@ -616,6 +633,10 @@ fun SettingsScreen(
 
     var backgroundStats by remember(layoutEpoch, initialValues) {
         mutableStateOf(initialValues.backgroundStats)
+    }
+
+    var autoStart by remember(layoutEpoch, initialValues) {
+        mutableStateOf(initialValues.autoStart)
     }
 
     // =====================================================
@@ -1112,6 +1133,7 @@ fun SettingsScreen(
         showAllProcessHistory = showAllProcessHistory,
         confirmEfficiencyMode = confirmEfficiencyMode,
         backgroundStats = backgroundStats,
+        autoStart = autoStart,
 
         abortOnInsufficientMemory = abortOnInsufficientMemory,
         captureUserPages = captureUserPages,
@@ -1541,6 +1563,21 @@ fun SettingsScreen(
         onSettingChanged(SettingKey.BACKGROUND_STATS, value)
     }
 
+    /**
+     * 改"开机自启动"。
+     *
+     * 只影响下次开机是否后台拉起 UIService，不会立刻停掉当前正在运行的服务；
+     * 关闭后用户下次手动打开主界面仍然正常运行。
+     */
+    fun updateAutoStart(value: Boolean) {
+        if (autoStart == value) return
+
+        autoStart = value
+
+        // 落盘 + 更新服务内快照；BootReceiver 下次开机读这份设置
+        onSettingChanged(SettingKey.AUTO_START, value)
+    }
+
     fun updateAbortOnInsufficientMemory(value: Boolean) {
         if (abortOnInsufficientMemory == value) return
 
@@ -1586,6 +1623,7 @@ fun SettingsScreen(
         updateShowAllProcessHistory(SettingsDefaults.showAllProcessHistory)
         updateConfirmEfficiencyMode(SettingsDefaults.confirmEfficiencyMode)
         updateBackgroundStats(SettingsDefaults.backgroundStats)
+        updateAutoStart(SettingsDefaults.autoStart)
 
         updateAbortOnInsufficientMemory(SettingsDefaults.abortOnInsufficientMemory)
         updateCaptureUserPages(SettingsDefaults.captureUserPages)
@@ -1769,6 +1807,14 @@ fun SettingsScreen(
                     description = AppStrings.s(R.string.setting_background_stats_desc),
                     checked = backgroundStats,
                     onCheckedChange = ::updateBackgroundStats
+                )
+
+                // 后台统计下面：开机自启动（默认关闭）
+                SettingsCheckbox(
+                    title = AppStrings.s(R.string.setting_auto_start),
+                    description = AppStrings.s(R.string.setting_auto_start_desc),
+                    checked = autoStart,
+                    onCheckedChange = ::updateAutoStart
                 )
             }
         }

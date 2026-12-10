@@ -128,10 +128,10 @@
     <string name="perf_send_receive">Send: %1$s  Receive: %2$s</string>
     <string name="perf_seconds_short">%1$s s</string>
     <string name="perf_minutes_short">%1$s min</string>
-    <string name="perf_window_paused">Utilization percentage (paused)</string>
-    <string name="perf_window_30">Utilization percentage (last 30 seconds)</string>
-    <string name="perf_window_60">Utilization percentage (last 60 seconds)</string>
-    <string name="perf_window_240">Utilization percentage (last 4 minutes)</string>
+    <string name="perf_window_paused">Utilization % (paused)</string>
+    <string name="perf_window_30">Utilization % over the last 30 seconds</string>
+    <string name="perf_window_60">Utilization % over the last 60 seconds</string>
+    <string name="perf_window_240">Utilization % over the last 4 minutes</string>
 
     <!-- ========== 通用 ========== -->
     <string name="common_back">Back</string>
@@ -595,6 +595,8 @@
     <string name="setting_ask_efficiency_desc">Show a confirmation dialog before applying efficiency mode</string>
     <string name="setting_background_stats">Background statistics</string>
     <string name="setting_background_stats_desc">Keep sampling performance data while the app is not in the foreground, so charts have no gaps. Turn off to sample only while the UI is visible, which saves CPU and battery.</string>
+    <string name="setting_auto_start">Boot autostart</string>
+    <string name="setting_auto_start_desc">Allow the system to start the service in the background after boot and keep sampling. When off, the app runs only after you open it. Some OEM systems also require allowing autostart in system settings.</string>
     <string name="setting_advanced">Advanced</string>
     <string name="setting_kernel_dump">Live kernel memory dump options</string>
     <string name="setting_kernel_dump_desc">Abort if memory is insufficient, capture user pages</string>

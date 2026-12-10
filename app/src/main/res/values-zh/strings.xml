@@ -123,10 +123,10 @@
     <string name="perf_send_receive">发送: %1$s  接收: %2$s</string>
     <string name="perf_seconds_short">%1$s 秒</string>
     <string name="perf_minutes_short">%1$s 分钟</string>
-    <string name="perf_window_paused">利用率百分比（已暂停）</string>
-    <string name="perf_window_30">利用率百分比（最近 30 秒）</string>
-    <string name="perf_window_60">利用率百分比（最近 60 秒）</string>
-    <string name="perf_window_240">利用率百分比（最近 4 分钟）</string>
+    <string name="perf_window_paused">利用率 % (已暂停)</string>
+    <string name="perf_window_30">30 秒内的利用率 %</string>
+    <string name="perf_window_60">60 秒内的利用率 %</string>
+    <string name="perf_window_240">4 分钟内的利用率 %</string>
 
     <!-- ========== 通用 ========== -->
     <string name="common_back">返回</string>
@@ -596,6 +596,8 @@
     <string name="setting_ask_efficiency_desc">应用效率模式前显示确认对话框</string>
     <string name="setting_background_stats">后台统计</string>
     <string name="setting_background_stats_desc">应用不在前台时继续采样性能数据，图表不会断档；关闭后只在界面可见时采样，可减少 CPU 占用与耗电。</string>
+    <string name="setting_auto_start">开机自启动</string>
+    <string name="setting_auto_start_desc">开机后允许系统在后台拉起服务并继续统计；关闭后只有手动打开主界面才运行。部分系统还需要在系统设置中单独允许自启动。</string>
     <string name="setting_advanced">高级</string>
     <string name="setting_kernel_dump">实时内核内存转储选项</string>
     <string name="setting_kernel_dump_desc">如果内存不足, 则中止，捕获用户页面</string>

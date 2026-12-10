@@ -677,6 +677,8 @@ object SettingsStore {
 
             SettingKey.BACKGROUND_STATS -> values.copy(backgroundStats = asBoolean(values.backgroundStats))
 
+            SettingKey.AUTO_START -> values.copy(autoStart = asBoolean(values.autoStart))
+
             SettingKey.ABORT_ON_INSUFFICIENT_MEMORY -> values.copy(abortOnInsufficientMemory = asBoolean(values.abortOnInsufficientMemory))
 
             SettingKey.CAPTURE_USER_PAGES -> values.copy(captureUserPages = asBoolean(values.captureUserPages))

@@ -619,6 +619,11 @@ class MainActivity : ComponentActivity() {
             serviceIntent.action = UIService.ACTION_SHOW_OVERLAY
 
             serviceIntent.putExtra(UIService.EXTRA_OVERLAY_PAGE, startPageName)
+        } else {
+            // 明确告诉服务"这次是用户打开界面"，解除开机后台启动留下的
+            // "不自动建窗"状态；否则从开机后台运行后再进主界面，无障碍
+            // 置顶窗口可能被服务误判为不需要补建。
+            serviceIntent.action = UIService.ACTION_FOREGROUND_START
         }
 
         ContextCompat.startForegroundService(this, serviceIntent)
