@@ -43,7 +43,7 @@ Windows is a product and trademark of Microsoft Corporation. Windows Task Manage
 
 `UIService` 是常驻前台服务。界面只是它的视图；服务不随 Activity 销毁，被系统回收后会重建，浮窗也由它维护。
 
-开机自启动由 `BootReceiver` 接收 `BOOT_COMPLETED`，直接以 `startForegroundService` 拉起 `UIService`，不启动 `MainActivity`。该功能默认关闭，可在设置页「后台统计」下方打开「开机自启动」；关闭时开机广播不会拉起服务，接收器记录日志后立即结束自身进程，避免进程被系统缓存占用。服务启动后从存档恢复上次身份、自动请求上次的 Shizuku / Root 权限，再拉起 `AndroidService` / `LinuxService` 开始采集。后台启动期间不会自动补建无障碍置顶窗口；用户真正打开界面后才恢复置顶行为。
+开机自启动由 `BootReceiver` 接收 `BOOT_COMPLETED`，直接以 `startForegroundService` 拉起 `UIService`，不启动 `MainActivity`。该功能默认关闭，可在设置页「后台统计」下方打开「开机自启动」；关闭时开机广播不会拉起服务，接收器记录日志并正常返回，随后延迟检查：若用户已打开主界面或服务已启动则跳过，否则结束这个空闲进程，避免进程被系统缓存占用。不能在 `onReceive` 里立即杀进程：广播未标记为 delivered 时杀进程会让系统反复重投递，用户在之后点图标启动时，待投递的开机广播会把刚启动的进程再次杀掉，表现为灰屏循环。服务启动后从存档恢复上次身份、自动请求上次的 Shizuku / Root 权限，再拉起 `AndroidService` / `LinuxService` 开始采集。后台启动期间不会自动补建无障碍置顶窗口；用户真正打开界面后才恢复置顶行为。
 
 ### 原理
 
@@ -406,7 +406,7 @@ Always-on-top has two paths with the same UI:
 
 `UIService` is a foreground data hub. The UI is a view of it; the service survives the activity, is recreated if killed, and owns the overlay.
 
-On boot, `BootReceiver` receives `BOOT_COMPLETED` and starts `UIService` with `startForegroundService`; it never starts `MainActivity`. This is off by default and can be enabled under “Boot autostart” below “Background statistics” in Settings; when off, the boot broadcast does not start the service and the receiver kills its own process after logging, so the process cannot linger in the background. Once started, the service restores the last identity, requests Shizuku / Root again, then starts `AndroidService` / `LinuxService` and begins sampling. It does not recreate the accessibility overlay while running headless; overlay behavior resumes after the user opens the UI.
+On boot, `BootReceiver` receives `BOOT_COMPLETED` and starts `UIService` with `startForegroundService`; it never starts `MainActivity`. This is off by default and can be enabled under “Boot autostart” below “Background statistics” in Settings; when off, the boot broadcast does not start the service; the receiver logs and returns normally, then checks again after a short delay: if the user has opened the UI or the service is already running it leaves the process alone, otherwise it ends the idle process so it cannot linger in the background. Do not kill the process inside `onReceive`: the broadcast has not been marked delivered yet, so the system retries it; a later icon launch can then have the pending boot broadcast kill the freshly started process, producing a gray-screen loop. Once started, the service restores the last identity, requests Shizuku / Root again, then starts `AndroidService` / `LinuxService` and begins sampling. It does not recreate the accessibility overlay while running headless; overlay behavior resumes after the user opens the UI.
 
 ### How it works
 

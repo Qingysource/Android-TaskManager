@@ -3,8 +3,12 @@ package com.android.taskmanager.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+
+import com.android.taskmanager.MainActivity
 
 /**
  * 开机自启动入口。
@@ -25,12 +29,26 @@ class BootReceiver : BroadcastReceiver() {
         val enabled = SettingsStore.load(context).values.autoStart
 
         if (!enabled) {
-            Log.i(TAG, "BOOT_COMPLETED：开机自启动已关闭，直接结束进程（不启动服务）")
+            Log.i(TAG, "BOOT_COMPLETED：开机自启动已关闭，不启动服务；稍后结束空闲进程")
 
-            // 接收器返回后系统仍可能把这个进程短暂缓存；这里显式杀掉自己，
-            // 比只 return 更彻底，也符合"关闭时完全不占后台"的约定。
-            // 开机广播时本进程只承载这个 receiver，没有界面或服务可被误杀。
-            android.os.Process.killProcess(android.os.Process.myPid())
+            // 不能在 onReceive 里立刻 killProcess：
+            // 广播还没标记为 delivered，进程一死，系统会认为投递失败并反复重投，
+            // 下一次用户点图标启动 MainActivity 时，这个待投递的 BOOT_COMPLETED
+            // 又会进来把刚启动的进程杀掉——表现就是灰屏、反复重启。
+            //
+            // 先让 onReceive 正常返回（广播完成），再延迟检查：
+            // - 用户已经打开主界面，或者 UIService 已经起来 -> 不杀；
+            // - 仍然是纯开机拉起的空闲进程 -> 杀掉，避免系统缓存占用。
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (MainActivity.isResumed || UIService.instanceOrNull() != null) {
+                    Log.i(TAG, "开机自启动关闭：检测到界面/服务已启动，跳过结束进程")
+                    return@postDelayed
+                }
+
+                Log.i(TAG, "开机自启动关闭：结束空闲进程")
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 3000L)
+
             return
         }
 
