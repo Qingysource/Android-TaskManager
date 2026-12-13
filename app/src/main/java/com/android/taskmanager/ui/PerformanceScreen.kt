@@ -2000,7 +2000,8 @@ private fun MiniSparkline(
 
     val secondaryColor = MaterialTheme.colorScheme.error
 
-    val markerColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+    // 小图中线与大图同组：错误色（红/粉），半透明
+    val markerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
 
     // 与大图同一刀切法：多出来的老点丢掉，保证两张图覆盖同一段时间
     val visible = remember(history) {
@@ -2041,7 +2042,7 @@ private fun MiniSparkline(
 
         /**
          * 画一条曲线。点数不足两个时只贴右边点一个点，不拉一条假线。
-         * 网卡发送在小图上用实线，避免 40dp 宽度里虚线糊成一片。
+         * 网卡发送在小图上用短虚线，与接收的实线区分开；`dashed` 只作用于发送曲线。
          */
         fun drawSeries(
             points: List<CpuUsagePoint>,
@@ -2049,7 +2050,8 @@ private fun MiniSparkline(
             strokeWidth: Float,
             dotRadius: Float,
             fill: Boolean,
-            drawStroke: Boolean = true
+            drawStroke: Boolean = true,
+            dashed: Boolean = false
         ) {
             if (points.size >= 2) {
 
@@ -2097,7 +2099,16 @@ private fun MiniSparkline(
 
                             cap = StrokeCap.Round,
 
-                            join = androidx.compose.ui.graphics.StrokeJoin.Round
+                            join = androidx.compose.ui.graphics.StrokeJoin.Round,
+
+                            // 发送曲线用短虚线，与接收的实线区分开
+                            pathEffect = if (dashed) {
+                                androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                                    floatArrayOf(3.dp.toPx(), 2.dp.toPx())
+                                )
+                            } else {
+                                null
+                            }
                         )
                     )
                 }
@@ -2144,7 +2155,9 @@ private fun MiniSparkline(
 
                 fill = fillHistory,
 
-                drawStroke = false
+                drawStroke = false,
+
+                dashed = true
             )
         }
 
@@ -2191,7 +2204,9 @@ private fun MiniSparkline(
 
                 dotRadius = 1.dp.toPx(),
 
-                fill = false
+                fill = false,
+
+                dashed = true
             )
         }
 
@@ -2222,7 +2237,7 @@ private fun MiniSparkline(
 
                 end = Offset(size.width, markerY),
 
-                strokeWidth = 1.dp.toPx(),
+                strokeWidth = 1.5.dp.toPx(),
 
                 cap = StrokeCap.Butt
             )
@@ -3578,7 +3593,8 @@ private fun DiskRateChart(
                     HorizontalDivider(
                         modifier = Modifier.weight(1f),
 
-                        thickness = 1.dp,
+                        // 中线与读取速度曲线同粗（1.5dp），避免刻度线显得过细
+                        thickness = 1.5.dp,
 
                         color = markerColor.copy(alpha = 0.45f)
                     )
@@ -3840,7 +3856,8 @@ private fun NetworkThroughputChart(
 
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val topLineColor = MaterialTheme.colorScheme.outline
-    val markerColor = MaterialTheme.colorScheme.onSurfaceVariant
+    // 网络中线沿用早期口径：错误色（红/粉），与发送曲线同组；磁盘中线才用灰色
+    val markerColor = MaterialTheme.colorScheme.error
     val background = MaterialTheme.colorScheme.surfaceVariant
     val receiveColor = MaterialTheme.colorScheme.primary
     val sendColor = MaterialTheme.colorScheme.error
@@ -4020,9 +4037,10 @@ private fun NetworkThroughputChart(
                     HorizontalDivider(
                         modifier = Modifier.weight(1f),
 
-                        thickness = 1.dp,
+                        // 中线与接收速度曲线同粗（1.5dp）
+                        thickness = 1.5.dp,
 
-                        color = markerColor.copy(alpha = 0.45f)
+                        color = markerColor.copy(alpha = 0.55f)
                     )
 
                     Text(
@@ -4032,7 +4050,7 @@ private fun NetworkThroughputChart(
 
                         fontSize = 9.sp,
 
-                        color = markerColor,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
 
                         maxLines = 1,
 
