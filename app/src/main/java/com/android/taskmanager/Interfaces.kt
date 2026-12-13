@@ -153,6 +153,15 @@ interface IUIServiceApi {
     fun setActivePage(page: String)
 
     /**
+     * 当前选中的是不是性能页。
+     *
+     * 只看页名，不卡界面是否在前台：后台只要停在性能页，图表量程就照常升降档。
+     * 供性能管理器决定量程策略：选中时按历史峰值正常升降档；没选中时冻结量程、
+     * 清掉升档标志，点照常入队但不换刻度。
+     */
+    fun performancePageSelected(): Boolean
+
+    /**
      * 上报"主界面这个 Activity 是不是在前台"（MainActivity 的 onResume / onPause 调用）。
      *
      * 定时刷新驱动页面内容要同时满足两个条件：**在前台（或浮窗可见）** 且 **是被选中的那一页**。

@@ -124,8 +124,19 @@ class PerformanceManager internal constructor(appContext: Context) {
      *
      * 内容：发送 / 接收两条速率曲线（已按当前量程归一化成百分比）+ 当前量程。
      * 与磁盘同一套规矩：原始值存绝对字节/秒，换量程只重算比例，形状不变。
+     * 这一份是**大图**口径：只有"选中性能页 + 选中这块网卡"才参与量程升降档。
      */
     var networkCharts by mutableStateOf<Map<String, NetworkChartData>>(emptyMap())
+        private set
+
+    /**
+     * 网卡**小图**的独立图表缓存，键与 [networkCharts] 一致。
+     *
+     * 小图是大图缓存的映射，本身没有独立量程状态；两套判据不同（小图只要选中性能页
+     * 就升降档，大图还要选中当前网卡），所以另存一份。底层原始值一致，最终曲线形状
+     * 也一致，只是量程档位的调整时机不同步。
+     */
+    var networkMiniCharts by mutableStateOf<Map<String, NetworkChartData>>(emptyMap())
         private set
 
     /**
@@ -185,8 +196,11 @@ class PerformanceManager internal constructor(appContext: Context) {
      */
     private val diskBuffers = HashMap<String, DiskBuffers>()
 
-    /** 每块网卡的原始速率缓存。键与 [networkCharts] 一致。 */
+    /** 每块网卡的原始速率缓存（大图口径）。键与 [networkCharts] 一致。 */
     private val networkBuffers = HashMap<String, NetworkBuffers>()
+
+    /** 每块网卡的原始速率缓存（小图口径，与 [networkBuffers] 各存一份量程状态）。 */
+    private val networkMiniBuffers = HashMap<String, NetworkBuffers>()
 
     /** 每张显卡的原始曲线缓存。键与 [gpuCharts] 一致。 */
     private val gpuBuffers = HashMap<String, GpuBuffers>()
@@ -643,6 +657,16 @@ class PerformanceManager internal constructor(appContext: Context) {
         return networkCharts[key]
     }
 
+    /** 取某块网卡的**小图**缓存（页面只读，独立于大图那套量程口径）。 */
+    fun networkMiniChart(networks: List<NetworkSnapshot>, index: Int): NetworkChartData? {
+
+        val network = networks.getOrNull(index) ?: return null
+
+        val key = chartKeyOf(network.node, network.id, index)
+
+        return networkMiniCharts[key]
+    }
+
     /** 改图表口径：先改内存（这一帧就重画），再异步写盘。 */
     fun updateLogicalGraph(value: Boolean) {
 
@@ -966,15 +990,20 @@ class PerformanceManager internal constructor(appContext: Context) {
         // 记下来这一帧是什么时候采的：onScreenEntered 用它判断"刚采过没有"
         lastFrameAtMs = atMs
 
+        // 当前选中的是不是性能页。没选中期间磁盘 / 网络量程冻结，不升不降；
+        // 切回选中的第一帧按队列原始峰值重新判断（仍只动一级）。
+        // 只看页名，不卡界面是否在前台：后台停在性能页照样正常升降档。
+        val performanceSelected = service?.performancePageSelected() ?: false
+
         appendCpuPoint(snapshot, atMs)
 
         appendMemoryPoint(snapshot, atMs)
 
         // 磁盘：一台都没有就什么都不做（入口都不出现，自然也没有数据要攒）
-        appendDiskFrames(this.snapshot, atMs)
+        appendDiskFrames(this.snapshot, atMs, performanceSelected)
 
-        // 网卡：同一套规矩，两台曲线（发送 / 接收）
-        appendNetworkFrames(this.snapshot, atMs)
+        // 网卡：大图 / 小图两套量程判据，在 appendNetworkFrames 内部分开
+        appendNetworkFrames(this.snapshot, atMs, performanceSelected)
 
         // 显卡：3D 利用率 + 专用 / 共享显存占用三条曲线
         appendGpuFrames(this.snapshot, atMs)
@@ -1092,7 +1121,11 @@ class PerformanceManager internal constructor(appContext: Context) {
      * 2) 读写速率：存**绝对字节/秒**，量程变化只影响归一化，不动原始值；
      * 3) 量程：先判升档 / 降档，再按新量程把每个点重算成百分比。
      */
-    private fun appendDiskFrames(snapshot: PerformanceSnapshot, atMs: Long) {
+    private fun appendDiskFrames(
+        snapshot: PerformanceSnapshot,
+        atMs: Long,
+        performanceSelected: Boolean
+    ) {
 
         val disks = snapshot.disks
 
@@ -1120,9 +1153,19 @@ class PerformanceManager internal constructor(appContext: Context) {
                 buffers.wwid = hardwareId
             }
 
+            // 只有"选中性能页 + 选中的就是这块磁盘"才参与量程升降档；
+            // 其它磁盘（含同类型别的盘）按旧比例冻结画，不升也不降。
+            val active = performanceSelected &&
+                selectedKindName == KIND_DISK &&
+                index == selectedDiskIndex
+
+            val reassess = active && !buffers.wasActive
+
             appendDiskActivity(buffers, disk.activityPercent, atMs)
 
-            appendDiskRate(buffers, disk.readBytesPerSec, disk.writeBytesPerSec, atMs)
+            appendDiskRate(buffers, disk.readBytesPerSec, disk.writeBytesPerSec, atMs, active, reassess)
+
+            buffers.wasActive = active
 
             val preset = DISK_SCALE_PRESETS[buffers.scaleIndex]
 
@@ -1162,14 +1205,39 @@ class PerformanceManager internal constructor(appContext: Context) {
      *
      * 只在一帧里两个值都缺失时整帧丢弃 —— 那种情况是"这一轮没采到"，
      * 插 0 会在两条曲线上同时拉出一道假谷。
+     *
+     * @param active 这块磁盘是不是"选中性能页 + 当前选中的磁盘"。不活跃时量程冻结：
+     *   不升不降，清掉升档标志，点照常入队、按当前挡位归一化。
+     * @param reassess 本帧是不是"刚切到这块盘"的第一帧。这一帧不沿用旧标志，
+     *   先按队列里的原始峰值重建本次升档判断，再走标准的一帧一级升降档。
      */
-    private fun appendDiskRate(buffers: DiskBuffers, read: Double?, write: Double?, atMs: Long) {
+    private fun appendDiskRate(
+        buffers: DiskBuffers,
+        read: Double?,
+        write: Double?,
+        atMs: Long,
+        active: Boolean,
+        reassess: Boolean
+    ) {
 
         if (read == null && write == null) return
 
-        // 绘图周期开始：先处理上一帧留下的"装不下"标志，升一级刻度；
-        // 没有标志时再考虑降一级。新点不参与这次切换 —— 它等会儿才进来。
-        advanceDiskScale(buffers)
+        if (active) {
+
+            // 刚切到这块盘的第一帧：旧标志已经过期，按当前队列原始峰值重建升档判断；
+            // 之后交给 advance 走一帧一级（升一级或降一级，不跨档收敛）。
+            if (reassess) {
+                buffers.needsUpscale = diskVisiblePeak(buffers) > buffers.rangeBytesPerSec
+            }
+
+            // 绘图周期开始：先处理上一帧留下的"装不下"标志，升一级刻度；
+            // 没有标志时再考虑降一级。新点不参与这次切换 —— 它等会儿才进来。
+            advanceDiskScale(buffers)
+        } else {
+
+            // 不是当前选中的磁盘：量程冻结，不换刻度；旧标志不沿用、也不累计，清掉即可。
+            buffers.needsUpscale = false
+        }
 
         // 第一帧的速率是"开机以来累计差分的第一次结算"，它代表的是整段累计量、
         // 不是这一拍的瞬时速度，直接画上去左端就会顶到天花板，与其它图（都从 0 起）
@@ -1198,7 +1266,9 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         // 本帧刻度已经定好：超限的新点按当前上限截断在 100% 画，
         // 同时把"下一帧开头要升一级"的标志置上。切换和重算留给下一帧。
-        buffers.needsUpscale = diskVisiblePeak(buffers) > buffers.rangeBytesPerSec
+        // 不活跃期间不置标志：冻结期攒的峰值不能作为换刻度的依据。
+        buffers.needsUpscale = active &&
+            diskVisiblePeak(buffers) > buffers.rangeBytesPerSec
 
         val range = buffers.rangeBytesPerSec
 
@@ -1236,8 +1306,8 @@ class PerformanceManager internal constructor(appContext: Context) {
      * - 上一帧留下 [DiskBuffers.needsUpscale] 时，先升到下一组预设刻度；
      *   升完用新上限重算缓存内的点，若还有旧点超过 100%，标志继续保留，
      *   下一帧开头再升一级；
-     * - 没有升档标志时，才考虑降档；同样一次只降一级。只有当下一级的上限
-     *   能把最近一段曲线的峰值装在一半以下时才降，避免刚降下去又顶满。
+     * - 没有升档标志时，才考虑降一级。只要最近一段曲线的峰值能被下一档装下
+     *   （峰值 ≤ 下一档上限）就降，不必压到一半以下；一次只降一级。
      *
      * 新点本身超限时不会在这里升档：它先用当前上限截断在 100% 画出来，
      * 由 [appendDiskRate] 在末尾把 [DiskBuffers.needsUpscale] 置上。
@@ -1268,7 +1338,7 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         val nextLower = DISK_SCALE_PRESETS[buffers.scaleIndex - 1]
 
-        if (diskVisiblePeak(buffers) <= nextLower.maxBytesPerSec * 0.5) {
+        if (diskVisiblePeak(buffers) <= nextLower.maxBytesPerSec) {
 
             buffers.scaleIndex--
 
@@ -1302,70 +1372,6 @@ class PerformanceManager internal constructor(appContext: Context) {
             reads.maxOfOrNull { it.bytesPerSec } ?: 0.0,
             writes.maxOfOrNull { it.bytesPerSec } ?: 0.0
         )
-    }
-
-    /**
-     * 网卡收发速率的量程算法。
-     *
-     * 升档：最新值或"图上仍显示的历史最大值"超过当前量程的 50% 就抬到阶梯上的
-     *       下一档，抬到峰值不超过新量程一半为止，留足头部空间；
-     * 降档：最近 5 秒的速率都低于当前量程的 10% 才降，并且新量程必须仍能装下
-     *       图上缓存里的历史最大值（同样留一半头部），不能为了贴底把旧点顶出图。
-     *       历史最大值滚出绘制窗口后，才允许继续往下降。
-     * 量程只影响纵轴标尺：曲线里存的是绝对速率，换量程后按新标尺重算，
-     * 形状不变、高度等比变化。
-     */
-    private fun resolveRateRange(
-        current: Double,
-        first: ArrayDeque<RateSample>,
-        second: ArrayDeque<RateSample>,
-        atMs: Long
-    ): Double {
-
-        val latest = maxOf(
-            first.lastOrNull()?.bytesPerSec ?: 0.0,
-            second.lastOrNull()?.bytesPerSec ?: 0.0
-        )
-
-        // 图上真正还会画出来的那一段历史；旧点滚出窗口后不再参与约束。
-        val historyPeak = maxOf(
-            first.takeLast(RATE_VISIBLE_POINTS).maxOfOrNull { it.bytesPerSec } ?: 0.0,
-            second.takeLast(RATE_VISIBLE_POINTS).maxOfOrNull { it.bytesPerSec } ?: 0.0
-        )
-
-        // 升档：新值冲过中线，或者缓存里还有旧点装不下，都要抬量程。
-        if (latest > current * PROMOTE_FRACTION || historyPeak > current) {
-
-            val needed = maxOf(latest, historyPeak) / HEADROOM_FRACTION
-
-            // 阶梯一直生成到 1 TB/秒，正常设备顶不到头；真顶到了就停在最后一档，
-            // 不再按"当前 × 2 / 需求值"临时造量程 —— 那样上限会冒出 123.3 MB/秒 这类数
-            return DISK_RANGE_LADDER.firstOrNull { it >= needed } ?: DISK_RANGE_LADDER.last()
-        }
-
-        // 降档：只看最近 5 秒，避免一次空闲就把刚抬上去的量程又缩回来
-        val recentFirst = first.filter { atMs - it.timeMs <= DEMOTE_WINDOW_MS }
-
-        val recentSecond = second.filter { atMs - it.timeMs <= DEMOTE_WINDOW_MS }
-
-        if (recentFirst.isEmpty() && recentSecond.isEmpty()) return current
-
-        val peak = maxOf(
-            recentFirst.maxOfOrNull { it.bytesPerSec } ?: 0.0,
-            recentSecond.maxOfOrNull { it.bytesPerSec } ?: 0.0
-        )
-
-        if (peak >= current * DEMOTE_FRACTION) return current
-
-        if (current <= MIN_DISK_RANGE_BYTES_PER_SEC) return current
-
-        // 新量程既要装下最近 5 秒的峰值，也要装下图里还没滚出去的历史最大值。
-        val needed = maxOf(peak, historyPeak) / HEADROOM_FRACTION
-
-        // 找不到"比当前小、又装得下旧点"的档位就保持当前量程。
-        // 这里绝不能兜底到最小档，否则缓存里的 1 Mbps 会被 819 Kbps 的上限顶出图外。
-        return DISK_RANGE_LADDER.lastOrNull { it < current && it >= needed }
-            ?: current
     }
 
     /** 绝对速率 -> 占当前量程的百分比（0..100）。 */
@@ -1463,54 +1469,134 @@ class PerformanceManager internal constructor(appContext: Context) {
     /**
      * 一帧里的每块网卡各攒两条速率曲线（发送 / 接收）。
      *
-     * 与磁盘的速率图完全同一套算法：存绝对字节/秒 → 定量程 → 按量程归一化成百分比，
-     * 这样量程升降时曲线形状不变、只等比缩放。
+     * 大图与小图各存一份缓存，判据不同：
+     * - 大图：选中性能页 **且** 选中这块网卡才参与量程升降档；
+     * - 小图：只要选中性能页就参与量程升降档。
+     *
+     * 两套底层原始值一致，最终曲线形状也一致，只是量程档位的调整时机不同步。
+     * 算法与磁盘速率图相同：存绝对字节/秒 → 定量程 → 按量程归一化成百分比。
      */
-    private fun appendNetworkFrames(snapshot: PerformanceSnapshot, atMs: Long) {
+    private fun appendNetworkFrames(
+        snapshot: PerformanceSnapshot,
+        atMs: Long,
+        performanceSelected: Boolean
+    ) {
 
         val networks = snapshot.networks
 
         if (networks.isEmpty()) {
 
-            // 网卡全没了就把缓存清掉：下次插回来从新曲线开始，不接一段断层
+            // 网卡全没了就把两份缓存都清掉：下次插回来从新曲线开始，不接一段断层
             if (networkCharts.isNotEmpty()) networkCharts = emptyMap()
+            if (networkMiniCharts.isNotEmpty()) networkMiniCharts = emptyMap()
 
             return
         }
 
-        val charts = HashMap<String, NetworkChartData>(networks.size)
+        val bigCharts = HashMap<String, NetworkChartData>(networks.size)
+
+        val miniCharts = HashMap<String, NetworkChartData>(networks.size)
 
         networks.forEachIndexed { index, network ->
 
             val key = chartKeyOf(network.node, network.id, index)
 
-            val buffers = networkBuffers.getOrPut(key) { NetworkBuffers() }
+            // 大图口径：选中性能页 + 选中这块网卡。
+            val big = networkBuffers.getOrPut(key) { NetworkBuffers() }
 
-            appendNetworkRate(buffers, network.sendBytesPerSec, network.receiveBytesPerSec, atMs)
+            val bigActive = performanceSelected &&
+                selectedKindName == KIND_NETWORK &&
+                index == selectedDiskIndex
 
-            charts[key] = NetworkChartData(
-                send = buffers.sendPoints,
-                receive = buffers.receivePoints,
-                rangeBytesPerSec = buffers.rangeBytesPerSec
+            appendNetworkRate(
+                big,
+                network.sendBytesPerSec,
+                network.receiveBytesPerSec,
+                atMs,
+                bigActive,
+                bigActive && !big.wasActive
             )
+
+            big.wasActive = bigActive
+
+            // 小图口径：只要选中性能页即可，不要求选中这块网卡。
+            val mini = networkMiniBuffers.getOrPut(key) { NetworkBuffers() }
+
+            val miniActive = performanceSelected
+
+            appendNetworkRate(
+                mini,
+                network.sendBytesPerSec,
+                network.receiveBytesPerSec,
+                atMs,
+                miniActive,
+                miniActive && !mini.wasActive
+            )
+
+            mini.wasActive = miniActive
+
+            bigCharts[key] = networkChartData(big)
+
+            miniCharts[key] = networkChartData(mini)
         }
 
-        networkCharts = charts
+        networkCharts = bigCharts
+
+        networkMiniCharts = miniCharts
+    }
+
+    /** 由一套网卡缓存构造对外的图表数据（大图 / 小图共用这份构造）。 */
+    private fun networkChartData(buffers: NetworkBuffers): NetworkChartData {
+
+        val preset = NETWORK_SCALE_PRESETS[buffers.scaleIndex]
+
+        return NetworkChartData(
+            send = buffers.sendPoints,
+            receive = buffers.receivePoints,
+            rangeBytesPerSec = buffers.rangeBytesPerSec,
+            markerFraction = preset.markerBytesPerSec?.let { marker ->
+                (marker / preset.maxBytesPerSec).toFloat()
+            }
+        )
     }
 
     /**
      * 收发速率入队：两个值都缺失就整帧丢弃（那是"这一轮没采到"，图表保持暂停）；
      * 队列为空时垫一对 0 起点并丢掉首帧真实值，与磁盘速率图同一套规矩。
      * 单方向缺失（很少见）才按 0 画，不影响另一条线的连续性。
+     *
+     * @param active 这套缓存对应的网卡是不是当前活跃口径（大图：选中该网卡；小图：选中性能页）。
+     *   不活跃时量程冻结：不升不降，清掉升档标志，点照常入队、按当前挡位归一化。
+     * @param reassess 本帧是不是"刚切到这套口径"的第一帧。这一帧不沿用旧标志，
+     *   先按队列里的原始峰值重建本次升档判断，再走标准的一帧一级升降档。
      */
     private fun appendNetworkRate(
         buffers: NetworkBuffers,
         send: Double?,
         receive: Double?,
-        atMs: Long
+        atMs: Long,
+        active: Boolean,
+        reassess: Boolean
     ) {
 
         if (send == null && receive == null) return
+
+        if (active) {
+
+            // 刚切到这套口径的第一帧：旧标志已经过期，按当前队列原始峰值重建升档判断；
+            // 之后交给 advance 走一帧一级（升一级或降一级，不跨档收敛）。
+            if (reassess) {
+                buffers.needsUpscale = networkVisiblePeak(buffers) > buffers.rangeBytesPerSec
+            }
+
+            // 绘图周期开始：先处理上一帧留下的"装不下"标志，升一级刻度；
+            // 没有标志时再考虑降一级。新点不参与这次切换 —— 它等会儿才进来。
+            advanceNetworkScale(buffers)
+        } else {
+
+            // 不活跃：量程冻结，不换刻度；旧标志不沿用、也不累计，清掉即可。
+            buffers.needsUpscale = false
+        }
 
         // 与磁盘速率图完全同一套规矩：空队列时先垫一对 0，并**丢掉这一帧的真实值**。
         // 第一帧速率是"开机以来累计计数的第一次差分"，代表整段累计量而不是这一拍，
@@ -1536,12 +1622,11 @@ class PerformanceManager internal constructor(appContext: Context) {
             buffers.receiveSamples.removeFirst()
         }
 
-        buffers.rangeBytesPerSec = resolveRateRange(
-            current = buffers.rangeBytesPerSec,
-            first = buffers.receiveSamples,
-            second = buffers.sendSamples,
-            atMs = atMs
-        )
+        // 本帧刻度已经定好：超限的新点按当前上限截断在 100% 画，
+        // 同时把"下一帧开头要升一级"的标志置上。切换和重算留给下一帧。
+        // 没选中期间不置标志：冻结期攒的峰值不能作为换刻度的依据。
+        buffers.needsUpscale = active &&
+            networkVisiblePeak(buffers) > buffers.rangeBytesPerSec
 
         val range = buffers.rangeBytesPerSec
 
@@ -1567,6 +1652,72 @@ class PerformanceManager internal constructor(appContext: Context) {
         buffers.receivePoints = receivePoints
     }
 
+    /**
+     * 网络绘图周期开始时的刻度切换：一帧最多动一级，规则与磁盘速率图一致。
+     *
+     * - 上一帧留下 [NetworkBuffers.needsUpscale] 时，先升到下一组预设刻度；
+     *   升完用新上限重算缓存内的点，若还有旧点超过 100%，标志继续保留；
+     * - 没有升档标志时，才考虑降一级。只要最近一段曲线峰值能被下一档装下
+     *   （峰值 ≤ 下一档上限）就降，不必压到一半以下；一次只降一级。
+     * - 已经到 [NETWORK_SCALE_PRESETS.lastIndex] 就是封顶档：超限只截断在 100%，不再升档。
+     */
+    private fun advanceNetworkScale(buffers: NetworkBuffers) {
+
+        if (buffers.needsUpscale) {
+
+            if (buffers.scaleIndex < NETWORK_SCALE_PRESETS.lastIndex) {
+
+                buffers.scaleIndex++
+
+                applyNetworkPreset(buffers)
+
+                buffers.needsUpscale = networkVisiblePeak(buffers) >
+                    buffers.rangeBytesPerSec
+
+            } else {
+
+                // 已经到最大一组，装不下也只能截断；清掉标志，免得每帧空转。
+                buffers.needsUpscale = false
+            }
+
+            return
+        }
+
+        if (buffers.scaleIndex <= 0) return
+
+        val nextLower = NETWORK_SCALE_PRESETS[buffers.scaleIndex - 1]
+
+        if (networkVisiblePeak(buffers) <= nextLower.maxBytesPerSec) {
+
+            buffers.scaleIndex--
+
+            applyNetworkPreset(buffers)
+
+            buffers.needsUpscale = networkVisiblePeak(buffers) >
+                buffers.rangeBytesPerSec
+        }
+    }
+
+    /** 把 [NetworkBuffers.scaleIndex] 对应的上限写回缓存。 */
+    private fun applyNetworkPreset(buffers: NetworkBuffers) {
+
+        buffers.rangeBytesPerSec =
+            NETWORK_SCALE_PRESETS[buffers.scaleIndex].maxBytesPerSec
+    }
+
+    /** 网络图表实际会显示的那一段曲线的峰值（最近 60 点，与磁盘同一口径）。 */
+    private fun networkVisiblePeak(buffers: NetworkBuffers): Double {
+
+        val sends = buffers.sendSamples.takeLast(RATE_VISIBLE_POINTS)
+
+        val receives = buffers.receiveSamples.takeLast(RATE_VISIBLE_POINTS)
+
+        return maxOf(
+            sends.maxOfOrNull { it.bytesPerSec } ?: 0.0,
+            receives.maxOfOrNull { it.bytesPerSec } ?: 0.0
+        )
+    }
+
     /** 一张显卡的原始缓存（不进 Compose 状态，只在采集线程里改）。 */
     private class GpuBuffers {
 
@@ -1584,7 +1735,24 @@ class PerformanceManager internal constructor(appContext: Context) {
 
         val receiveSamples = ArrayDeque<RateSample>()
 
-        var rangeBytesPerSec: Double = MIN_DISK_RANGE_BYTES_PER_SEC
+        var rangeBytesPerSec: Double = NETWORK_SCALE_PRESETS.first().maxBytesPerSec
+
+        /** 当前处在 [NETWORK_SCALE_PRESETS] 的哪一组刻度。 */
+        var scaleIndex: Int = 0
+
+        /**
+         * 上一帧有数据点超过当前上限，下一帧绘制前要先升一级。
+         *
+         * 这个标志只记"还有旧点没装下"；新点自己超限时也会把它置上，
+         * 但本帧仍然按旧上限截断在 100% 画。
+         */
+        var needsUpscale: Boolean = false
+
+        /**
+         * 上一帧这块网卡是不是"当前选中的网卡"（大图口径）/ 这套缓存是否活跃（小图口径）。
+         * 用来识别刚切到这套口径的那一帧：那一帧不沿用旧标志，按队列原始峰值重建判断。
+         */
+        var wasActive: Boolean = false
 
         var sendPoints: List<CpuUsagePoint> = emptyList()
 
@@ -1620,6 +1788,12 @@ class PerformanceManager internal constructor(appContext: Context) {
          */
         var needsUpscale: Boolean = false
 
+        /**
+         * 上一帧这块盘是不是"当前选中的磁盘"。用来识别刚切到这块盘的那一帧：
+         * 那一帧不沿用旧标志，按队列原始峰值重建升档判断（仍只动一级）。
+         */
+        var wasActive: Boolean = false
+
         /** 已归一化的读 / 写曲线，供页面直接画。 */
         var readPoints: List<CpuUsagePoint> = emptyList()
 
@@ -1638,6 +1812,7 @@ class PerformanceManager internal constructor(appContext: Context) {
             rangeBytesPerSec = MIN_DISK_RANGE_BYTES_PER_SEC
             scaleIndex = 0
             needsUpscale = false
+            wasActive = false
             readPoints = emptyList()
             writePoints = emptyList()
         }
@@ -1710,18 +1885,6 @@ class PerformanceManager internal constructor(appContext: Context) {
         /** 速率图的最小量程：100 KB/秒（用户的默认值）。 */
         const val MIN_DISK_RANGE_BYTES_PER_SEC = 100.0 * 1024.0
 
-        /** 升档阈值：当前速率超过量程的 50% 就抬。 */
-        const val PROMOTE_FRACTION = 0.5
-
-        /** 每次抬档都留一半头部空间。 */
-        const val HEADROOM_FRACTION = 0.5
-
-        /** 降档阈值：最近 5 秒都低于量程的 10% 才降。 */
-        const val DEMOTE_FRACTION = 0.1
-
-        /** 降档观察窗口：5 秒。 */
-        const val DEMOTE_WINDOW_MS = 5_000L
-
         /** 速率图实际绘制的点数；升降档的"历史最大值"都只看这一段。 */
         const val RATE_VISIBLE_POINTS = 60
 
@@ -1769,30 +1932,65 @@ class PerformanceManager internal constructor(appContext: Context) {
             DiskScalePreset(
                 10.0 * 1024.0 * 1024.0 * 1024.0,
                 2.0 * 1024.0 * 1024.0 * 1024.0
+            ),
+
+            // 最高 100 GB/秒，中线 10 GB/秒；超过 100 GB/秒截断在 100%，不再升档
+            DiskScalePreset(
+                100.0 * 1024.0 * 1024.0 * 1024.0,
+                10.0 * 1024.0 * 1024.0 * 1024.0
             )
         )
 
+        /** 网络速率按比特计量：1 Kbps = 1000 bps，与网卡习惯一致。 */
+        private const val KILOBIT_PER_SEC = 1000.0
+
+        private const val MEGABIT_PER_SEC = 1000.0 * KILOBIT_PER_SEC
+
+        private const val GIGABIT_PER_SEC = 1000.0 * MEGABIT_PER_SEC
+
         /**
-         * 量程阶梯：1 / 2.5 / 5 × 10^n 个 100 KB，也就是
-         * 100 KB、250 KB、500 KB、1 MB、2.5 MB、5 MB、10 MB … 一直到 1 TB/秒。
+         * 网卡吞吐量图的固定刻度组：上限 + 中线。
          *
-         * 自动生成而不是手写一张表：表短了会走到"临时造量程"的兜底分支，
-         * 那个分支算出来的上限不是整数（123.3 MB/秒），纵轴标签就难看了。
-         * 用固定阶梯的意义也是这个：上限永远读作 100 / 250 / 500 这种数。
+         * 内部样本存字节/秒，这里把用户给出的比特档位除以 8 换算成字节/秒；
+         * 中线为 null 时这一档不画中线。顺序必须从低到高，升降档每次只移动一格。
          */
-        val DISK_RANGE_LADDER: List<Double> = buildList {
+        private data class NetworkScalePreset(
+            val maxBytesPerSec: Double,
+            val markerBytesPerSec: Double?
+        )
 
-            var decade = MIN_DISK_RANGE_BYTES_PER_SEC
+        private val NETWORK_SCALE_PRESETS: List<NetworkScalePreset> = listOf(
 
-            while (decade <= 1.0e12) {
+            // 最高 100 Kbps，无中线
+            NetworkScalePreset(100.0 * KILOBIT_PER_SEC / 8.0, null),
 
-                for (step in doubleArrayOf(1.0, 2.5, 5.0)) {
-                    add(decade * step)
-                }
+            // 最高 500 Kbps，中线 450 Kbps
+            NetworkScalePreset(500.0 * KILOBIT_PER_SEC / 8.0, 450.0 * KILOBIT_PER_SEC / 8.0),
 
-                decade *= 10.0
-            }
-        }
+            // 最高 1 Mbps，中线 800 Kbps
+            NetworkScalePreset(1.0 * MEGABIT_PER_SEC / 8.0, 800.0 * KILOBIT_PER_SEC / 8.0),
+
+            // 最高 11 Mbps，中线 7.7 Mbps
+            NetworkScalePreset(11.0 * MEGABIT_PER_SEC / 8.0, 7.7 * MEGABIT_PER_SEC / 8.0),
+
+            // 最高 26 Mbps，中线 17 Mbps
+            NetworkScalePreset(26.0 * MEGABIT_PER_SEC / 8.0, 17.0 * MEGABIT_PER_SEC / 8.0),
+
+            // 最高 54 Mbps，中线 32 Mbps
+            NetworkScalePreset(54.0 * MEGABIT_PER_SEC / 8.0, 32.0 * MEGABIT_PER_SEC / 8.0),
+
+            // 最高 250 Mbps，中线 113 Mbps
+            NetworkScalePreset(250.0 * MEGABIT_PER_SEC / 8.0, 113.0 * MEGABIT_PER_SEC / 8.0),
+
+            // 最高 500 Mbps，中线 200 Mbps
+            NetworkScalePreset(500.0 * MEGABIT_PER_SEC / 8.0, 200.0 * MEGABIT_PER_SEC / 8.0),
+
+            // 最高 1 Gbps，中线 300 Mbps
+            NetworkScalePreset(1.0 * GIGABIT_PER_SEC / 8.0, 300.0 * MEGABIT_PER_SEC / 8.0),
+
+            // 最高 100 Gbps，中线 10 Gbps；超过 100 Gbps 截断在 100%，不再升档
+            NetworkScalePreset(100.0 * GIGABIT_PER_SEC / 8.0, 10.0 * GIGABIT_PER_SEC / 8.0)
+        )
     }
 }
 
@@ -1970,32 +2168,42 @@ data class DiskChartData(
  * 一块网卡交给页面的吞吐量图数据（只读快照）。
  *
  * 与 [DiskChartData] 同一个契约：曲线已经是"当前量程下的百分比"，
- * 页面按 0..100 画；量程与 60% 标注直接取这里的文案。
- * 网卡中线保持固定 60%，不参与磁盘那套预设刻度组。
+ * 页面按 0..100 画；量程与中线标注直接取这里的文案。
+ * 中线由当前预设刻度组给出，null 表示这一档不画中线。
  *
  * @param send            发送速率曲线（percent，粉色那条）
  * @param receive         接收速率曲线（percent，紫色那条）
  * @param rangeBytesPerSec 当前量程（右侧那行「5 Mbps」就是它）
+ * @param markerFraction  中线在量程里的比例；null = 这一档没有中线
  */
 data class NetworkChartData(
     val send: List<CpuUsagePoint>,
     val receive: List<CpuUsagePoint>,
-    val rangeBytesPerSec: Double
+    val rangeBytesPerSec: Double,
+    val markerFraction: Float? = null
 ) {
 
     /** 图右上角的量程文案，例 `5 Mbps`（按比特算，与网卡的计量习惯一致）。 */
     fun rangeText(): String = networkRateText(rangeBytesPerSec)
 
-    /** 60% 那条线旁边的文案：量程的 60%，按同一套速率写法取整。 */
-    fun sixtyPercentText(): String = networkRateText(rangeBytesPerSec * 0.6)
+    /**
+     * 中线旁边的文案：就是这一档预设的中线值本身。
+     *
+     * 不做"取整到好看数"的二次处理：预设值已经是 450 Kbps、32 Mbps 这种数，
+     * 再取整会把比特档位换算成字节后按 1024 进制误显示。
+     */
+    fun markerText(): String? = markerFraction?.let { fraction ->
+        networkRateText(rangeBytesPerSec * fraction.toDouble())
+    }
 
     companion object {
 
-        /** 还没有采样时的空壳（量程默认 100 KB/秒 ≈ 820 Kbps）。 */
+        /** 还没有采样时的空壳（量程用第一档 100 Kbps，无中线）。 */
         val EMPTY: NetworkChartData = NetworkChartData(
             send = emptyList(),
             receive = emptyList(),
-            rangeBytesPerSec = 100.0 * 1024.0
+            rangeBytesPerSec = 100.0 * 1000.0 / 8.0,
+            markerFraction = null
         )
     }
 }

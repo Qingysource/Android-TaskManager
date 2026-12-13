@@ -208,7 +208,7 @@ private const val TEST_HARDWARE_NAME = "NAME"
 // 网卡（WLAN / 手机网络 / 以太网）的入口与页内数值都跟着快照里的网卡实例走
 // （见 [NetworkSnapshot]）：暂时读不到写 "-"，平台没有才写「不支持」；
 // 0 Kbps 是合法值，不能当成缺值。这里只留页面自己需要的一份文案：
-// 适配器名缺失时的兜底，以及吞吐量图的量程 / 预警线标注。
+// 适配器名缺失时的兜底，以及吞吐量图的量程 / 中线标注。
 
 /** 适配器名没有值时的兜底（与模型层"不支持"共用同一份文案）。 */
 private val NETWORK_UNSUPPORTED: String get() = NETWORK_UNSUPPORTED_TEXT
@@ -275,8 +275,8 @@ private data class HardwareSlot(
     /** 网卡小图的第二条曲线（发送）；其它硬件为空。 */
     val secondaryHistory: List<CpuUsagePoint> = emptyList(),
 
-    /** 网卡小图是否画 60% 预警线；其它硬件不画。 */
-    val showRateMarker: Boolean = false,
+    /** 网卡小图中线在量程里的比例；null = 不画中线。 */
+    val markerFraction: Float? = null,
 
     /** 主图上有阴影的曲线，小图也铺同样的淡填充；CPU 保持原样。 */
     val fillHistory: Boolean = false,
@@ -785,7 +785,8 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
         // 同类多块才从第二块起带 1、2 …（第一块不带序号），竖屏横条用的也是这份名字。
         networks.forEachIndexed { index, network ->
 
-            val networkChart = manager.networkChart(networks, index)
+            // 小图用独立的 mini 缓存：只要选中性能页就升降档；大图那套还要选中这块网卡
+            val networkMiniChart = manager.networkMiniChart(networks, index)
 
             add(
                 HardwareSlot(
@@ -804,9 +805,9 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                         network.receiveText()
                     ),
                     // 小图同时画接收与发送：接收用主色，发送用红色；小图不画虚线
-                    history = networkChart?.receive ?: emptyList(),
-                    secondaryHistory = networkChart?.send ?: emptyList(),
-                    showRateMarker = true,
+                    history = networkMiniChart?.receive ?: emptyList(),
+                    secondaryHistory = networkMiniChart?.send ?: emptyList(),
+                    markerFraction = networkMiniChart?.markerFraction,
                     fillHistory = true
                 )
             )
@@ -1136,7 +1137,7 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
 
                                 secondaryHistory = slot.secondaryHistory,
 
-                                showRateMarker = slot.showRateMarker,
+                                markerFraction = slot.markerFraction,
 
                                 fillHistory = slot.fillHistory,
 
@@ -1831,7 +1832,7 @@ private fun HardwareTab(
     line3: String,
     history: List<CpuUsagePoint>,
     secondaryHistory: List<CpuUsagePoint> = emptyList(),
-    showRateMarker: Boolean = false,
+    markerFraction: Float? = null,
     fillHistory: Boolean = false,
     showKernelTime: Boolean = false,
     selected: Boolean,
@@ -1883,7 +1884,7 @@ private fun HardwareTab(
 
                 secondaryHistory = secondaryHistory,
 
-                showRateMarker = showRateMarker,
+                markerFraction = markerFraction,
 
                 fillHistory = fillHistory,
 
@@ -1971,7 +1972,7 @@ private fun HardwareTab(
  * 视觉上仍与小图原有外观一致：圆角底衬、无网格、细线；差别只在取值范围统一了。
  *
  * CPU / 内存 / 磁盘 / GPU 只画一条总量曲线；网卡多画一条红色的发送曲线，
- * 并叠一条和详情页同一个 0..100% 纵轴的 60% 预警线。网卡两条曲线在小图上都用实线：
+ * 并叠一条和详情页同一个 0..100% 纵轴的预设中线。网卡两条曲线在小图上都用实线：
  * 40dp 宽放虚线会糊成一片，虚线只留在详情页的发送曲线上。
  */
 @Composable
@@ -1979,7 +1980,7 @@ private fun MiniSparkline(
     selected: Boolean,
     history: List<CpuUsagePoint>,
     secondaryHistory: List<CpuUsagePoint> = emptyList(),
-    showRateMarker: Boolean = false,
+    markerFraction: Float? = null,
     fillHistory: Boolean = false,
     showKernelTime: Boolean = false,
     modifier: Modifier = Modifier
@@ -1999,7 +2000,7 @@ private fun MiniSparkline(
 
     val secondaryColor = MaterialTheme.colorScheme.error
 
-    val markerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+    val markerColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
 
     // 与大图同一刀切法：多出来的老点丢掉，保证两张图覆盖同一段时间
     val visible = remember(history) {
@@ -2206,11 +2207,13 @@ private fun MiniSparkline(
             fill = false
         )
 
-        // 网卡小图的 60% 预警线：与大图同一个 0..100% 纵轴，位置也一致。
+        // 网卡小图中线：与大图同一个 0..100% 纵轴，位置由当前预设比例决定。
         // 画在曲线与填充之后，避免被半透明色带盖住。
-        if (showRateMarker) {
+        markerFraction?.let { fraction ->
 
-            val markerY = yOf(60f)
+            val marker = fraction.coerceIn(0.01f, 0.99f)
+
+            val markerY = yOf(marker * 100f)
 
             drawLine(
                 color = markerColor,
@@ -2484,7 +2487,7 @@ private fun HardwareDetail(
         //    摘要视图里下面没有别的块，它直接吃掉整个剩余高度。
         //
         //    WLAN 这张换成AppStrings.s(R.string.perf_throughput)图：横轴同样是固定槽位，但纵轴是速率量程（不是 0..100%），
-        //    并且带一条 60% 预警线 —— 版式照截图来，数据这一版全为 0（不铺假曲线）。
+        //    并且按当前预设档位画一条中线 —— 版式照截图来，数据这一版全为 0（不铺假曲线）。
         if (isGpu) {
 
             // 三张图合起来吃满这一块高度（4 : 2 : 2），与 Windows 那一页的比例一致：
@@ -3375,9 +3378,9 @@ private fun ChartCornerRow(left: String) {
  * - 读取 = 主色实线 + 淡色填充；
  * - 写入 = 更暗的虚线，不铺填充，画在下层。
  *
- * 纵轴是预置刻度组：100 KB、500 KB、1 MB、10 MB、100 MB、200 MB、500 MB、1 GB、10 GB。
+ * 纵轴是预置刻度组：100 KB、500 KB、1 MB、10 MB、100 MB、200 MB、500 MB、1 GB、10 GB、100 GB。
  * 超限的点先按当前上限截断在 100%，下一帧开头才升一级并重算所有历史点；
- * 中线位置由当前刻度组决定，100 KB 这一档没有中线。
+ * 到达 100 GB/秒这一档后不再升档，中线位置由当前刻度组决定，100 KB 这一档没有中线。
  * 传进来的点已经按当前量程归一化，所以这里只管按 0..100 画。
  *
  * 中线旁边标注"当前中线代表多少字节/秒"；线位置由 [DiskChartData.markerFraction] 决定。
@@ -3817,14 +3820,15 @@ private fun NetworkStatCell(
  * 版式照任务管理器的网络页：横轴与其它图共用 [PERFORMANCE_CHART_POINTS] 个固定槽位
  * （新点从右进、老点从左挤出，所以换更新速度不会换图的宽度）；
  * 纵轴不是 0..100%，而是"速率量程"—— 右上角那行写的就是当前量程，
- * 图里 60% 处一条预警线并标出该处的速率（都是管理器算好的文案）。
+ * 图里按当前预设刻度组画一条中线并标出该处速率（都是管理器算好的文案）；
+ * 第一档没有中线。
  *
  * 两条曲线：
  * - 接收 = 主色（紫），画在上层，带淡填充；
  * - 发送 = 错误色（粉），画在下层，带淡填充。
  * 与左栏统计块那两条竖线是同一组颜色，看一眼就能把"哪个数对应哪条线"对上。
  *
- * 数据为空（刚进页面 / 这一帧还没基准）时只画网格与预警线，不铺假曲线。
+ * 数据为空（刚进页面 / 这一帧还没基准）时只画网格与中线，不铺假曲线。
  */
 @Composable
 private fun NetworkThroughputChart(
@@ -3836,7 +3840,7 @@ private fun NetworkThroughputChart(
 
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val topLineColor = MaterialTheme.colorScheme.outline
-    val markerColor = MaterialTheme.colorScheme.error
+    val markerColor = MaterialTheme.colorScheme.onSurfaceVariant
     val background = MaterialTheme.colorScheme.surfaceVariant
     val receiveColor = MaterialTheme.colorScheme.primary
     val sendColor = MaterialTheme.colorScheme.error
@@ -3993,47 +3997,53 @@ private fun NetworkThroughputChart(
             }
         }
 
-        // 60% 预警线：0.4 的顶部空白 = 60% 处（0 在底、量程顶端在顶）
-        Column(
-            modifier = Modifier.fillMaxSize()
-        ) {
+        // 中线只在当前刻度组给出中线时画；第一档 100 Kbps 没有中线。
+        // 顶部空白 = 1 - markerFraction，底部空白 = markerFraction（0 在底、100 在顶）。
+        chart.markerFraction?.let { fraction ->
 
-            Spacer(
-                modifier = Modifier.weight(0.4f)
-            )
+            val marker = fraction.coerceIn(0.01f, 0.99f)
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = Modifier.fillMaxSize()
             ) {
 
-                HorizontalDivider(
-                    modifier = Modifier.weight(1f),
-
-                    thickness = 1.dp,
-
-                    color = markerColor.copy(alpha = 0.55f)
+                Spacer(
+                    modifier = Modifier.weight(1f - marker)
                 )
 
-                Text(
-                    text = chart.sixtyPercentText(),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
 
-                    style = MaterialTheme.typography.bodySmall,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
 
-                    fontSize = 9.sp,
+                    HorizontalDivider(
+                        modifier = Modifier.weight(1f),
 
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        thickness = 1.dp,
 
-                    maxLines = 1,
+                        color = markerColor.copy(alpha = 0.45f)
+                    )
 
-                    modifier = Modifier.padding(start = 4.dp, end = 2.dp)
+                    Text(
+                        text = chart.markerText() ?: "",
+
+                        style = MaterialTheme.typography.bodySmall,
+
+                        fontSize = 9.sp,
+
+                        color = markerColor,
+
+                        maxLines = 1,
+
+                        modifier = Modifier.padding(start = 4.dp, end = 2.dp)
+                    )
+                }
+
+                Spacer(
+                    modifier = Modifier.weight(marker)
                 )
             }
-
-            Spacer(
-                modifier = Modifier.weight(0.6f)
-            )
         }
     }
 }

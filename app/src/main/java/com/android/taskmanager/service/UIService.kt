@@ -3458,6 +3458,17 @@ class UIService : Service(), IUIServiceApi, ISettingsChangeSink, IPageDataApi, I
     }
 
     /**
+     * 当前选中的是不是性能页。
+     *
+     * 只看页名，不卡界面是否在前台：应用退到后台、只要当前页仍是性能页（后台统计 /
+     * 浮窗），图表量程就照常升降档。判据与主界面、浮窗共用的 [effectiveActivePage] 一致。
+     */
+    override fun performancePageSelected(): Boolean {
+
+        return effectiveActivePage() == PAGE_PERFORMANCE
+    }
+
+    /**
      * 当前更新速度对应的采集间隔（毫秒）；0 = 已暂停。
      *
      * 给性能页判断"这一帧是不是刚采过"用：进页面（含双击进预览重建子树）时本来会补采

@@ -1888,24 +1888,47 @@ internal fun networkRateText(bytesPerSec: Double?): String {
 
     val kilobit = 1000.0
 
+    val megabit = kilobit * 1000.0
+
+    val gigabit = megabit * 1000.0
+
     return when {
 
-        bitsPerSec >= kilobit * 1000.0 -> {
+        bitsPerSec >= gigabit -> {
 
-            val value = bitsPerSec / (kilobit * 1000.0)
+            AppStrings.s(R.string.netdetail_speed_gbps, netValueText(bitsPerSec / gigabit))
+        }
 
-            if (value < 100.0) String.format(Locale.US, "%.1f Mbps", value)
-            else String.format(Locale.US, "%.0f Mbps", value)
+        bitsPerSec >= megabit -> {
+
+            netValueText(bitsPerSec / megabit) + " Mbps"
         }
 
         else -> {
 
-            val value = bitsPerSec / kilobit
-
-            if (value < 100.0) String.format(Locale.US, "%.1f Kbps", value)
-            else String.format(Locale.US, "%.0f Kbps", value)
+            netValueText(bitsPerSec / kilobit) + " Kbps"
         }
     }
+}
+
+/**
+ * 网络速率数值的取整口径：已经是整数就别留 .0（26 就写 26，不写 26.0）；
+ * 真正带小数的（17.7 Mbps）才保留一位。与磁盘速率图同一套规则。
+ */
+private fun netValueText(value: Double): String {
+
+    val rounded = round(value)
+
+    val pattern = when {
+
+        value >= 100.0 -> "%.0f"
+
+        abs(value - rounded) < 0.05 -> "%.0f"
+
+        else -> "%.1f"
+    }
+
+    return String.format(Locale.US, pattern, value)
 }
 
 
