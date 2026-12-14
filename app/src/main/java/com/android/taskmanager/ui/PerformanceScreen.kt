@@ -3412,7 +3412,8 @@ private fun DiskRateChart(
     val readColor = MaterialTheme.colorScheme.primary
     val writeColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
     val background = MaterialTheme.colorScheme.surfaceVariant
-    val markerColor = MaterialTheme.colorScheme.onSurfaceVariant
+    // 磁盘中线用主题色（primary），透明度加深一档便于和读取曲线区分
+    val markerColor = MaterialTheme.colorScheme.primary
 
     // 只有双击：这张图上没有长按菜单（菜单里的两项都是主图的口径）
     val gesture = Modifier.pointerInput(Unit) {
@@ -3593,10 +3594,10 @@ private fun DiskRateChart(
                     HorizontalDivider(
                         modifier = Modifier.weight(1f),
 
-                        // 中线与读取速度曲线同粗（1.5dp），避免刻度线显得过细
+                        // 中线与读取速度曲线同粗（1.5dp），透明度加深一档，避免刻度线显得过淡
                         thickness = 1.5.dp,
 
-                        color = markerColor.copy(alpha = 0.45f)
+                        color = markerColor.copy(alpha = 0.85f)
                     )
 
                     Text(
@@ -3754,7 +3755,8 @@ private fun DiskStatCell(
 }
 
 /**
- * 网卡页的统计块：发送 / 接收两格竖排，每格左边一条竖色线（颜色对应后续图里的两条曲线）。
+ * 网卡页的统计块：发送 / 接收两格竖排，每格左边一条竖色线（颜色对应后续图里的两条曲线）；
+ * 发送线用短虚线、接收线用实线，与图上两条曲线的线型保持一致。
  *
  * 版式照截图：小字标签在上、大字号数值在下；取值走 [NetworkSnapshot] 的 sendText / receiveText ——
  * 有值写值，没权限 / 缺基准写 "-"，平台不支持写「不支持」，不会拿 0 顶替。
@@ -3773,7 +3775,7 @@ private fun NetworkSummaryBlock(network: NetworkSnapshot?, wide: Boolean) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
 
-        NetworkStatCell(AppStrings.s(R.string.perf_send), data.sendText(), sendColor, wide)
+        NetworkStatCell(AppStrings.s(R.string.perf_send), data.sendText(), sendColor, wide, dashed = true)
 
         NetworkStatCell(AppStrings.s(R.string.perf_receive), data.receiveText(), receiveColor, wide)
     }
@@ -3785,19 +3787,38 @@ private fun NetworkStatCell(
     label: String,
     value: String,
     barColor: Color,
-    wide: Boolean
+    wide: Boolean,
+    dashed: Boolean = false
 ) {
 
     Row(
         verticalAlignment = Alignment.CenterVertically
     ) {
 
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(30.dp)
-                .background(barColor, RoundedCornerShape(1.5.dp))
-        )
+        if (dashed) {
+            Canvas(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(30.dp)
+            ) {
+                drawLine(
+                    color = barColor,
+                    start = Offset(size.width / 2f, 0f),
+                    end = Offset(size.width / 2f, size.height),
+                    strokeWidth = 3.dp.toPx(),
+                    pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                        floatArrayOf(4.dp.toPx(), 2.dp.toPx())
+                    )
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(30.dp)
+                    .background(barColor, RoundedCornerShape(1.5.dp))
+            )
+        }
 
         Spacer(
             modifier = Modifier.width(8.dp)
@@ -3856,7 +3877,7 @@ private fun NetworkThroughputChart(
 
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val topLineColor = MaterialTheme.colorScheme.outline
-    // 网络中线沿用早期口径：错误色（红/粉），与发送曲线同组；磁盘中线才用灰色
+    // 网络中线沿用早期口径：错误色（红/粉），与发送曲线同组；磁盘中线用主题色（primary）
     val markerColor = MaterialTheme.colorScheme.error
     val background = MaterialTheme.colorScheme.surfaceVariant
     val receiveColor = MaterialTheme.colorScheme.primary
