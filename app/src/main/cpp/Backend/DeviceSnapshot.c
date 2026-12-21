@@ -88,6 +88,7 @@ static void registry_refresh(TmDeviceRegistry *registry)
  * 键名（都不含空格，值按百分号转义）：
  *   soc_model=SM8635
  *   soc_manufacturer=QTI
+ *   board_platform=hi3660
  *   cpu_name_db=<名称库绝对路径>      可给两次，按出现顺序试
  *   refresh_names=1                  只清名称缓存，不改上下文（进性能页那一下用）
  *
@@ -109,15 +110,18 @@ static void apply_device_context(const char *const *arguments, int argument_coun
 
     static const char *const k_model_key = "soc_model";
     static const char *const k_manufacturer_key = "soc_manufacturer";
+    static const char *const k_board_platform_key = "board_platform";
     static const char *const k_database_key = "cpu_name_db";
     static const char *const k_refresh_key = "refresh_names";
 
     char model[TM_OUT_VALUE_MAX];
     char manufacturer[TM_OUT_VALUE_MAX];
+    char board_platform[TM_OUT_VALUE_MAX];
     char database[2][TM_PATH_MAX];
 
     model[0] = '\0';
     manufacturer[0] = '\0';
+    board_platform[0] = '\0';
 
     int database_count = 0;
 
@@ -163,6 +167,16 @@ static void apply_device_context(const char *const *arguments, int argument_coun
             continue;
         }
 
+        if (key_length == strlen(k_board_platform_key)
+            && strncmp(item, k_board_platform_key, key_length) == 0) {
+
+            decode_request_value(value, board_platform, sizeof(board_platform));
+
+            context_given = true;
+
+            continue;
+        }
+
         if (key_length == strlen(k_database_key) && strncmp(item, k_database_key, key_length) == 0) {
 
             if (database_count < (int) (sizeof(database) / sizeof(database[0]))) {
@@ -199,6 +213,7 @@ static void apply_device_context(const char *const *arguments, int argument_coun
     // 值没变就不动缓存：快照逐帧都带这几个键，没必要每帧重新读 cpuinfo 与库文件
     bool changed = strcmp(model, g_soc_model) != 0
                    || strcmp(manufacturer, g_soc_manufacturer) != 0
+                   || strcmp(board_platform, g_board_platform) != 0
                    || database_count != g_cpu_name_database_count;
 
     for (int index = 0; index < database_count && !changed; index++) {
@@ -215,6 +230,8 @@ static void apply_device_context(const char *const *arguments, int argument_coun
     snprintf(g_soc_model, sizeof(g_soc_model), "%s", model);
 
     snprintf(g_soc_manufacturer, sizeof(g_soc_manufacturer), "%s", manufacturer);
+
+    snprintf(g_board_platform, sizeof(g_board_platform), "%s", board_platform);
 
     g_cpu_name_database_count = database_count;
 

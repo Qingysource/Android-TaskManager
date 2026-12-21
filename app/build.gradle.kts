@@ -33,7 +33,7 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0"
 
         /*
          * AdbShellServer 在 App 的 classes.dex 里，由 app_process 直接加载 base.apk。
@@ -199,17 +199,24 @@ dependencies {
 
 /*
  * 本项目的 ELF 由 CMake 直接输出到 src/main/jniLibs/<abi>/（见 cpp/CMakeLists.txt），
- * 而 AGP 的 merge*JniLibFolders 把 jniLibs 当"静态输入"，它在一次构建的早期就按
- * **上一次构建结束时**的内容做了快照。于是本次 CMake 刚写进 jniLibs 的新 ELF，
- * 要等到"再下一次构建"才会被拷进 APK。
+ * 而 AGP 的 merge*JniLibFolders 把 jniLibs 当"静态输入"。两个任务默认可以在同一步
+ * 并行执行，于是会出现两类问题：
+ *   1) merge 在 CMake 还在写临时文件时去算哈希，报 Failed to create MD5 hash /
+ *      "拒绝访问" 而整次构建失败；
+ *   2) 即使没报错，merge 也可能按上一次构建结束时的 jniLibs 内容做快照，把旧的
+ *      ELF 打进 APK，真机跑的还是旧逻辑，Kotlin 侧改动却正常。
  *
- * 现象（很容易误判成代码没生效）：只改 C 源码时，APK 里的 libtask_backend.so 仍是旧版，
- * 真机跑的还是旧逻辑；Kotlin 侧改动却都正常。
- *
- * 做法：改完 C 源码后**连续构建两次**（第二次 mergeDebugJniLibFolders 才会重跑）；
- *      或先删 app/build/intermediates/merged_native_libs、stripped_native_libs 再构建。
- *      验证办法：比对 APK 内 lib/<abi>/libtask_backend.so 与 jniLibs 下同名文件的哈希。
+ * 修复：给每个变体的 merge<Variant>JniLibFolders 显式加上依赖，等该变体的全部
+ * buildCMake<Variant>[...] 完成后再让它快照/合并。这样只改 C 源码时一次构建即可；
+ * 改完仍建议比对 APK 内 lib/<abi>/libtask_backend.so 与 jniLibs 下同名文件的哈希。
  */
+tasks.matching {
+    it.name.startsWith("merge") && it.name.endsWith("JniLibFolders")
+}.configureEach {
+    val variant = name.removePrefix("merge").removeSuffix("JniLibFolders")
+
+    dependsOn(tasks.matching { it.name.startsWith("buildCMake$variant") })
+}
 
 /*
  * 关于命令行构建与 Android Studio 共存 —— 用脚本构建时必读。

@@ -272,6 +272,8 @@ object BackendDisplayText {
 
             "HYNIX" -> AppStrings.s(R.string.data_vendor_hynix)
 
+            "CXMT" -> AppStrings.s(R.string.data_vendor_cxmt)
+
             "MOSEL" -> AppStrings.s(R.string.data_vendor_mosel)
 
             "WINBOND" -> AppStrings.s(R.string.data_vendor_winbond)

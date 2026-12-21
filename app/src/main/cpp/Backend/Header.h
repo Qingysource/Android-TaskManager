@@ -864,13 +864,28 @@ typedef struct {
 
 #define TM_NET_ROLE_OTHER "OTHER"
 
-/** 一次网卡采样：累计字节 / 包 + 时刻，速率与间隔增量靠相邻两轮差值。 */
+/**
+ * 一次网卡采样：累计字节 / 包 + 时刻，速率与间隔增量靠相邻两轮差值。
+ *
+ * 四路计数器各带自己的基准值和时刻：sysfs 被 SELinux 拒绝、改走
+ * /proc/net/dev 兜底时可能只有部分路可读；若共用一份基准，某路第一次
+ * 可读会把静态零值当成上一帧，算出一帧虚高的速率。分路记账后，每一路
+ * 第一次读到只建基线，下一帧才给速率。
+ */
 typedef struct {
     char iface[TM_NET_IFACE_MAX];
     unsigned long long rx_bytes;
     unsigned long long tx_bytes;
     unsigned long long rx_packets;
     unsigned long long tx_packets;
+    long long rx_bytes_at_ms;
+    long long tx_bytes_at_ms;
+    long long rx_packets_at_ms;
+    long long tx_packets_at_ms;
+    bool rx_bytes_valid;
+    bool tx_bytes_valid;
+    bool rx_packets_valid;
+    bool tx_packets_valid;
     long long at_ms;
     bool valid;
 } TmNetSample;

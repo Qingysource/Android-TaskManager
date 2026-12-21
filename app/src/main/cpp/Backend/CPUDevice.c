@@ -1479,6 +1479,9 @@ char g_soc_model[TM_OUT_VALUE_MAX] = {0};
 /** SoC 厂商原始值（请求键 soc_manufacturer），可能形如 QTI / QCOM / MTK / SAMSUNG。 */
 char g_soc_manufacturer[TM_OUT_VALUE_MAX] = {0};
 
+/** 旧平台代号（请求键 board_platform）；整串精确映射，未知值不猜商品名。 */
+char g_board_platform[TM_OUT_VALUE_MAX] = {0};
+
 /**
  * 上下文是否变过（名称探测的缓存失效标记）。
  *
@@ -1537,7 +1540,18 @@ static bool cpu_name_is_usable(const char *text)
         || text_equal_ignore_case(trimmed, "Qualcomm Technologies")
         || text_equal_ignore_case(trimmed, "Qualcomm Technologies, Inc")
         || text_equal_ignore_case(trimmed, "Qualcomm Technologies, Inc.")
-        || text_equal_ignore_case(trimmed, "MediaTek")) {
+        || text_equal_ignore_case(trimmed, "MediaTek")
+        || text_equal_ignore_case(trimmed, "Google Tensor")
+        || text_equal_ignore_case(trimmed, "Tensor")
+        || text_equal_ignore_case(trimmed, "Snapdragon")
+        || text_equal_ignore_case(trimmed, "Qualcomm Snapdragon")
+        || text_equal_ignore_case(trimmed, "Dimensity")
+        || text_equal_ignore_case(trimmed, "Exynos")
+        || text_equal_ignore_case(trimmed, "Kirin")
+        || text_equal_ignore_case(trimmed, "Unisoc")
+        || text_equal_ignore_case(trimmed, "Spreadtrum")
+        || text_equal_ignore_case(trimmed, "Rockchip")
+        || text_equal_ignore_case(trimmed, "Amlogic")) {
 
         return false;
     }
@@ -1741,7 +1755,96 @@ static void normalize_soc_manufacturer(const char *manufacturer, char *out, size
         return;
     }
 
+    if (text_equal_ignore_case(manufacturer, "HiSilicon")
+        || text_equal_ignore_case(manufacturer, "Hisilicon")
+        || text_equal_ignore_case(manufacturer, "HUAWEI")) {
+
+        snprintf(out, capacity, "%s", "HiSilicon");
+
+        return;
+    }
+
+    if (text_equal_ignore_case(manufacturer, "UNISOC")
+        || text_equal_ignore_case(manufacturer, "Spreadtrum")
+        || text_equal_ignore_case(manufacturer, "SPREADTRUM")) {
+
+        snprintf(out, capacity, "%s", "Unisoc");
+
+        return;
+    }
+
+    if (text_equal_ignore_case(manufacturer, "ROCKCHIP")
+        || text_equal_ignore_case(manufacturer, "Rockchip Electronics Co., Ltd.")) {
+
+        snprintf(out, capacity, "%s", "Rockchip");
+
+        return;
+    }
+
+    if (text_equal_ignore_case(manufacturer, "AMLOGIC")
+        || text_equal_ignore_case(manufacturer, "AMLogic")
+        || text_equal_ignore_case(manufacturer, "Amlogic, Inc.")) {
+
+        snprintf(out, capacity, "%s", "Amlogic");
+
+        return;
+    }
+
     snprintf(out, capacity, "%s", manufacturer);
+}
+
+/**
+ * 内部型号的形状校验：前缀 + 固定长度数字 + 可选单个修订字母，且整串必须到此结束。
+ * 例如 KIRIN990、UMS512、T606、RK3588、EXYNOS2400。只用于完整 token，不在任意长句里裸扫。
+ */
+static bool cpu_model_shape(const char *model, const char *prefix, size_t prefix_len,
+                            int min_digits, int max_digits, bool optional_letter)
+{
+    if (model == NULL || !text_prefix_ignore_case(model, prefix, prefix_len)) {
+        return false;
+    }
+
+    const char *cursor = model + prefix_len;
+    int digits = 0;
+
+    while (*cursor >= '0' && *cursor <= '9') {
+        digits++;
+        cursor++;
+    }
+
+    if (digits < min_digits || digits > max_digits) {
+        return false;
+    }
+
+    if (optional_letter) {
+        if ((*cursor >= 'A' && *cursor <= 'Z') || (*cursor >= 'a' && *cursor <= 'z')) {
+            cursor++;
+        }
+    }
+
+    return *cursor == '\0';
+}
+
+static bool cpu_model_is_kirin(const char *model)
+{
+    return cpu_model_shape(model, "KIRIN", 5, 3, 4, true);
+}
+
+static bool cpu_model_is_exynos(const char *model)
+{
+    return cpu_model_shape(model, "EXYNOS", 6, 3, 4, true);
+}
+
+static bool cpu_model_is_unisoc(const char *model)
+{
+    return cpu_model_shape(model, "UMS", 3, 3, 4, false)
+           || cpu_model_shape(model, "T", 1, 3, 4, false)
+           || cpu_model_shape(model, "SC", 2, 4, 4, true);
+}
+
+static bool cpu_model_is_rockchip(const char *model)
+{
+    return cpu_model_shape(model, "RK", 2, 4, 4, true);
 }
 
 /**
@@ -1820,7 +1923,11 @@ static bool cpu_model_token_from_text(const char *text, char *out, size_t capaci
                             || text_prefix_ignore_case(start, "QCS", 3)
                             || text_prefix_ignore_case(start, "MT", 2)
                             || text_prefix_ignore_case(start, "S5E", 3)
-                            || text_prefix_ignore_case(start, "GS", 2);
+                            || text_prefix_ignore_case(start, "GS", 2)
+                            || cpu_model_is_kirin(token_text)
+                            || cpu_model_is_exynos(token_text)
+                            || cpu_model_is_unisoc(token_text)
+                            || cpu_model_is_rockchip(token_text);
 
         bool has_digit = false;
 
@@ -1884,7 +1991,85 @@ static const char *soc_vendor_for_model(const char *model)
         return "Google";
     }
 
+    if (cpu_model_is_kirin(model)) {
+        return "HiSilicon";
+    }
+
+    if (cpu_model_is_exynos(model) || text_prefix_ignore_case(model, "S5E", 3)) {
+        return "Samsung";
+    }
+
+    if (cpu_model_is_unisoc(model)) {
+        return "Unisoc";
+    }
+
+    if (cpu_model_is_rockchip(model)) {
+        return "Rockchip";
+    }
+
     return "";
+}
+
+/**
+ * 旧平台代号（ro.board.platform）或内核直接报出的代号 → 已核实的展示名。
+ * 仅做整串匹配；未知代号返回 false，由调用方保留原始事实或不展示。
+ */
+static bool build_board_platform_display(const char *platform, char *out, size_t capacity)
+{
+    if (platform == NULL || platform[0] == '\0' || out == NULL || capacity == 0) {
+        return false;
+    }
+
+    static const struct {
+        const char *platform;
+        const char *display;
+    } k_legacy_platforms[] = {
+        {"meson3", "Amlogic AML8726-M"},
+        {"meson6", "Amlogic AML8726-MX"},
+        {"meson8", "Amlogic S805"},
+        {"gxbaby", "Amlogic S905"},
+        {"gxl", "Amlogic S905X"},
+        {"gxm", "Amlogic S912"},
+        {"hi3660", "HiSilicon Kirin 960"},
+        {"hi3650", "HiSilicon Kirin 950"},
+        {"hi3635", "HiSilicon Kirin 930"},
+        {"hi3630", "HiSilicon Kirin 920"},
+        {"hi6250", "HiSilicon Kirin 650"},
+        {"hi6210sft", "HiSilicon Kirin 620"},
+        {"hi6620oem", "HiSilicon Kirin 910T"},
+    };
+
+    for (size_t index = 0; index < sizeof(k_legacy_platforms) / sizeof(k_legacy_platforms[0]); index++) {
+        if (text_equal_ignore_case(platform, k_legacy_platforms[index].platform)) {
+            snprintf(out, capacity, "%s", k_legacy_platforms[index].display);
+            return true;
+        }
+    }
+
+    if (cpu_name_database_lookup(platform, out, capacity)) {
+        return true;
+    }
+
+    const char *vendor = soc_vendor_for_model(platform);
+
+    if (vendor[0] == '\0') {
+        return false;
+    }
+
+    char upper[TM_OUT_VALUE_MAX];
+    size_t length = strlen(platform);
+
+    if (length >= sizeof(upper)) {
+        length = sizeof(upper) - 1;
+    }
+
+    for (size_t index = 0; index < length; index++) {
+        upper[index] = ascii_upper(platform[index]);
+    }
+    upper[length] = '\0';
+
+    snprintf(out, capacity, "%s %s", vendor, upper);
+    return true;
 }
 
 /**
@@ -1907,6 +2092,10 @@ static bool build_model_display_name(const char *model, const char *manufacturer
 
     if (model == NULL || model[0] == '\0') {
         return false;
+    }
+
+    if (build_board_platform_display(model, out, capacity)) {
+        return true;
     }
 
     if (cpu_name_database_lookup(model, out, capacity)) {
@@ -1955,8 +2144,11 @@ static bool build_soc_display_name(char *out, size_t capacity)
 {
     out[0] = '\0';
 
-    if (g_soc_model[0] == '\0') {
-        return false;
+    // 只报 "Tensor" / "Snapdragon" 这类系列泛称的 SoC_MODEL 也不能直接展示；
+    // 此时改查旧平台代号，查不到就如实报无数据，不拼出 "Google TENSOR" 这种假型号。
+    if (!cpu_name_is_usable(g_soc_model)) {
+        return g_board_platform[0] != '\0'
+               && build_board_platform_display(g_board_platform, out, capacity);
     }
 
     if (build_model_display_name(g_soc_model, g_soc_manufacturer, out, capacity)) {

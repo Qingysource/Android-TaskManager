@@ -714,6 +714,7 @@
     <string name="data_vendor_etron">钰创（Etron）</string>
     <string name="data_vendor_nanya">南亚科技（Nanya）</string>
     <string name="data_vendor_hynix">海力士（Hynix）</string>
+    <string name="data_vendor_cxmt">长鑫存储（CXMT）</string>
     <string name="data_vendor_mosel">茂矽电子（Mosel）</string>
     <string name="data_vendor_winbond">华邦电子（Winbond）</string>
     <string name="data_vendor_esmt">晶豪科技（ESMT）</string>
@@ -1098,7 +1099,6 @@
     <string name="dbg_channel_prepare_failed">准备渠道数据失败：%1$s %2$s</string>
     <string name="dbg_channel_root_unavailable">root 通道不可用</string>
 </resources>
-
 
 
 

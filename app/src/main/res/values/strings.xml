@@ -713,6 +713,7 @@
     <string name="data_vendor_etron">Etron</string>
     <string name="data_vendor_nanya">Nanya</string>
     <string name="data_vendor_hynix">Hynix</string>
+    <string name="data_vendor_cxmt">CXMT (ChangXin Memory)</string>
     <string name="data_vendor_mosel">Mosel</string>
     <string name="data_vendor_winbond">Winbond</string>
     <string name="data_vendor_esmt">ESMT</string>
@@ -1097,7 +1098,6 @@
     <string name="dbg_channel_prepare_failed">Failed to prepare channel data: %1$s %2$s</string>
     <string name="dbg_channel_root_unavailable">Root channel unavailable</string>
 </resources>
-
 
 
 

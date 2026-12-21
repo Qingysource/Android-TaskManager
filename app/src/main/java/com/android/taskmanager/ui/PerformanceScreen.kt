@@ -787,6 +787,8 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
 
             // 小图用独立的 mini 缓存：只要选中性能页就升降档；大图那套还要选中这块网卡
             val networkMiniChart = manager.networkMiniChart(networks, index)
+            // 大字与竖屏底部横条共用同一份短名，编号只算一次，避免重组时重复遍历。
+            val networkTitle = manager.networkShortTitle(networks, index)
 
             add(
                 HardwareSlot(
@@ -794,9 +796,9 @@ fun PerformanceScreen(hostedInOverlay: Boolean = false) {
                     diskIndex = index,
                     // 大字是"设备类型名"。列表里统一用短名（tun 隧道也写「以太网」），
                     // VPN 这层信息只在进入页面后的左上角标题里写「VPN」。
-                    title = manager.networkShortTitle(networks, index),
+                    title = networkTitle,
                     // 竖屏底部横条与左栏大字同一份短名，避免窄格子截断
-                    shortTitle = manager.networkShortTitle(networks, index),
+                    shortTitle = networkTitle,
                     // 第二行是接口节点（wlan0 / rmnet_data0）；型号名只留在右栏右上角
                     line2 = network.nodeText(),
                     line3 = AppStrings.s(
@@ -5457,5 +5459,4 @@ private fun NetworkDetailTable(
         )
     }
 }
-
 

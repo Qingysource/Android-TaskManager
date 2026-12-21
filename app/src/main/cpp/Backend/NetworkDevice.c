@@ -605,6 +605,173 @@ static void net_wifi_display_name(const char *iface_path, const char *node,
 }
 
 
+/** 芯片料号 token 的起始边界：不能从更长的单词/型号中间截出 bcm/rtl/rtw。 */
+static bool net_wifi_token_starts_at(const char *text, const char *cursor)
+{
+    return cursor == text || !isalnum((unsigned char) cursor[-1]);
+}
+
+
+/**
+ * 从无线身份文本里抽 Broadcom / Realtek 的**原始料号**。
+ *
+ * 只认完整、可核对的 token，不从驱动名猜系列或性能档：
+ *   Broadcom: `bcm` + 4 位数字，如 `brcm,bcm4389-wifi` -> `BCM4389`
+ *   Realtek : `rtl` + 4 位数字 + 至多两个字母后缀，如 `rtl8852bs` -> `RTL8852BS`
+ *             `rtw88_8822ce` / `rtw89_8852be` -> `RTL8822CE` / `RTL8852BE`
+ * `iwlwifi` 只是 Intel 驱动名，不据此编造型号；未知 token 保留厂商级显示。
+ */
+static void net_extract_wifi_bcm_rtl_model(const char *text, const char *vendor,
+                                           char *out, int capacity)
+{
+    if (text == NULL || vendor == NULL || out == NULL || capacity <= 1 || out[0] != '\0') {
+        return;
+    }
+
+    const bool want_broadcom = strcmp(vendor, "Broadcom") == 0;
+    const bool want_realtek = strcmp(vendor, "Realtek") == 0;
+
+    if (!want_broadcom && !want_realtek) {
+        return;
+    }
+
+    for (const char *cursor = text; *cursor != '\0' && out[0] == '\0'; cursor++) {
+
+        if (!net_wifi_token_starts_at(text, cursor)) {
+            continue;
+        }
+
+        if (want_broadcom && ascii_upper(cursor[0]) == 'B' && ascii_upper(cursor[1]) == 'C'
+            && ascii_upper(cursor[2]) == 'M' && isdigit((unsigned char) cursor[3])
+            && isdigit((unsigned char) cursor[4]) && isdigit((unsigned char) cursor[5])
+            && isdigit((unsigned char) cursor[6]) && !isalnum((unsigned char) cursor[7])) {
+
+            snprintf(out, (size_t) capacity, "BCM%.4s", cursor + 3);
+            return;
+        }
+
+        if (!want_realtek) {
+            continue;
+        }
+
+        // rtl8822cs / rtl8852be / rtl8192cu：完整保留可核对的数字+字母后缀。
+        if (ascii_upper(cursor[0]) == 'R' && ascii_upper(cursor[1]) == 'T'
+            && ascii_upper(cursor[2]) == 'L' && isdigit((unsigned char) cursor[3])
+            && isdigit((unsigned char) cursor[4]) && isdigit((unsigned char) cursor[5])
+            && isdigit((unsigned char) cursor[6])) {
+
+            const char *tail = cursor + 7;
+            int suffix = 0;
+
+            while (suffix < 2 && isalpha((unsigned char) tail[suffix])) {
+                suffix++;
+            }
+
+            if (!isalnum((unsigned char) tail[suffix])) {
+                int index = 0;
+
+                for (int i = 0; i < 3 + 4 + suffix && index < capacity - 1; i++) {
+                    out[index++] = ascii_upper(cursor[i]);
+                }
+
+                out[index] = '\0';
+                return;
+            }
+        }
+
+        // rtw8822c / rtw_8822ce / rtw88_8822ce / rtw89_8852be：前面的 rtw+代数只是驱动代号，
+        // 显示时取后面的真实料号，统一规范成 RTL 前缀。
+        if (ascii_upper(cursor[0]) == 'R' && ascii_upper(cursor[1]) == 'T'
+            && ascii_upper(cursor[2]) == 'W') {
+
+            const char *number = cursor + 3;
+
+            if (*number == '_') {
+                number++;
+            }
+
+            if (isdigit((unsigned char) number[0]) && isdigit((unsigned char) number[1])
+                && number[2] == '_' && isdigit((unsigned char) number[3])) {
+                number += 3;
+            }
+
+            if (!isdigit((unsigned char) number[0]) || !isdigit((unsigned char) number[1])
+                || !isdigit((unsigned char) number[2]) || !isdigit((unsigned char) number[3])) {
+                continue;
+            }
+
+            const char *tail = number + 4;
+            int suffix = 0;
+
+            while (suffix < 2 && isalpha((unsigned char) tail[suffix])) {
+                suffix++;
+            }
+
+            if (isalnum((unsigned char) tail[suffix])) {
+                continue;
+            }
+
+            int index = 0;
+
+            for (const char *prefix = "RTL"; *prefix != '\0' && index < capacity - 1; prefix++) {
+                out[index++] = *prefix;
+            }
+
+            for (int i = 0; i < 4 + suffix && index < capacity - 1; i++) {
+                out[index++] = ascii_upper(number[i]);
+            }
+
+            out[index] = '\0';
+            return;
+        }
+    }
+}
+
+
+/** Broadcom / Realtek 无线的显示名：确认料号才写具体型号，否则只写厂商。 */
+static void net_wifi_bcm_rtl_display_name(const char *iface_path, const char *vendor,
+                                          char *out, int capacity)
+{
+    char model[32];
+    char path[TM_PATH_MAX];
+    char text[TM_PATH_MAX];
+
+    model[0] = '\0';
+
+    // 与高通路径相同的证据优先级：driver 真实目标 -> uevent -> DT compatible。
+    // uevent / compatible 是普通文件，要读内容；软链由 net_resolve_path_text 解析。
+    snprintf(path, sizeof(path), "%s/device/driver", iface_path);
+
+    if (net_resolve_path_text(path, text, (int) sizeof(text))) {
+        net_extract_wifi_bcm_rtl_model(text, vendor, model, (int) sizeof(model));
+    }
+
+    if (model[0] == '\0') {
+
+        snprintf(path, sizeof(path), "%s/device/uevent", iface_path);
+
+        if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+            net_extract_wifi_bcm_rtl_model(text, vendor, model, (int) sizeof(model));
+        }
+    }
+
+    if (model[0] == '\0') {
+
+        snprintf(path, sizeof(path), "%s/device/of_node/compatible", iface_path);
+
+        if (read_text_file(path, text, (int) sizeof(text)) > 0) {
+            net_extract_wifi_bcm_rtl_model(text, vendor, model, (int) sizeof(model));
+        }
+    }
+
+    if (model[0] != '\0') {
+        snprintf(out, (size_t) capacity, "%s %s", vendor, model);
+    } else {
+        snprintf(out, (size_t) capacity, "%s", vendor);
+    }
+}
+
+
 /** 从 sysfs 路径 / 文本里识别网卡厂商（只写能确认的，认不出就不发）。 */
 static void net_vendor_from_text(const char *text, char *out, int capacity)
 {
@@ -772,20 +939,6 @@ static bool net_name_has_prefix(const char *name, const char *const *prefixes, s
     }
 
     return false;
-}
-
-
-/**
- * 联发科蜂窝接口（ccmni / 老 ccemni）。
- *
- * 只用于"IPv6 展示取哪一条"这种联发科特有细节，不参与角色判定：
- * 角色仍然是 net_role_of 那一套，避免把 Wi‑Fi / VPN 的通用规则搅进来。
- */
-static bool net_is_mediatek_cellular(const char *iface)
-{
-    static const char *const prefixes[] = {"ccmni", "ccemni"};
-
-    return net_name_has_prefix(iface, prefixes, sizeof(prefixes) / sizeof(prefixes[0]));
 }
 
 
@@ -2542,12 +2695,10 @@ static int net_read_addresses(const char *iface, char *ipv4, int ipv4_capacity,
 
     int has_data_address = 0;
 
-    // 同一块网卡常同时挂 fe80:: 链路本地地址和一条全局 IPv6。
-    // getifaddrs 的顺序不保证：联发科 ccmni 上现场就出现过
+    // 同一块网卡常同时挂 fe80:: 链路本地地址和一条全局 IPv6，getifaddrs 的顺序不保证。
+    // 这个选择规则对 Wi‑Fi / 蜂窝 / tun 全部一致：全局地址优先，没有才显示链路本地。
+    // 不再只给联发科 ccmni 特判，避免异厂 rmnet 等接口出现
     // "has_data_address=1 却只显示 fe80::" 的自相矛盾一行。
-    // 只对 MTK 蜂窝接口把全局地址提到前面；Wi‑Fi / tun 仍按原来的第一项。
-    bool prefer_global_v6 = net_is_mediatek_cellular(iface);
-
     char ipv6_global[96];
     char ipv6_linklocal[96];
 
@@ -2584,18 +2735,10 @@ static int net_read_addresses(const char *iface, char *ipv4, int ipv4_capacity,
                 has_data_address = 1;
             }
 
-            if (prefer_global_v6) {
+            char *target = local_only ? ipv6_linklocal : ipv6_global;
 
-                char *target = local_only ? ipv6_linklocal : ipv6_global;
-
-                if (target[0] == '\0') {
-                    inet_ntop(AF_INET6, &address6->sin6_addr, target, 96);
-                }
-
-            } else if (ipv6[0] == '\0') {
-
-                // Wi‑Fi / tun / rmnet 维持原行为：仍取 getifaddrs 的第一条 IPv6
-                inet_ntop(AF_INET6, &address6->sin6_addr, ipv6, (size_t) ipv6_capacity);
+            if (target[0] == '\0') {
+                inet_ntop(AF_INET6, &address6->sin6_addr, target, 96);
             }
         }
     }
@@ -2679,6 +2822,132 @@ static bool net_read_counter(const char *path, double *out, const char **missing
     return true;
 }
 
+/**
+ * 从 /proc/net/dev 读一个接口的累计计数。
+ *
+ * 厂商 ROM（实测 MTK HyperOS / SELinux enforcing）常常把
+ * /sys/class/net/<if>/statistics 下的节点锁成 shell 也不可读，但 /proc/net/dev
+ * 是所有 uid 都能看的同一份内核计数器，而且 ccmni* / rmnet* 这类
+ * 蜂窝接口也在里面。这里只作为 sysfs 读不到时的兜底来源。
+ *
+ * 行格式：iface: rx_bytes rx_packets rx_errs rx_drop rx_fifo rx_frame
+ *               rx_compressed rx_multicast tx_bytes tx_packets ...
+ */
+static bool net_read_proc_dev_counters(const char *iface,
+                                       double *rx_bytes, double *rx_packets,
+                                       double *tx_bytes, double *tx_packets)
+{
+    if (iface == NULL || iface[0] == '\0') {
+        return false;
+    }
+
+    FILE *file = fopen("/proc/net/dev", "r");
+
+    if (file == NULL) {
+        return false;
+    }
+
+    size_t length = strlen(iface);
+
+    bool found = false;
+
+    char line[512];
+
+    while (fgets(line, (int) sizeof(line), file) != NULL) {
+
+        char *colon = strchr(line, ':');
+
+        if (colon == NULL) {
+            continue;
+        }
+
+        char *name = line;
+
+        while (*name == ' ' || *name == '\t') {
+            name++;
+        }
+
+        if ((size_t) (colon - name) != length || strncmp(name, iface, length) != 0) {
+            continue;
+        }
+
+        double r_bytes = 0.0, r_packets = 0.0, t_bytes = 0.0, t_packets = 0.0;
+
+        int got = sscanf(colon + 1,
+                         "%lf %lf %*s %*s %*s %*s %*s %*s %lf %lf",
+                         &r_bytes, &r_packets, &t_bytes, &t_packets);
+
+        if (got == 4 && r_bytes >= 0.0 && r_packets >= 0.0
+            && t_bytes >= 0.0 && t_packets >= 0.0) {
+
+            *rx_bytes = r_bytes;
+            *rx_packets = r_packets;
+            *tx_bytes = t_bytes;
+            *tx_packets = t_packets;
+            found = true;
+        }
+
+        break;
+    }
+
+    fclose(file);
+
+    return found;
+}
+
+
+/**
+ * 单路计数器的基线与速率：rx_bytes / tx_bytes / rx_packets / tx_packets
+ * 四路各自独立记账。
+ *
+ * 只在本路本轮确实读到（present）时更新该路基准。首次可读、计数倒退
+ * （接口重建）或两次采样贴得太近，都只重记这一路的基准并把本轮间隔标成
+ * NO_BASELINE；其它路已经算好的速率不受影响。本轮没读到就原样返回：
+ * 缺失状态由调用方预先继承，旧基线保留，下次恢复时按真实时间差取平均。
+ */
+static void net_rate_update(bool present, double total, long long now,
+                            unsigned long long *baseline, long long *baseline_at,
+                            bool *baseline_valid, double *rate, double *interval,
+                            const char **interval_status)
+{
+    if (!present) {
+        return;
+    }
+
+    bool had = *baseline_valid && *baseline_at > 0 && now > *baseline_at;
+
+    bool regressed = had && total < (double) *baseline;
+
+    if (had && !regressed) {
+
+        double seconds = (double) (now - *baseline_at) / 1000.0;
+
+        if (seconds > 0.05) {
+
+            double delta = total - (double) *baseline;
+
+            // 包计数只要增量，不产出速率：rate 传 NULL 时跳过除法结果。
+            if (rate != NULL) {
+                *rate = delta / seconds;
+            }
+            *interval = delta;
+            *interval_status = NULL;
+
+            *baseline = (unsigned long long) total;
+            *baseline_at = now;
+            *baseline_valid = true;
+
+            return;
+        }
+    }
+
+    // 首次可读 / 计数倒退 / 两次采样贴得太近：只重记这一路的基准。
+    *interval_status = TM_FIELD_STATUS_NO_BASELINE;
+    *baseline = (unsigned long long) total;
+    *baseline_at = now;
+    *baseline_valid = true;
+}
+
 
 /**
  * 一轮网卡计数读取：累计值 + 本轮间隔增量 + 字节速率。
@@ -2721,8 +2990,8 @@ typedef struct {
  * 收发速率与计数器增量：读四路统计，与上一轮相除 / 相减。
  *
  * 与磁盘的 measure_disk_io 同一个口径：
- *   - 首帧没有基准 → 间隔增量与字节速率保持“无基准”，累计值照常给；
- *   - 任一计数器倒退（接口重建）→ 当轮整体作废并重记基准；
+ *   - 某一路首帧没有基准 → 该路间隔增量与字节速率保持“无基准”，累计值照常给；
+ *   - 某一路计数器倒退（接口重建）→ 只作废该路并重记基准，其它路不受影响；
  *   - 计数器打不开（权限 / 节点消失）→ 保留具体状态，不能一律当“缺基准”。
  * 两次请求的间隔就是窗口（UI 更新档位 0.5 / 1 / 4 秒），窗口抖动不影响速率本身。
  */
@@ -2756,6 +3025,41 @@ static void net_measure_rate(const char *iface_path, const char *iface,
     out->has_tx_packets = net_read_counter(path, &out->tx_packets_total,
                                            &out->tx_packets_status);
 
+    // sysfs 被 SELinux 拒绝时的兜底：/proc/net/dev 给的是同一组内核计数，
+    // 读到了就把该路的状态从 ACCESS_DENIED 清成正常。
+    if (!out->has_rx_bytes || !out->has_tx_bytes
+        || !out->has_rx_packets || !out->has_tx_packets) {
+
+        double rx_b = 0.0, rx_p = 0.0, tx_b = 0.0, tx_p = 0.0;
+
+        if (net_read_proc_dev_counters(iface, &rx_b, &rx_p, &tx_b, &tx_p)) {
+
+            if (!out->has_rx_bytes) {
+                out->has_rx_bytes = true;
+                out->rx_bytes_total = rx_b;
+                out->rx_bytes_status = NULL;
+            }
+
+            if (!out->has_tx_bytes) {
+                out->has_tx_bytes = true;
+                out->tx_bytes_total = tx_b;
+                out->tx_bytes_status = NULL;
+            }
+
+            if (!out->has_rx_packets) {
+                out->has_rx_packets = true;
+                out->rx_packets_total = rx_p;
+                out->rx_packets_status = NULL;
+            }
+
+            if (!out->has_tx_packets) {
+                out->has_tx_packets = true;
+                out->tx_packets_total = tx_p;
+                out->tx_packets_status = NULL;
+            }
+        }
+    }
+
     // 间隔增量先继承各路的“没读到”状态；首帧再改成 NO_BASELINE。
     out->rx_bytes_interval_status = out->rx_bytes_status;
     out->tx_bytes_interval_status = out->tx_bytes_status;
@@ -2771,70 +3075,24 @@ static void net_measure_rate(const char *iface_path, const char *iface,
 
     TmNetSample *slot = net_sample_slot(iface);
 
-    bool had = slot->valid && slot->at_ms > 0 && now > slot->at_ms;
+    // 四路各自和自己的上一帧比：某一路第一次可读不会把静态零值当成基准，
+    // 某一路读失败也不会连累其它已经可算的通道。
+    net_rate_update(out->has_rx_bytes, out->rx_bytes_total, now,
+                    &slot->rx_bytes, &slot->rx_bytes_at_ms, &slot->rx_bytes_valid,
+                    &out->rx_rate, &out->rx_bytes_interval, &out->rx_bytes_interval_status);
 
-    bool regressed = had &&
-        ((out->has_rx_bytes
-          && (unsigned long long) out->rx_bytes_total < slot->rx_bytes)
-         || (out->has_tx_bytes
-             && (unsigned long long) out->tx_bytes_total < slot->tx_bytes)
-         || (out->has_rx_packets
-             && (unsigned long long) out->rx_packets_total < slot->rx_packets)
-         || (out->has_tx_packets
-             && (unsigned long long) out->tx_packets_total < slot->tx_packets));
+    net_rate_update(out->has_tx_bytes, out->tx_bytes_total, now,
+                    &slot->tx_bytes, &slot->tx_bytes_at_ms, &slot->tx_bytes_valid,
+                    &out->tx_rate, &out->tx_bytes_interval, &out->tx_bytes_interval_status);
 
-    if (had && !regressed) {
+    net_rate_update(out->has_rx_packets, out->rx_packets_total, now,
+                    &slot->rx_packets, &slot->rx_packets_at_ms, &slot->rx_packets_valid,
+                    NULL, &out->rx_packets_interval, &out->rx_packets_interval_status);
 
-        double seconds = (double) (now - slot->at_ms) / 1000.0;
+    net_rate_update(out->has_tx_packets, out->tx_packets_total, now,
+                    &slot->tx_packets, &slot->tx_packets_at_ms, &slot->tx_packets_valid,
+                    NULL, &out->tx_packets_interval, &out->tx_packets_interval_status);
 
-        if (seconds > 0.05) {
-
-            if (out->has_rx_bytes) {
-                out->rx_bytes_interval = out->rx_bytes_total - (double) slot->rx_bytes;
-                out->rx_rate = out->rx_bytes_interval / seconds;
-            }
-
-            if (out->has_tx_bytes) {
-                out->tx_bytes_interval = out->tx_bytes_total - (double) slot->tx_bytes;
-                out->tx_rate = out->tx_bytes_interval / seconds;
-            }
-
-            if (out->has_rx_packets) {
-                out->rx_packets_interval = out->rx_packets_total - (double) slot->rx_packets;
-            }
-
-            if (out->has_tx_packets) {
-                out->tx_packets_interval = out->tx_packets_total - (double) slot->tx_packets;
-            }
-
-            // 间隔增量已经算出来：清掉“无基准”状态（读失败的状态本来就非空，不会被清）。
-            if (out->has_rx_bytes) out->rx_bytes_interval_status = NULL;
-            if (out->has_tx_bytes) out->tx_bytes_interval_status = NULL;
-            if (out->has_rx_packets) out->rx_packets_interval_status = NULL;
-            if (out->has_tx_packets) out->tx_packets_interval_status = NULL;
-
-            if (out->has_rx_bytes) slot->rx_bytes = (unsigned long long) out->rx_bytes_total;
-            if (out->has_tx_bytes) slot->tx_bytes = (unsigned long long) out->tx_bytes_total;
-            if (out->has_rx_packets) slot->rx_packets = (unsigned long long) out->rx_packets_total;
-            if (out->has_tx_packets) slot->tx_packets = (unsigned long long) out->tx_packets_total;
-            slot->at_ms = now;
-            slot->valid = true;
-
-            return;
-        }
-    }
-
-    // 首帧 / 计数倒退 / 两次采样贴得太近：只重记基准，本轮不给速率 / 间隔增量。
-    // 读到的一路盖 NO_BASELINE；读失败的一路保留权限 / 读失败状态。
-    if (out->has_rx_bytes) out->rx_bytes_interval_status = TM_FIELD_STATUS_NO_BASELINE;
-    if (out->has_tx_bytes) out->tx_bytes_interval_status = TM_FIELD_STATUS_NO_BASELINE;
-    if (out->has_rx_packets) out->rx_packets_interval_status = TM_FIELD_STATUS_NO_BASELINE;
-    if (out->has_tx_packets) out->tx_packets_interval_status = TM_FIELD_STATUS_NO_BASELINE;
-
-    if (out->has_rx_bytes) slot->rx_bytes = (unsigned long long) out->rx_bytes_total;
-    if (out->has_tx_bytes) slot->tx_bytes = (unsigned long long) out->tx_bytes_total;
-    if (out->has_rx_packets) slot->rx_packets = (unsigned long long) out->rx_packets_total;
-    if (out->has_tx_packets) slot->tx_packets = (unsigned long long) out->tx_packets_total;
     slot->at_ms = now;
     slot->valid = true;
 }
@@ -3028,10 +3286,17 @@ int build_network_devices(TmOutDevice *out, int capacity,
                 net_wifi_mediatek_display_name(devices[i].path,
                                                display_name, (int) sizeof(display_name));
 
+            } else if (strcmp(vendor, "Broadcom") == 0 || strcmp(vendor, "Realtek") == 0) {
+
+                // 只接受完整原始料号 token（BCM#### / RTL####[后缀]）；
+                // 认不出具体型号就只写厂商，不猜系列。
+                net_wifi_bcm_rtl_display_name(devices[i].path, vendor,
+                                              display_name, (int) sizeof(display_name));
+
             } else if (vendor[0] != '\0') {
 
-                // Broadcom / Realtek / Intel 等目前没有可靠料号提取规则，
-                // 只显示厂商；将来补型号时仍按“型号 > 厂商”的同一顺序。
+                // Intel 等目前没有可靠料号提取规则，只显示厂商；
+                // 将来补型号时仍按“型号 > 厂商”的同一顺序。
                 snprintf(display_name, sizeof(display_name), "%s", vendor);
 
             } else {

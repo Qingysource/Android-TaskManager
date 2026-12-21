@@ -71,6 +71,9 @@ extern char g_soc_model[TM_OUT_VALUE_MAX];
 /** SoC 厂商原始值（请求键 soc_manufacturer），可能形如 QTI / QCOM / MTK / SAMSUNG。 */
 extern char g_soc_manufacturer[TM_OUT_VALUE_MAX];
 
+/** 旧平台代号（请求键 board_platform，来自 ro.board.platform），仅在 SoC 型号缺失时作为补充事实。 */
+extern char g_board_platform[TM_OUT_VALUE_MAX];
+
 /**
  * 上下文是否变过（名称探测的缓存失效标记）。
  *

@@ -3,6 +3,7 @@
  * ============================================================ */
 
 #include "Header.h"
+#include <sys/system_properties.h>
 
 /**
  * 枚举内存设备：/proc/meminfo 是全局一份，所以固定一台。
@@ -534,9 +535,14 @@ static int dram_text_length(const char *raw, int length)
  *   二进制（高通 ddr_type，big-endian 的 u32）—— 小枚举值只有最后一个字节非零，
  *     取它当下标查表。
  *
+ * 数字枚举只在调用方确认来源采用高通编码时才允许解释（allow_numeric）：
+ * 同样是 dram_type=8，联发科等平台的编码顺序可能不同，盲查表会把代际标错。
+ * 明文 LPDDR5X / LPDDR4X 等关键词始终可信，不受该开关影响。
+ *
  * @return true = 认出来了，out 里是规格名；false = 认不出，调用方不要发这个字段
  */
-static bool dram_spec_from_property(const char *raw, int length, char *out, int capacity)
+static bool dram_spec_from_property(const char *raw, int length, char *out, int capacity,
+                                    bool allow_numeric)
 {
     if (raw == NULL || length <= 0 || out == NULL || capacity <= 0) {
         return false;
@@ -569,6 +575,10 @@ static bool dram_spec_from_property(const char *raw, int length, char *out, int 
             }
         }
 
+        if (!allow_numeric) {
+            return false;
+        }
+
         // 文本形态的枚举值："8" / "0x08" 都认，和二进制分支走同一张表
         char *end = NULL;
 
@@ -582,6 +592,10 @@ static bool dram_spec_from_property(const char *raw, int length, char *out, int 
             }
         }
 
+        return false;
+    }
+
+    if (!allow_numeric) {
         return false;
     }
 
@@ -682,6 +696,9 @@ static bool read_dram_manufacturer(char *out, int capacity);
 /** 厂商属性解释函数在下面才定义，这里先声明：目录扫描要跨过定义顺序调用它。 */
 static bool dram_manufacturer_from_property(const char *raw, int length, char *out, int capacity);
 
+/** SoC 是否明确为高通；数字代际枚举只在这一前提下解释。定义在属性读取辅助函数之后。 */
+static bool mem_soc_is_qualcomm(void);
+
 /**
  * 扫一个 dt 目录，把名字符合规则的属性逐个解释一遍。
  *
@@ -750,7 +767,7 @@ static bool read_dram_dir_property(const char *directory, bool manufacturer,
 
         found = manufacturer
                 ? dram_manufacturer_from_property(raw, length, out, capacity)
-                : dram_spec_from_property(raw, length, out, capacity);
+                : dram_spec_from_property(raw, length, out, capacity, mem_soc_is_qualcomm());
     }
 
     closedir(dir);
@@ -856,7 +873,7 @@ static bool read_dram_from_getprop(bool manufacturer, char *out, int capacity)
 
         found = manufacturer
                 ? dram_manufacturer_from_property(value, length, out, capacity)
-                : dram_spec_from_property(value, length, out, capacity);
+                : dram_spec_from_property(value, length, out, capacity, mem_soc_is_qualcomm());
     }
 
     pclose(pipe);
@@ -949,16 +966,24 @@ static bool dram_vendor_from_text(const char *text, char *out, int capacity)
     static char upper[TM_DRAM_TEXT_MAX];
 
     size_t length = strlen(text);
+    size_t compact_length = 0;
 
     if (length > sizeof(upper) - 1) {
         length = sizeof(upper) - 1;
     }
 
-    for (size_t i = 0; i < length; i++) {
-        upper[i] = (char) toupper((unsigned char) text[i]);
+    // 折叠空白、下划线、连字符等分隔符：`SK hynix` / `sk_hynix` / `SK-Hynix`
+    // 都规范成 SKHYNIX；厂商关键词表即可稳定命中，不必为每种排版各列一项。
+    for (size_t i = 0; i < length && compact_length < sizeof(upper) - 1; i++) {
+
+        unsigned char ch = (unsigned char) text[i];
+
+        if (isalnum(ch)) {
+            upper[compact_length++] = (char) toupper(ch);
+        }
     }
 
-    upper[length] = '\0';
+    upper[compact_length] = '\0';
 
     static const struct {
         const char *keyword;
@@ -968,6 +993,7 @@ static bool dram_vendor_from_text(const char *text, char *out, int capacity)
         { "SAMSUNG", "SAMSUNG" },
         { "SKHYNIX", "HYNIX" },     // 文本里常写 SK hynix / SK Hynix
         { "HYNIX", "HYNIX" },
+        { "CXMT", "CXMT" },         // 长鑫存储 / ChangXin Memory Technologies
         { "MICRON", "MICRON" },
         { "NANYA", "NANYA" },
         { "WINBOND", "WINBOND" },
@@ -1055,8 +1081,10 @@ static bool read_dram_spec_once(char *out, int capacity)
             continue;
         }
 
-        // 只用到 0..length-1：read_text_file 会在末尾补一个 0，不能算进属性内容
-        if (dram_spec_from_property(raw, length, out, capacity)) {
+        // 只用到 0..length-1：read_text_file 会在末尾补一个 0，不能算进属性内容。
+        // 只有高通平台或属性名自带 qcom, 命名空间时才按高通枚举解释纯数字。
+        bool allow_numeric = mem_soc_is_qualcomm() || strstr(k_paths[i], "qcom,") != NULL;
+        if (dram_spec_from_property(raw, length, out, capacity, allow_numeric)) {
             return true;
         }
     }
@@ -1303,11 +1331,38 @@ static bool mem_text_contains_ci(const char *text, const char *needle)
     return strstr(lower, needle_lower) != NULL;
 }
 
+/** 直接读 Android 属性（bionic __system_property_get），不为一条属性 fork getprop。 */
+static bool mem_read_property(const char *name, char *out, size_t capacity)
+{
+    if (out == NULL || capacity == 0) {
+        return false;
+    }
+
+    out[0] = '\0';
+
+    char value[PROP_VALUE_MAX];
+
+    int length = __system_property_get(name, value);
+
+    if (length <= 0 || (size_t) length >= capacity) {
+        return false;
+    }
+
+    memcpy(out, value, (size_t) length + 1);
+
+    return true;
+}
+
 /**
  * 这台机器是不是联发科平台。
  *
  * 用途只有一个：把联发科专用的标称容量兜底限制在 MTK 上，避免在高通机器上
  * 误读同名但语义不同的 dram 文本节点。结果缓存，整个进程只查一次。
+ *
+ * ro.soc.manufacturer 与 ro.soc.model 都走 bionic 属性区直接读取，
+ * 不再 popen("getprop ...")：少一次 fork/exec，属性服务异常时也不依赖
+ * 外部命令是否存在于 PATH。ro.soc.model 以 mt6/mt8/mt9 开头同样认作 MTK
+ * （部分工程机只填型号不填 manufacturer）。
  */
 static bool mem_soc_is_mediatek(void)
 {
@@ -1329,25 +1384,73 @@ static bool mem_soc_is_mediatek(void)
     read_text_file("/sys/devices/soc0/family", family, (int) sizeof(family));
 
     char prop[128];
+    char model[128];
 
     prop[0] = '\0';
+    model[0] = '\0';
 
-    FILE *pipe = popen("getprop ro.soc.manufacturer 2>/dev/null", "r");
-
-    if (pipe != NULL) {
-
-        if (fgets(prop, (int) sizeof(prop), pipe) == NULL) {
-            prop[0] = '\0';
-        }
-
-        pclose(pipe);
-    }
+    mem_read_property("ro.soc.manufacturer", prop, sizeof(prop));
+    mem_read_property("ro.soc.model", model, sizeof(model));
 
     if (mem_text_contains_ci(machine, "mediatek") || mem_text_contains_ci(machine, "mt6")
         || mem_text_contains_ci(machine, "mt8") || mem_text_contains_ci(machine, "mt9")
         || mem_text_contains_ci(family, "mediatek") || mem_text_contains_ci(family, "mt6")
         || mem_text_contains_ci(family, "mt8") || mem_text_contains_ci(family, "mt9")
-        || mem_text_contains_ci(prop, "mediatek")) {
+        || mem_text_contains_ci(prop, "mediatek") || mem_text_contains_ci(prop, "mtk")
+        || mem_text_contains_ci(model, "mediatek") || mem_text_contains_ci(model, "mtk")
+        || mem_text_contains_ci(model, "mt6") || mem_text_contains_ci(model, "mt8")
+        || mem_text_contains_ci(model, "mt9") || mem_text_contains_ci(g_soc_model, "mediatek")
+        || mem_text_contains_ci(g_soc_model, "mtk") || mem_text_contains_ci(g_soc_model, "mt6")
+        || mem_text_contains_ci(g_soc_model, "mt8") || mem_text_contains_ci(g_soc_model, "mt9")) {
+
+        cached = 1;
+    }
+
+    return cached != 0;
+}
+
+
+/**
+ * 这台机器是不是高通平台。
+ *
+ * ddr_device_type/ddr_type 的纯数字值只有高通内核头文件那套枚举顺序能解释；
+ * 联发科等平台即使属性同名，数字含义也可能不同。因此数字代际只在高通平台
+ * （或明确 qcom,* 路径）解释，其他平台只接受 "LPDDR5X" 这样的明文规格。
+ * 属性走 bionic 直接读取并缓存，不增加子进程开销。
+ */
+static bool mem_soc_is_qualcomm(void)
+{
+    static int cached = -1;
+
+    if (cached >= 0) {
+        return cached != 0;
+    }
+
+    cached = 0;
+
+    char machine[128];
+    char family[128];
+    char prop[128];
+    char model[128];
+
+    machine[0] = '\0';
+    family[0] = '\0';
+    prop[0] = '\0';
+    model[0] = '\0';
+
+    read_text_file("/sys/devices/soc0/machine", machine, (int) sizeof(machine));
+    read_text_file("/sys/devices/soc0/family", family, (int) sizeof(family));
+    mem_read_property("ro.soc.manufacturer", prop, sizeof(prop));
+    mem_read_property("ro.soc.model", model, sizeof(model));
+
+    if (mem_text_contains_ci(machine, "qualcomm") || mem_text_contains_ci(machine, "qti")
+        || mem_text_contains_ci(family, "qualcomm") || mem_text_contains_ci(family, "qti")
+        || mem_text_contains_ci(prop, "qualcomm") || mem_text_contains_ci(prop, "qti")
+        || mem_text_contains_ci(g_soc_model, "qualcomm")
+        || mem_text_contains_ci(model, "qualcomm") || mem_text_contains_ci(model, "snapdragon")
+        || strncasecmp(model, "sm", 2) == 0 || strncasecmp(model, "msm", 3) == 0
+        || strncasecmp(model, "sdm", 3) == 0 || strncasecmp(model, "apq", 3) == 0
+        || strncasecmp(model, "qcs", 3) == 0) {
 
         cached = 1;
     }

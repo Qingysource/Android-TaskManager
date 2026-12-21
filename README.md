@@ -2,11 +2,13 @@
 
 [English](#english-version) | [简体中文](#简体中文版)
 
-Android 11.0（API 30）及以上的设备监控与进程管理应用。界面使用 Jetpack Compose（Material 3），数据由独立的 C 后端读取 `/proc`、`/sys`、`/proc/iomem` 等内核接口，而不是只依赖 `ActivityManager` 的摘要数据。
+[![Latest release](https://img.shields.io/github/v/release/Qingysource/Android-TaskManager?label=release&color=2ea44f)](https://github.com/Qingysource/Android-TaskManager/releases/latest)
+
+Android 7.0（API 24）及以上的设备监控与进程管理应用。界面使用 Jetpack Compose（Material 3），数据由独立的 C 后端读取 `/proc`、`/sys`、`/proc/iomem` 等内核接口，而不是只依赖 `ActivityManager` 的摘要数据。
 
 应用支持 Root、Shizuku、ADB Shell 三种提权通道；没有提权条件时仍可运行，但只能看到应用自身 UID 可见的数据。
 
-应用无需访问互联网。唯一使用套接字的地方是 ADB Shell 的本机抽象 Unix socket（`@com.android.taskmanager.adb_shell`），数据不会离开设备。
+应用无需访问互联网，也不申请 `INTERNET` 权限。ADB Shell 只使用设备内的 Binder/ContentProvider 通道，不监听网络端口，数据不会离开设备。
 
 ## About
 
@@ -19,6 +21,18 @@ This project is not affiliated with, endorsed by, or sponsored by Microsoft Corp
 Windows is a product and trademark of Microsoft Corporation. Windows Task Manager is an application included in Microsoft's Windows product, not the product this project directly discusses or provides.
 
 ## 简体中文版
+
+当前正式版本：**v1.0.0**。安装包与更新说明见 [Releases](https://github.com/Qingysource/Android-TaskManager/releases/latest)。
+
+### v1.0.0 更新摘要
+
+- 完善 MediaTek 平台适配：补充 CPU 型号映射，优化 CPU 厂商与型号识别、MediaTek DRAM 容量兜底读取、ARM Mali GPU 型号校验与 Imagination PowerVR 回退命名。
+- 修复多网卡环境中速率采样共享基线导致的数值串扰，统一使用每个网卡通道自己的采样基线；完善全球 IPv6 地址等网络明细。
+- 减少 Kotlin/C 边界与性能页面的重复字符串分配，优化刷新路径中的临时对象开销。
+- 修复原生库增量构建的合并竞态：Gradle 现在会等待对应变体的 CMake 构建完成，再合并 JNI 库，不再需要连续构建两次。
+- 移除会触发 USB 调试授权弹窗的 TCP 直连实验通道；ADB Shell 保留原有的 Binder/ContentProvider 实现。
+- 发布包为正式签名的 release 构建（`debuggable=false`，R8 全量优化）。调试版与发布版签名不同，切换安装前请先备份需要保留的数据。
+- 已在 MediaTek Dimensity 8400 / ARM Mali-G720 MC7 / Android 17 设备上完成实机验证：调试版覆盖 CPU/GPU/内存/网络页面与后端的增量联调；签名 release 包已通过安装、启动、Shizuku 后端拉起及性能页数据渲染验证。
 
 ### 功能状态
 
@@ -244,7 +258,7 @@ PC adb shell
 | `MANAGE_EXTERNAL_STORAGE` | 普通进程内存转储写入共享存储 `dump/`；只在普通权限后端写入被拒时引导授权。内核转储不走共享存储，不需要这个权限 |
 | `moe.shizuku.manager.permission.API_V23` | Shizuku 通道，与 `ShizukuProvider` 配合使用 |
 
-应用不申请 `INTERNET`；ADB Shell 使用本地抽象 Unix socket，不需要网络权限。
+应用不申请 `INTERNET`；ADB Shell 使用本机 Binder/ContentProvider，不需要网络权限。
 
 ### 前置条件与使用
 
@@ -319,8 +333,8 @@ gradlew.bat :app:assembleRelease --offline
 
 修改 C 代码时的构建注意事项：
 
-- CMake 直接把 ELF 输出到 `src/main/jniLibs/<abi>/`，而 AGP 的 `merge*JniLibFolders` 在构建早期对该目录做快照。只改 C 的构建可能把旧 ELF 打进 APK。
-- 处理方式：连续构建两次，或先删除 `app/build/intermediates/{merged_native_libs,stripped_native_libs,merged_jni_libs}` 再构建。
+- CMake 直接把 ELF 输出到 `src/main/jniLibs/<abi>/`。`app/build.gradle.kts` 已把对应变体的 `buildCMake*` 注册为 `merge*JniLibFolders` 的前置任务，修复了此前 AGP 在构建早期快照旧目录、导致只改 C 时 APK 仍打入旧 ELF 的竞态。
+- 直接使用 Gradle 正常构建即可，不再需要连续构建两次或手工删除 `app/build/intermediates/` 下的中间目录。
 - 验证方式：比较 APK 内 `lib/<abi>/libtask_backend.so` 与 `jniLibs` 下同名文件的哈希。
 
 如果 Android Studio 一键构建在 2–3 秒内失败，通常是 Gradle daemon 占用内存或 Compose 预览任务在配置阶段要求单元测试组件；相关配置已在 `app/build.gradle.kts` 中处理，命令行构建后执行 `gradlew.bat --stop` 即可。
@@ -363,7 +377,7 @@ app/src/main/
 | 构建 | AGP 9.5.1，compileSdk / targetSdk 37，minSdk 24 |
 | ABI | `arm64-v8a` + `x86_64` |
 | 后端 | CMake 3.22，`-Os -g0 -Wl,--gc-sections`，零第三方依赖 |
-| 提权 | Root（`su -c id` 探测，带超时）、Shizuku 13.1.5、ADB Shell 本地 socket 通道 |
+| 提权 | Root（`su -c id` 探测，带超时）、Shizuku 13.1.5、ADB Shell 本机 Binder/ContentProvider 通道 |
 | 发布 | R8 全量优化开启；签名通过可选的 `keystore.properties` 配置；不要设置 `packageScope`，它会启用实验性的 gradual shrinking |
 
 ### 后续工作
@@ -381,7 +395,19 @@ Android 7.0 (API 24) and above device monitor and process manager. The UI is Jet
 
 The app supports three privilege channels: Root, Shizuku and ADB Shell. Without any of them it still runs, but only sees data visible to its own UID.
 
-The app doesn't need internet access. The only place it uses sockets is the native abstract Unix socket for ADB Shell (`@com.android.taskmanager.adb_shell`), and the data never leaves the device.
+The app does not request the `INTERNET` permission. ADB Shell uses only an on-device Binder/ContentProvider channel, with no listening network sockets, and data never leaves the device.
+
+Current stable release: **v1.0.0**. See [Releases](https://github.com/Qingysource/Android-TaskManager/releases/latest) for downloads and release notes.
+
+#### v1.0.0 highlights
+
+- Expanded MediaTek support: additional CPU model mappings, more robust CPU vendor and model detection, a MediaTek DRAM capacity fallback, validation of ARM Mali GPU model strings and consistent Imagination PowerVR fallback naming.
+- Fixed cross-talk in network throughput caused by a shared baseline: every network channel now keeps its own sampling baseline. Global IPv6 address details are also handled correctly.
+- Reduced repeated string allocation across the Kotlin/C boundary and on performance screens, and trimmed temporary-object overhead in refresh paths.
+- Fixed the native-library race in incremental builds: Gradle now waits for the matching CMake variant build before merging JNI libraries, so building twice is no longer necessary.
+- Removed the experimental TCP direct channel that triggered USB debugging authorization prompts. ADB Shell keeps its original Binder/ContentProvider implementation.
+- Published as a properly signed release build (`debuggable=false`, full R8 optimization). Debug and release builds use different signing keys; back up any app data before switching.
+- Verified on a MediaTek Dimensity 8400 / ARM Mali-G720 MC7 / Android 17 device. Debug builds covered the CPU, GPU, memory and network screens with live backend checks; the signed release APK was installed and checked for launch, Shizuku backend startup and live performance-screen rendering.
 
 ### Feature status
 
@@ -518,7 +544,7 @@ flowchart TB
 - The app does not access the internet, connect to any remote server, or include ads, analytics, telemetry, crash reporting, remote configuration or online update checks.
 - The app makes no network requests. The ADB Shell channel runs over local Binder; the Java service started by `adb shell` hands its Binder to the app through a ContentProvider, with no TCP, Unix socket or fixed port, and traffic never leaves the device.
 - Process, device and settings data are collected and processed locally; the app does not upload, sync or share them.
-- The manifest does not request the `INTERNET` permission. The app still uses a socket, but it has no network capability and no external communication.
+- The manifest does not request the `INTERNET` permission. The app has no network capability and performs no external communication.
 
 #### Kotlin and the C backend
 
@@ -678,8 +704,8 @@ Bump `versionCode` and `versionName` before every public release; the same `vers
 
 Notes for C changes:
 
-- CMake writes the ELF directly into `src/main/jniLibs/<abi>/`, while AGP's `merge*JniLibFolders` snapshots that folder early in the build. A C-only change may ship the previous ELF.
-- Build twice in a row, or delete `app/build/intermediates/{merged_native_libs,stripped_native_libs,merged_jni_libs}` first.
+- CMake writes the ELF directly into `src/main/jniLibs/<abi>/`. `app/build.gradle.kts` registers the matching `buildCMake*` task as a prerequisite of `merge*JniLibFolders`, fixing the race where AGP snapshotted the folder before CMake refreshed it and a C-only change shipped the previous ELF.
+- A normal Gradle build (including incremental builds) is sufficient; building twice or deleting intermediate directories under `app/build/intermediates/` is no longer required.
 - Verify by comparing the hash of `lib/<abi>/libtask_backend.so` inside the APK with the file under `jniLibs`.
 
 If Android Studio's Build fails after 2–3 seconds, the usual causes are the Gradle daemon consuming memory or the Compose preview task requiring a unit-test component at configuration time. The relevant settings are already handled in `app/build.gradle.kts`; run `gradlew.bat --stop` after CLI builds.
@@ -722,7 +748,7 @@ app/src/main/
 | Build | AGP 9.5.1, compileSdk / targetSdk 37, minSdk 24 |
 | ABIs | `arm64-v8a` + `x86_64` |
 | Backend | CMake 3.22, `-Os -g0 -Wl,--gc-sections`, no third-party dependencies |
-| Privilege | Root (`su -c id` probe with timeout), Shizuku 13.1.5, ADB Shell local socket channel |
+| Privilege | Root (`su -c id` probe with timeout), Shizuku 13.1.5, ADB Shell on-device Binder/ContentProvider channel |
 | Release | R8 full optimization; optional signing via `keystore.properties`. Do not set `packageScope`, which enables experimental gradual shrinking |
 
 ### Roadmap

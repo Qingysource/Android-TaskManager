@@ -510,8 +510,157 @@ static int gpu_discover_kgsl(TmDeviceRef *out, int capacity, int count, TmGpuSee
 }
 
 /**
+ * 校验 kbase 导出的 gpuinfo 是否是一整行可信的型号描述。
+ *
+ * 官方 gpuinfo_show 的格式形如：
+ *   Mali-G57 5 cores r0p1 0x9091
+ *   Mali-G610 4 cores r0p0 0x0A080607
+ *   Immortalis-G720 12 cores r0p1 0x12345678
+ * 也兼容带 "ARM " 前缀的写法。只接受完整语法（架构、核数、修订号、4~8 位
+ * 十六进制 GPU ID），这样截断文本、权限报错或问号占位就不会被当成具体型号。
+ * 校验失败时上层仍可用已知 SoC 表或 "ARM Mali GPU" 兜底，不丢 GPU 节点。
+ */
+static bool gpu_mali_gpuinfo_is_complete(const char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+
+    const char *cursor = text;
+
+    if (strncmp(cursor, "ARM ", 4) == 0) {
+        cursor += 4;
+    }
+
+    if (strncmp(cursor, "Mali-", 5) == 0) {
+        cursor += 5;
+    } else if (strncmp(cursor, "Immortalis-", 11) == 0) {
+        cursor += 11;
+    } else {
+        return false;
+    }
+
+    // 系列字母 + 两到三位型号数字：G57、G610、G720、G925。
+    if (!isupper((unsigned char) cursor[0])) {
+        return false;
+    }
+
+    cursor++;
+
+    int model_digits = 0;
+
+    while (isdigit((unsigned char) *cursor) && model_digits < 4) {
+        cursor++;
+        model_digits++;
+    }
+
+    if (model_digits < 2 || model_digits > 3) {
+        return false;
+    }
+
+    // 可选字母后缀（例如 -MC），只接受纯字母并保留在名称里。
+    if (*cursor == '-') {
+        cursor++;
+        if (!isalpha((unsigned char) *cursor)) {
+            return false;
+        }
+        while (isalpha((unsigned char) *cursor)) {
+            cursor++;
+        }
+    }
+
+    // 一个或多个空格，随后 1~2 位核数 + " cores "。
+    if (*cursor != ' ') {
+        return false;
+    }
+
+    while (*cursor == ' ') {
+        cursor++;
+    }
+
+    int core_digits = 0;
+
+    while (isdigit((unsigned char) *cursor)) {
+        cursor++;
+        core_digits++;
+    }
+
+    if (core_digits < 1 || core_digits > 2) {
+        return false;
+    }
+
+    while (*cursor == ' ') {
+        cursor++;
+    }
+
+    if (strncmp(cursor, "cores", 5) != 0 || cursor[5] != ' ') {
+        return false;
+    }
+
+    cursor += 5;
+
+    while (*cursor == ' ') {
+        cursor++;
+    }
+
+    // 修订号 rNpN。
+    if (*cursor != 'r') {
+        return false;
+    }
+
+    cursor++;
+
+    int revision_digits = 0;
+
+    while (isdigit((unsigned char) *cursor)) {
+        cursor++;
+        revision_digits++;
+    }
+
+    if (revision_digits == 0 || *cursor != 'p') {
+        return false;
+    }
+
+    cursor++;
+
+    int patch_digits = 0;
+
+    while (isdigit((unsigned char) *cursor)) {
+        cursor++;
+        patch_digits++;
+    }
+
+    if (patch_digits == 0 || *cursor != ' ') {
+        return false;
+    }
+
+    while (*cursor == ' ') {
+        cursor++;
+    }
+
+    // GPU ID：0x 开头。旧内核按 %x 输出 4 位（如 0x9091），较新的 kbase
+    // 输出 8 位（如 0x0A080607）；4~8 位十六进制都接受，行尾不允许残留内容。
+    if (cursor[0] != '0' || cursor[1] != 'x') {
+        return false;
+    }
+
+    cursor += 2;
+
+    int id_digits = 0;
+
+    while (isxdigit((unsigned char) *cursor)) {
+        cursor++;
+        id_digits++;
+    }
+
+    return id_digits >= 4 && id_digits <= 8 && *cursor == '\0';
+}
+
+/**
  * 登记一个 kbase 节点（/sys/class/misc/maliN）：枚举与固定路径共用。
  * gpuinfo 是 kbase 的版本行：Mali-G57 5 cores r0p1 0x9091。
+ * 只登记校验通过的完整行；读到截断/错误文本与读不到同等处理，交给后面的
+ * SoC 精确映射或通用名称兜底，避免把 "Permission denied" 当成显卡型号。
  */
 static int gpu_register_mali_misc_node(TmDeviceRef *out, int capacity, int count,
                                        TmGpuSeen *seen, const char *path, int vendor)
@@ -544,8 +693,10 @@ static int gpu_register_mali_misc_node(TmDeviceRef *out, int capacity, int count
         trim_disk_text(info_text);
     }
 
+    bool valid_model = gpu_mali_gpuinfo_is_complete(info_text);
+
     return gpu_add(out, capacity, count, seen, path,
-                   info_text[0] != '\0' ? info_text : "ARM Mali GPU", vendor);
+                   valid_model ? info_text : "ARM Mali GPU", vendor);
 }
 
 /**
@@ -803,7 +954,13 @@ static int gpu_register_drm_card(TmDeviceRef *out, int capacity, int count, TmGp
     gpu_drm_vendor_name(path, name, (int) sizeof(name));
 
     if (strcmp(name, "GPU") == 0 && driver[0] != '\0') {
-        snprintf(name, sizeof(name), "%s (%s)", gpu_vendor_text(vendor), driver);
+        if (vendor == TM_GPU_VENDOR_IMAGINATION) {
+            // pvrsrvkm / powervr 只能证明这是 Imagination 的 PowerVR 驱动；
+            // 没有核型号证据时只规范厂商与产品线名称，不猜 GE/Rogue 等系列。
+            snprintf(name, sizeof(name), "Imagination PowerVR (%s)", driver);
+        } else {
+            snprintf(name, sizeof(name), "%s (%s)", gpu_vendor_text(vendor), driver);
+        }
     }
 
     return gpu_add(out, capacity, count, seen, path, name, vendor);
@@ -2159,6 +2316,123 @@ static void gpu_put_text_field(TmOutDevice *device, const char *key,
  * mapped，总量按 MemTotal）/ gfx_api / gfx_api_version。
  * 读不到的不发（页面按"不支持 / -"显示）。
  */
+/**
+ * 联发科 SoC 的 GPU 型号表（仅在 kbase 的 gpuinfo 读不到时兜底）。
+ *
+ * 厂商 ROM（实测 MTK HyperOS）会把 /sys/class/misc/mali0/device/gpuinfo、
+ * /proc/mtk_mali 与 /sys/kernel/ged 下的节点全部对 shell SELinux 拒绝，此时
+ * mali 节点仍然存在，但只能给出 "ARM Mali GPU" 这个泛称。这里用 SoC 型号
+ * （来自应用传入的 ro.soc.model）查公开的 GPU 规格，把型号补全。
+ * 只收录能确认的组合；表外 SoC 继续用内核给的泛称，不猜型号。
+ */
+static const char *gpu_mediatek_model_name(const char *soc)
+{
+    if (soc == NULL || soc[0] == '\0') {
+        return NULL;
+    }
+
+    static const struct {
+        const char *soc;
+        const char *gpu;
+    } table[] = {
+        { "mt6899", "ARM Mali-G720 MC7" },        // Dimensity 8400
+        { "mt6989", "ARM Immortalis-G720 MC12" }, // Dimensity 9300 / 9300+
+        { "mt6991", "ARM Immortalis-G925 MC12" }, // Dimensity 9400
+        { "mt6985", "ARM Immortalis-G715 MC11" }, // Dimensity 9200 / 9200+
+        { "mt6983", "ARM Mali-G710 MC10" },       // Dimensity 9000 / 9000+
+        { "mt6897", "ARM Mali-G615 MC6" },        // Dimensity 8300
+        { "mt6896", "ARM Mali-G610 MC6" },        // Dimensity 8200
+        { "mt6895", "ARM Mali-G610 MC6" },        // Dimensity 8100
+        { "mt6893", "ARM Mali-G77 MC9" },         // Dimensity 1200 / 1100
+        { "mt6889", "ARM Mali-G77 MC9" },         // Dimensity 1000+
+        { "mt6877", "ARM Mali-G68 MC4" },         // Dimensity 920 / 1080 / 7050
+        { "mt6853", "ARM Mali-G57 MC3" },         // Dimensity 720 / 800U
+        { "mt6873", "ARM Mali-G57 MC4" },         // Dimensity 800
+        { "mt6833", "ARM Mali-G57 MC2" },         // Dimensity 700 / 6020 / 6100+
+        { "mt6789", "ARM Mali-G57 MC2" },         // Helio G99
+        { "mt6781", "ARM Mali-G57 MC2" },         // Helio G96
+    };
+
+    char key[32];
+    size_t length = 0;
+
+    while (soc[length] != '\0' && length + 1 < sizeof(key)) {
+        char ch = soc[length];
+        key[length] = (ch >= 'A' && ch <= 'Z') ? (char) (ch - 'A' + 'a') : ch;
+        length++;
+    }
+
+    key[length] = '\0';
+
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strcmp(key, table[i].soc) == 0) {
+            return table[i].gpu;
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * 三星 Exynos 的 GPU 商品名（仅用于 SoC 型号与公开规格可一一核对的几代）。
+ * s5e9925 = Exynos 2200 / Xclipse 920，s5e9945 = Exynos 2400 / Xclipse 940，
+ * s5e9955 = Exynos 2500 / Xclipse 950。
+ */
+static const char *gpu_samsung_model_name(const char *soc)
+{
+    if (soc == NULL || soc[0] == '\0') {
+        return NULL;
+    }
+
+    static const struct {
+        const char *soc;
+        const char *gpu;
+    } table[] = {
+        { "s5e9925", "Samsung Xclipse 920" },
+        { "s5e9945", "Samsung Xclipse 940" },
+        { "s5e9955", "Samsung Xclipse 950" },
+    };
+
+    char key[32];
+    size_t length = 0;
+
+    while (soc[length] != '\0' && length + 1 < sizeof(key)) {
+        char ch = soc[length];
+        key[length] = (ch >= 'A' && ch <= 'Z') ? (char) (ch - 'A' + 'a') : ch;
+        length++;
+    }
+
+    key[length] = '\0';
+
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (strcmp(key, table[i].soc) == 0) {
+            return table[i].gpu;
+        }
+    }
+
+    return NULL;
+}
+
+/**
+ * 只有驱动没报出任何具体型号时才允许用 SoC 表兜底，不能覆盖真实的 Mali 输出。
+ * DRM 的 exynos 节点在没有 PCI_ID 时退成 "GPU" 或 "SAMSUNG (exynos…)"，这些才算泛称。
+ */
+static bool gpu_samsung_name_is_generic(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return true;
+    }
+
+    if (strcasecmp(name, "GPU") == 0
+        || strcasecmp(name, "SAMSUNG GPU") == 0
+        || strcasecmp(name, "Exynos GPU") == 0
+        || strcasecmp(name, "Samsung Xclipse GPU") == 0) {
+        return true;
+    }
+
+    return gpu_text_contains(name, "exynos") && !gpu_text_contains(name, "xclipse");
+}
+
 int build_gpu_devices(TmOutDevice *out, int capacity,
                              const TmDeviceRef *devices, int count)
 {
@@ -2193,7 +2467,27 @@ int build_gpu_devices(TmOutDevice *out, int capacity,
         // 与 D 行 id 的 gpuN 后缀一致；同类多实例时上层可直接拿序号
         device_put_int(&out[i], "gpu_id", i, TM_FIELD_STATUS_UNSUPPORTED);
 
-        device_put(&out[i], "name", devices[i].name);
+        const char *display_name = devices[i].name;
+
+        // kbase 的 gpuinfo 被厂商 SELinux 挡住时只拿到泛称：MediaTek 设备按 SoC 补全型号
+        if (strcmp(display_name, "ARM Mali GPU") == 0) {
+            const char *mapped = gpu_mediatek_model_name(g_soc_model);
+            if (mapped != NULL) {
+                display_name = mapped;
+            }
+        }
+
+        // Exynos 的 DRM 节点没有具体型号时，仅在厂商已确认是 SAMSUNG、且名字仍是泛称时补全；
+        // 驱动报出的 Mali / Xclipse 具体型号原样保留。
+        if (devices[i].vendor == TM_GPU_VENDOR_SAMSUNG
+            && gpu_samsung_name_is_generic(display_name)) {
+            const char *mapped = gpu_samsung_model_name(g_soc_model);
+            if (mapped != NULL) {
+                display_name = mapped;
+            }
+        }
+
+        device_put(&out[i], "name", display_name);
 
         // 这张卡是从哪个节点发现的：枚举时命中的 sysfs 目录原样发上去
         // （/sys/class/kgsl/kgsl-3d0 、/sys/class/misc/mali0 、/sys/class/drm/card0 …）。

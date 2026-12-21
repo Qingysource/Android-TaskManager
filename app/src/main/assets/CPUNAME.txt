@@ -201,7 +201,10 @@ gs301 Google Tensor G3
 gs401 Google Tensor G4
 
 # Samsung
+s5e8835 Samsung Exynos 1380
 s5e8855 Samsung Exynos 1580
 s5e8865 Samsung Exynos 1680
+s5e9925 Samsung Exynos 2200
+s5e9945 Samsung Exynos 2400
 s5e9955 Samsung Exynos 2500
 s5e9965 Samsung Exynos 2600

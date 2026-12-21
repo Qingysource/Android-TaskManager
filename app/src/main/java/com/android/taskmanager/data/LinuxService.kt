@@ -2949,6 +2949,9 @@ object CpuNameDatabase {
 
     private const val KEY_MANUFACTURER = "soc_manufacturer"
 
+    /** 旧平台代号（ro.board.platform），ELF 只在 SoC 型号缺失时整串查表。 */
+    private const val KEY_BOARD_PLATFORM = "board_platform"
+
     private const val KEY_DATABASE = "cpu_name_db"
 
     /**
@@ -2963,6 +2966,9 @@ object CpuNameDatabase {
     /** SoC 事实会被后台启动线程读，缓存一份就够。 */
     @Volatile
     private var cachedSocFacts: Pair<String, String>? = null
+
+    @Volatile
+    private var cachedBoardPlatform: String? = null
 
     /**
      * 把 assets 里的名称库复制到私有目录，外部目录与应用内部目录各放一份。
@@ -3052,12 +3058,20 @@ object CpuNameDatabase {
         ).also { cachedSocFacts = it }
     }
 
+    /** 旧平台代号；只传原始事实，不在这里推断任何商品名。 */
+    private fun boardPlatform(): String {
+
+        cachedBoardPlatform?.let { return it }
+
+        return readProperty("ro.board.platform").also { cachedBoardPlatform = it }
+    }
+
     /**
      * 一次设备快照请求要带的上下文参数（`键=值`，值已转义）。
      *
      * 走设备快照而不走进程启动参数，是为了让设备模型只有一个维护入口：
      * 上层数据变了，下一帧快照就带上新值，ELF 不必重启。
-     * 目前三项，后续 Android 侧字段（虚拟化 / AVF 之类）也加在这里。
+     * 目前含名称库路径、SoC 型号/厂商与旧平台代号，后续 Android 侧字段也加在这里。
      *
      * 缺哪项就不传哪项：ELF 按「这次没有这项信息」处理，少一个键也能出错快照。
      */
@@ -3075,6 +3089,12 @@ object CpuNameDatabase {
 
         if (facts.second.isNotEmpty()) {
             arguments += "$KEY_MANUFACTURER=${encodeWireValue(facts.second)}"
+        }
+
+        val boardPlatform = boardPlatform()
+
+        if (boardPlatform.isNotEmpty()) {
+            arguments += "$KEY_BOARD_PLATFORM=${encodeWireValue(boardPlatform)}"
         }
 
         return arguments
